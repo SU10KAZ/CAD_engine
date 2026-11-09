@@ -1,0 +1,9 @@
+{
+  "id": "door-polyline-leaf-v1",
+  "version": 1,
+  "purpose": "A leaf exported as multiple open source polylines forming one closed boundary",
+  "required_evidence": ["native quarter-circle", "actual closed polygon formed by original paths", "original leaf dimensions and hinge/tip agreement"],
+  "invented_closing_edges": false,
+  "nominal_type_height_and_width": null,
+  "quantity_release_allowed": false
+}

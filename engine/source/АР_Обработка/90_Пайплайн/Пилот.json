@@ -1,0 +1,15 @@
+{
+  "active_pdf_page": 1,
+  "batch_enabled": false,
+  "processing_mode": "architecture_transfer",
+  "finish_processing_enabled": false,
+  "architecture_acceptance_status": "synthetic_fixture",
+  "architecture_baseline": "13_Контрольная_версия_архитектуры/Контрольная_версия.json",
+  "transfer_validation": {
+    "enabled": false,
+    "full_corpus_run_enabled": false,
+    "legacy_batch_export_enabled": false,
+    "review_required_per_view": true,
+    "inherit_pilot_node_acceptance": false
+  }
+}

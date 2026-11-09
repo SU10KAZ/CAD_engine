@@ -1,0 +1,19 @@
+{
+  "id": "door-linear-leaf-v1",
+  "version": 2,
+  "radial_normal_range_limit": "same source-aware hinge/tip tolerance as the fitted arc; preserves small PDF rounding deviations",
+  "representation": "quarter-circle with a single source radial line for the leaf",
+  "hinge_tip_tolerance_mm": 5,
+  "hinge_tip_relative_tolerance": 0.005,
+  "source_jamb_contact_tolerance_mm": 60,
+  "recognised_host_contact_tolerance_mm": 100,
+  "paired_meeting_edge_tolerance_mm": 25,
+  "required_evidence": ["source arc fit by existing circle rules", "source radial line with common hinge and radius", "independent source frame or material contact at the hinge", "independent opposite frame contact or a supported second leaf meeting edge"],
+  "exclusions": ["the open leaf acting as its own frame evidence", "bare quarter-circle and radial line without host support", "ambiguous facade swing profiles"],
+  "ownership": "each leaf source assigned once; already assigned paired leaf may provide geometric evidence without being counted twice",
+  "invariance": ["translation", "rotation", "mirror", "calibrated PDF scale"],
+  "leaf_thickness_mm": null,
+  "nominal_size_and_height": null,
+  "quantity_unit": "one opening plus frame plus all leaves in one door block",
+  "quantity_release_allowed": false
+}

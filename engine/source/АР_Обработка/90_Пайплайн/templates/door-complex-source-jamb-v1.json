@@ -1,0 +1,10 @@
+{
+  "id": "door-complex-source-jamb-v1",
+  "version": 1,
+  "purpose": "Single-line leaves supported by actual jamb segments in a continuous source frame polyline",
+  "required_evidence": ["native quarter-circle", "native radial leaf", "hinge and opposite host contacts", "actual short source jamb segments"],
+  "priority": "After established templates, with their source parts reserved",
+  "inferred_leaf_thickness": null,
+  "nominal_type_height_and_width": null,
+  "quantity_release_allowed": false
+}

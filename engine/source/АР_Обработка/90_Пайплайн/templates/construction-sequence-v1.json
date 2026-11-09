@@ -1,0 +1,81 @@
+{
+  "id": "construction-sequence-v1",
+  "status": "engineering_rules_require_project_assembly_confirmation",
+  "recognition_passes": [
+    {"id": "structure", "title": "Монолит и несущие основания", "after": []},
+    {"id": "infill", "title": "Кладка, перегородки и каркасные системы", "after": ["structure"]},
+    {"id": "openings", "title": "Проемы, окна, двери и коробки", "after": ["infill"]},
+    {"id": "substrates", "title": "Начерченная подготовка и существующая отделка", "after": ["infill", "openings"]},
+    {"id": "assembly_layers", "title": "Слои по составу конкретного узла", "after": ["structure", "infill"]},
+    {"id": "finish_junctions", "title": "Чистовая отделка: углы, откосы, примыкание к коробке", "after": ["substrates", "openings", "assembly_layers"]},
+    {"id": "verification", "title": "Проверка опоры, непрерывности, разделения и очередности", "after": ["finish_junctions"]}
+  ],
+  "assemblies": {
+    "common_wall": [
+      {"id": "host", "title": "Основание: монолит или кладка", "after": []},
+      {"id": "rough_services", "title": "Скрытые работы и закладные, если предусмотрены", "after": ["host"], "conditional": true},
+      {"id": "substrate", "title": "Подготовка/выравнивание по проекту", "after": ["rough_services"]},
+      {"id": "finish", "title": "Чистовая отделка по дизайн-проекту", "after": ["substrate"]}
+    ],
+    "wet_floor_on_slab": [
+      {"id": "slab", "title": "Плита основания", "after": []},
+      {"id": "base_preparation", "title": "Подготовка основания по узлу гидроизоляции", "after": ["slab"]},
+      {"id": "waterproofing", "title": "Гидроизоляция с примыканиями и заходом на стены", "after": ["base_preparation"]},
+      {"id": "inspection", "title": "Проверка скрываемой гидроизоляции", "after": ["waterproofing"]},
+      {"id": "protection_and_build_up", "title": "Защита и последующие слои пола по узлу", "after": ["inspection"]}
+    ],
+    "facade": [
+      {"id": "host", "title": "Несущая стена и заполнение", "after": []},
+      {"id": "anchorage", "title": "Крепления/подсистема по проекту", "after": ["host"]},
+      {"id": "insulation", "title": "Теплоизоляционный контур и примыкания", "after": ["host", "anchorage"]},
+      {"id": "cladding", "title": "Наружная облицовка", "after": ["insulation"]}
+    ],
+    "c112_partition": [
+      {"id": "frame", "title": "Каркас и закладные", "after": []},
+      {"id": "first_side", "title": "Обшивка первой стороны по системе", "after": ["frame"]},
+      {"id": "concealed", "title": "Скрытые коммуникации и заполнение, если предусмотрено", "after": ["first_side"], "conditional": true},
+      {"id": "closure", "title": "Закрытие второй стороны после проверки скрытых работ", "after": ["concealed"]}
+    ]
+  },
+  "door_installation_variants": {
+    "concealed_before_substrate": [["frame_install", "substrate"], ["substrate", "finish"]],
+    "ordinary_after_finish": [["substrate", "finish"], ["finish", "frame_install"]]
+  },
+  "contracts": {
+    "door_quantity": {
+      "entity": "door_block",
+      "components": ["opening_void", "frame", "all_leaves"],
+      "double_leaf_quantity": 1,
+      "frame_separate_quantity": false,
+      "opening_separate_quantity": false,
+      "opening_is_material": false,
+      "plan_width_basis": "measured_outer_frame_extent",
+      "height_requires": "door_mark_and_schedule_or_elevation",
+      "unknown_height": null
+    },
+    "finish_at_door": {
+      "scope": ["corridor", "public_space"],
+      "follow_host_corners_and_reveals": true,
+      "termination": "contact_boundary_of_pdf_supported_door_frame",
+      "termination_side": "room_facing_frame_face",
+      "opening_finish_extent": "jamb_face_then_bend_to_near_frame_edge",
+      "finish_across_entire_opening": false,
+      "finish_behind_near_frame_face": false,
+      "frame_is_finish_material": false,
+      "unknown_frame": "qa_no_guessed_extension",
+      "unknown_finish_material_or_thickness": "surface_path_only_no_material_polygon",
+      "inferred_path_requires_review": true
+    },
+    "waterproofing": {
+      "global_stage_after_monolith": false,
+      "require_project_assembly_and_zone": true,
+      "missing_geometry": "expected_layer_missing_evidence_no_generated_area"
+    },
+    "layer_dependency": {
+      "require_host_or_assembly": true,
+      "preserve_existing_pdf_geometry": true,
+      "distinguish_spatial_support_from_installation_order": true,
+      "quantity_release_requires_accepted_geometry_material_scope_and_scale": true
+    }
+  }
+}

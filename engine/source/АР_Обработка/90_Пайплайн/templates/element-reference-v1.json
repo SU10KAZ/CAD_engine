@@ -1,0 +1,169 @@
+{
+  "id": "ar-element-reference-v1",
+  "version": 1,
+  "scope": "Candidate discovery in vector plans; no material or quantity approval",
+  "project_style_binding": {
+    "equipment_gray": [
+      0.667,
+      0.824
+    ],
+    "concrete_fill_gray": 0.753,
+    "concrete_hatch_gray": 0.306,
+    "wall_hatch_gray": 0.408,
+    "wall_contour_minimum_width_pdf_pt": 0.27,
+    "equipment_component_join_mm": 15,
+    "equipment_complete_symbol_join_mm": 85
+  },
+  "equipment_rules": [
+    {
+      "class_id": "bath",
+      "short_mm": [
+        520,
+        850
+      ],
+      "long_mm": [
+        1400,
+        2050
+      ],
+      "paths": [
+        1,
+        1000
+      ]
+    },
+    {
+      "class_id": "wc",
+      "short_mm": [
+        315,
+        405
+      ],
+      "long_mm": [
+        410,
+        520
+      ],
+      "paths": [
+        30,
+        1000
+      ]
+    },
+    {
+      "class_id": "basin",
+      "short_mm": [
+        370,
+        450
+      ],
+      "long_mm": [
+        550,
+        680
+      ],
+      "paths": [
+        25,
+        1000
+      ]
+    },
+    {
+      "class_id": "kitchen_sink",
+      "short_mm": [
+        445,
+        510
+      ],
+      "long_mm": [
+        460,
+        540
+      ],
+      "paths": [
+        40,
+        1000
+      ]
+    },
+    {
+      "class_id": "hob",
+      "short_mm": [
+        450,
+        530
+      ],
+      "long_mm": [
+        460,
+        550
+      ],
+      "paths": [
+        10,
+        30
+      ]
+    },
+    {
+      "class_id": "fridge_symbol",
+      "short_mm": [
+        0,
+        130
+      ],
+      "long_mm": [
+        400,
+        560
+      ],
+      "paths": [
+        15,
+        1000
+      ]
+    },
+    {
+      "class_id": "dishwasher_symbol",
+      "short_mm": [
+        320,
+        405
+      ],
+      "long_mm": [
+        330,
+        410
+      ],
+      "paths": [
+        12,
+        30
+      ]
+    },
+    {
+      "class_id": "round_equipment",
+      "short_mm": [
+        300,
+        365
+      ],
+      "long_mm": [
+        300,
+        365
+      ],
+      "paths": [
+        1,
+        15
+      ]
+    }
+  ],
+  "stairs": {
+    "minimum_repeated_treads": 5,
+    "tread_spacing_mm": [
+      180,
+      380
+    ],
+    "tread_length_mm": [
+      650,
+      2200
+    ],
+    "minimum_short_mm": 600,
+    "minimum_long_mm": 1400
+  },
+  "wall_pairs": {
+    "nominal_thickness_mm": [
+      80,
+      100,
+      200
+    ],
+    "thickness_tolerance_mm": 10,
+    "minimum_overlap_mm": 500,
+    "minimum_hatch_parts": 3,
+    "maximum_monolith_area_fraction": 0.25
+  },
+  "classification_limits": [
+    "Size and path count are candidate filters; visual and topology confirmation is required.",
+    "Similar sanitary symbols can denote different fixtures.",
+    "PDF path fragmentation and colors vary between designers; rebind project styles and add shape variants.",
+    "The same hatch or wall thickness does not imply the same material in another project."
+  ]
+}

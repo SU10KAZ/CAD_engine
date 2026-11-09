@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Справочник элементов АР — проверка шаблонов</title><link rel="stylesheet" href="Справочник.css"></head>
+<body><header><div class="eyebrow">PDF → элементы → слои</div><h1>Справочник элементов АР</h1>
+<p id="scope"></p><p>Для каждого примера отдельно подтверждаем тип, границы и состав. Открывание и заполнение окон оставляем неизвестными. Примеры оформления и надписей подтверждают только свой указанный объем.</p>
+<nav><a href="../Каталог.html">Комплект АР</a><a href="Ревью_стен/Крупные_примеры.html">Стены и отделка крупно</a><a href="../Пилот_Лист_9/Проверка_дверей.html">Все двери пилота</a><a href="../Пилот_Лист_9/Проверка_окон.html">Все оконные пролеты пилота</a><a href="02_Данные/Все_кандидаты.json">Полный реестр кандидатов</a><a href="05_CAD/Образцы_по_типам.dwg">Образцы DWG</a></nav></header>
+<main><section class="summary" id="summary"></section>
+<section class="workflow"><h2>Порядок подтверждения</h2><p>1. Проверяем примеры пилота → 2. Дополняем варианты на других объектах → 3. Проверяем пропуски и ложные совпадения → 4. Фиксируем версию шаблонов и запускаем планы исходного комплекта.</p>
+<p>Материал связывается с легендой каждого проекта. Подтвержденный пример сохраняется с хешем исходника и геометрии. Совпадение рисунка на другом объекте требует повторной проверки.</p>
+<details><summary>Готовность шаблонов к пакетному запуску</summary><div id="readiness"></div></details></section>
+<section class="toolbar"><label>Кто проверяет <input id="reviewer" placeholder="Имя проверяющего"></label>
+<button id="export">Сохранить подтверждения JSON</button><label class="file">Загрузить подтверждения<input id="import" type="file" accept=".json,application/json"></label><span id="save-state" role="status"></span></section>
+<section class="filters"><label>Поиск <input id="search" type="search" placeholder="Элемент, признак, ID"></label>
+<label>Раздел <select id="group"><option value="">Все разделы</option></select></label>
+<label>Тип <select id="class"><option value="">Все типы</option></select></label>
+<label>Решение <select id="status"><option value="">Все примеры</option><option value="pending">Не проверены</option><option value="accept">Тип подтвержден</option><option value="wrong_type">Ошибочный тип</option><option value="wrong_boundary">Уточнить границы</option><option value="not_object">Лишняя геометрия</option><option value="unsure">Нужен разбор</option><option value="empty">Нужен первый пример</option></select></label>
+<label class="toggle"><input id="overlay" type="checkbox" checked> Показать выделение</label></section>
+<p id="found"></p><section id="cards"></section><div class="pagination"><button id="prev">← Назад</button><span id="page"></span><button id="next">Далее →</button></div>
+<section class="workflow"><h2>Что сохраняется</h2><p>Браузер хранит рабочие отметки локально. Кнопка сохранения выгружает переносимый JSON. Чтобы включить решения в проект, передайте этот файл в текущий чат или выполните команду из инструкции рядом со справочником. Экспорт не запускает пакетную обработку.</p>
+<p><a href="04_Переносимость/Очередь_планов_АР.json">Очередь листов АР</a> · <a href="02_Данные/Покрытие_и_остаток.json">Покрытие и неразобранная геометрия</a> · <a href="Инструкция.txt">Инструкция</a></p></section></main>
+<dialog id="export-dialog"><h2>Подтверждения JSON</h2><p>Сохраните файл или скопируйте JSON. Данные привязаны к текущим исходнику и карточкам.</p><textarea id="export-json" readonly aria-label="JSON подтверждений"></textarea><div class="decision-row"><button id="save-json">Сохранить файл</button><button id="copy-json">Копировать JSON</button><button id="close-export">Закрыть</button></div><p id="export-hint" class="muted" role="status"></p></dialog>
+<script src="Данные.js"></script><script src="Справочник.js"></script><!-- AR_IMAGE_VIEWER_BEGIN -->
+<style>#ar-image-viewer{box-sizing:border-box;width:96vw;max-width:none;height:96vh;max-height:none;margin:auto;padding:14px;border:1px solid #8aa2b5;border-radius:9px;background:#fff;color:#173449;font:16px Arial,sans-serif;overflow:hidden}
+#ar-image-viewer::backdrop{background:#10283bd9}
+#ar-image-viewer .ariv-toolbar{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:45px}
+#ar-image-viewer .ariv-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:18px;min-width:0}
+#ar-image-viewer .ariv-buttons{display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap}
+#ar-image-viewer button{font:inherit;padding:8px 12px;background:#f1f6fa;color:#173449;border:1px solid #adbdca;border-radius:5px;cursor:pointer}
+#ar-image-viewer button:hover{background:#deedf7}
+#ar-image-viewer .ariv-percent{min-width:48px;text-align:center}
+#ar-image-viewer .ariv-stage{box-sizing:border-box;position:relative;height:calc(96vh - 125px);overflow:auto;overscroll-behavior:contain;padding:12px;background:#e9eff3;border:1px solid #c7d3dd;cursor:grab;touch-action:pan-x pan-y}
+#ar-image-viewer .ariv-dragging{cursor:grabbing;user-select:none}
+#ar-image-viewer .ariv-canvas{position:relative;margin:0 auto;background:#fff}
+#ar-image-viewer .ariv-canvas[hidden]{display:none!important}
+#ar-image-viewer img.ariv-image{position:absolute;left:0;top:0;display:block;width:100%;height:100%;max-width:none;max-height:none;object-fit:contain;margin:0;padding:0;pointer-events:none}
+#ar-image-viewer .ariv-status{margin:6px 0;font-size:14px}
+#ar-image-viewer .ariv-status:empty{display:none}
+#ar-image-viewer .ariv-hint{margin:7px 0 0;color:#587084;font-size:13px;line-height:1.3}
+@media(max-width:800px){#ar-image-viewer{width:99vw;height:99vh;padding:8px}#ar-image-viewer .ariv-toolbar{align-items:start;flex-direction:column;gap:7px}#ar-image-viewer .ariv-title{max-width:90vw}#ar-image-viewer .ariv-buttons{gap:5px}#ar-image-viewer button{font-size:14px;padding:6px 9px}#ar-image-viewer .ariv-stage{height:calc(99vh - 165px)}}
+</style>
+<script>'use strict';
+(()=>{
+ if(document.getElementById('ar-image-viewer'))return;
+ const dialog=document.createElement('dialog');dialog.id='ar-image-viewer';
+ dialog.setAttribute('aria-label','Просмотр изображения');
+ dialog.innerHTML='<div class="ariv-toolbar"><strong class="ariv-title"></strong><div class="ariv-buttons"><button type="button" data-ariv="out" aria-label="Уменьшить">−</button><span class="ariv-percent" aria-live="polite"></span><button type="button" data-ariv="in" aria-label="Увеличить">+</button><button type="button" data-ariv="width">По ширине</button><button type="button" data-ariv="fit">Вписать</button><button type="button" data-ariv="actual">100%</button><button type="button" data-ariv="close">Закрыть</button></div></div><p class="ariv-status" role="status"></p><div class="ariv-stage" tabindex="0" aria-label="Изображение, прокрутка и масштаб"><div class="ariv-canvas"><img class="ariv-image" draggable="false" alt=""></div></div><p class="ariv-hint">Перетаскивайте изображение мышью или прокручивайте. Ctrl + колесо — масштаб. Esc — закрыть.</p>';
+ document.body.append(dialog);
+ const stage=dialog.querySelector('.ariv-stage'),canvas=dialog.querySelector('.ariv-canvas'),picture=dialog.querySelector('.ariv-image');
+ const status=dialog.querySelector('.ariv-status'),percent=dialog.querySelector('.ariv-percent');
+ let scale=1,opener=null,drag=null,loaded=false,sequence=0;
+ const imageURL=value=>/\.(png|jpe?g|webp|gif|svg)(?:$|[?#])/i.test(value)||/^data:image\//i.test(value);
+ function resize(value,point){
+  if(!loaded)return;
+  const before=canvas.getBoundingClientRect(),area=stage.getBoundingClientRect();
+  const anchor=point||{x:area.left+stage.clientWidth/2,y:area.top+stage.clientHeight/2};
+  const imagePoint={x:(anchor.x-before.left)/scale,y:(anchor.y-before.top)/scale};
+  scale=Math.max(.02,Math.min(8,value));
+  canvas.style.width=Math.round(picture.naturalWidth*scale)+'px';canvas.style.height=Math.round(picture.naturalHeight*scale)+'px';
+  percent.textContent=Math.round(scale*100)+'%';
+  if(point){const after=canvas.getBoundingClientRect();stage.scrollLeft+=after.left+imagePoint.x*scale-anchor.x;stage.scrollTop+=after.top+imagePoint.y*scale-anchor.y;}
+ }
+ function fit(mode){
+  if(!loaded)return;
+  const width=(stage.clientWidth-24)/picture.naturalWidth,height=(stage.clientHeight-24)/picture.naturalHeight;
+  resize(mode==='width'?Math.min(1,width):Math.min(1,width,height));stage.scrollLeft=0;stage.scrollTop=0;
+ }
+ function close(){if(dialog.open)dialog.close();}
+ async function open(source,title,trigger){
+  const ticket=++sequence;opener=trigger;loaded=false;status.textContent='Загрузка изображения…';
+  dialog.querySelector('.ariv-title').textContent=title||'Изображение';picture.alt=title||'Изображение';
+  canvas.hidden=true;percent.textContent='';
+  if(!dialog.open)dialog.showModal();
+  picture.src=new URL(source,document.baseURI).href;
+  try{
+   await picture.decode();if(ticket!==sequence||!dialog.open)return;
+   loaded=true;canvas.hidden=false;status.textContent='';fit('width');
+   dialog.dataset.loaded='true';stage.focus({preventScroll:true});
+  }catch(error){if(ticket!==sequence)return;status.textContent='Не удалось загрузить изображение. Обновите страницу и повторите нажатие.';dialog.dataset.loaded='error';}
+ }
+ document.addEventListener('click',event=>{
+  if(event.button!==0||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey||dialog.contains(event.target))return;
+  const link=event.target.closest('a[href]'),thumbnail=event.target.closest('img');
+  let source,title,trigger;
+  if(link&&imageURL(link.getAttribute('href'))){source=link.href;trigger=link;title=thumbnail?.alt||link.closest('article')?.querySelector('h2,h3')?.textContent||link.textContent.trim();}
+  else if(thumbnail&&!link&&!thumbnail.closest('#scene')){source=thumbnail.currentSrc||thumbnail.src;trigger=thumbnail;title=thumbnail.alt||thumbnail.closest('article')?.querySelector('h2,h3')?.textContent;}
+  if(!source)return;
+  event.preventDefault();open(source,title,trigger);
+ });
+ dialog.addEventListener('click',event=>{
+  const action=event.target.closest('[data-ariv]')?.dataset.ariv;
+  if(action==='close')close();
+  else if(action==='fit'||action==='width')fit(action);
+  else if(action==='actual')resize(1);
+  else if(action==='in'||action==='out'){
+   const box=stage.getBoundingClientRect();resize(scale*(action==='in'?1.5:1/1.5),{x:box.left+stage.clientWidth/2,y:box.top+stage.clientHeight/2});
+  }
+  else if(event.target===dialog)close();
+ });
+ dialog.addEventListener('close',()=>{++sequence;loaded=false;dialog.dataset.loaded='false';picture.removeAttribute('src');opener?.focus?.({preventScroll:true});});
+ stage.addEventListener('wheel',event=>{if(event.ctrlKey&&loaded){event.preventDefault();resize(scale*Math.exp(-event.deltaY*.002),{x:event.clientX,y:event.clientY});}},{passive:false});
+ stage.addEventListener('pointerdown',event=>{if(event.pointerType!=='mouse'||event.button!==0||!loaded)return;drag={x:event.clientX,y:event.clientY,left:stage.scrollLeft,top:stage.scrollTop};stage.setPointerCapture(event.pointerId);stage.classList.add('ariv-dragging');});
+ stage.addEventListener('pointermove',event=>{if(drag){stage.scrollLeft=drag.left+drag.x-event.clientX;stage.scrollTop=drag.top+drag.y-event.clientY;}});
+ function release(){drag=null;stage.classList.remove('ariv-dragging');}
+ stage.addEventListener('pointerup',release);stage.addEventListener('pointercancel',release);stage.addEventListener('lostpointercapture',release);
+ window.addEventListener('resize',()=>{if(dialog.open&&loaded)fit('width');});
+})();
+</script>
+<!-- AR_IMAGE_VIEWER_END -->
+</body></html>

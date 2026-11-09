@@ -1,0 +1,16 @@
+{
+  "id": "black-hatched-closed-wall-v1",
+  "version": 1,
+  "input": "calibrated source black strokes when the grey wall-hatch convention is absent",
+  "minimum_area_mm2": 30000,
+  "effective_width_min_mm": 55,
+  "effective_width_max_mm": 220,
+  "minimum_length_mm": 350,
+  "minimum_texture_parts": 3,
+  "minimum_boundary_support_fraction": 0.95,
+  "required_evidence": ["closed face polygonized from original orthogonal contour segments", "short source diagonal texture inside that face", "narrow elongated or connected wall geometry", "no overlap with recognised monolith or insulation"],
+  "exclusions": ["unhatched furniture", "broad floor masks", "small texture cells", "facade panels whose type is not established"],
+  "invariance": ["translation", "quarter-turn rotation", "mirror", "calibrated PDF scale", "source path fragmentation"],
+  "material_assignment": "candidate only; no type or nominal thickness inferred",
+  "quantity_release_allowed": false
+}

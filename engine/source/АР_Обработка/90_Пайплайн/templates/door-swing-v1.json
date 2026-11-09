@@ -1,0 +1,34 @@
+{
+  "id": "door-swing-v1",
+  "version": 1,
+  "object_scope": "door leaf contour and swing arc; frame and hardware require separate templates",
+  "input": "vector subpaths in calibrated millimetres",
+  "invariance": ["translation", "rotation", "mirror", "PDF path fragmentation"],
+  "circle": {
+    "radius_min_mm": 330,
+    "radius_max_mm": 1850,
+    "sweep_min_deg": 84,
+    "sweep_max_deg": 96,
+    "max_residual_mm": 1.5,
+    "max_relative_residual": 0.003,
+    "minimum_samples": 4,
+    "maximum_samples": 200
+  },
+  "leaf": {
+    "thickness_min_mm": 8,
+    "thickness_max_mm": 85,
+    "minimum_side_fraction_of_radius": 0.70,
+    "parallel_side_deviation_mm": 2.5,
+    "hinge_start_min_mm": -80,
+    "hinge_start_max_mm": 100,
+    "outer_end_tolerance_mm": 100,
+    "cap_coordinate_tolerance_mm": 5,
+    "cap_end_tolerance_mm": 25,
+    "connection_tolerance_mm": 1.5,
+    "connection_hinge_exclusion_mm": 100,
+    "connection_hinge_exclusion_radius_fraction": 0.15
+  },
+  "required_evidence": ["quarter-circle fit", "two parallel leaf sides", "end closure", "shared hinge/radius geometry"],
+  "exclusions": ["nearby objects selected only by bounding box", "connectivity through hinge into host wall"],
+  "verification": "geometric match, followed by visual review; does not approve quantities"
+}

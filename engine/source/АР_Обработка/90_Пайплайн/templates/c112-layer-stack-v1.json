@@ -1,0 +1,16 @@
+{
+  "id": "c112-layer-stack-v1",
+  "version": 1,
+  "core_width_mm": 50,
+  "board_thickness_mm": 12.5,
+  "board_layers_per_side": 2,
+  "width_tolerance_mm": 1,
+  "minimum_length_mm": 600,
+  "minimum_interface_coverage": 0.95,
+  "maximum_parallel_deviation_mm": 0.5,
+  "required_evidence": ["white rectangular core with source hatch", "six parallel source interfaces", "12.5 + 12.5 + 50 + 12.5 + 12.5 mm sequence", "same longitudinal extent"],
+  "invariance": ["translation", "rotation", "mirror", "PDF path fragmentation"],
+  "core_role": "frame zone; infill material remains unspecified",
+  "scope": "vector PDF geometry; engineering composition pending review",
+  "requires_native_cad": false
+}

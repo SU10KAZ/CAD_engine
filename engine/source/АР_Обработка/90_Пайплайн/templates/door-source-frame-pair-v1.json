@@ -1,0 +1,17 @@
+{
+  "id": "door-source-frame-pair-v1",
+  "version": 1,
+  "scope": "fallback for independently detected offset-leaf swing doors",
+  "search_radius_mm": 220,
+  "minimum_short_side_mm": 4,
+  "minimum_long_side_mm": 20,
+  "minimum_face_area_mm2": 40,
+  "maximum_profile_distance_mm": 100,
+  "mirror_hausdorff_tolerance_mm": 3,
+  "mirror_area_relative_tolerance": 0.15,
+  "axis_source": "original paired parallel leaf faces, not the fitted circular arc",
+  "required_evidence": ["recognized leaf with two caps and host contacts", "closed PDF profile faces at both ends", "opposed mirror agreement", "independent source parts at the two ends"],
+  "frame_material_geometry": "union of source faces only; disconnected pieces remain disconnected",
+  "nominal_type_and_height": null,
+  "quantity_release_allowed": false
+}

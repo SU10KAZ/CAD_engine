@@ -1,0 +1,36 @@
+{
+  "id": "facade-glazing-profile-v1",
+  "version": 2,
+  "object_scope": "window or curtain-wall element; infill/operability are separate later attributes",
+  "host_context": "between structural supports on a facade",
+  "profile_outward_offset_min_mm": 140,
+  "profile_outward_offset_max_mm": 270,
+  "opening_length_min_mm": 500,
+  "opening_length_max_mm": 10000,
+  "longitudinal_line_min_mm": 500,
+  "parallel_profile_separation_min_mm": 15,
+  "parallel_profile_separation_max_mm": 120,
+  "normal_alignment_tolerance_mm": 0.2,
+  "require_complete_normal_profile": true,
+  "minimum_short_cross_profiles": 2,
+  "attachment_normal_max_mm": 280,
+  "attachment_along_max_mm": 140,
+  "attachment_search_mm": 140,
+  "wall_plane_tolerance_mm": 1,
+  "joint_face_search_mm": 800,
+  "joint_profile_min_span_mm": 35,
+  "joint_profile_max_span_mm": 80,
+  "joint_profile_typical_span_mm": 50,
+  "required_evidence": [
+    "multiple longitudinal profiles",
+    "short cross profiles",
+    "clear interval between structural supports"
+  ],
+  "exclusions": [
+    "monolithic wall material",
+    "insulation material itself",
+    "grid and dimension lines",
+    "lamella screens"
+  ],
+  "adaptation_required": "different facade systems require separate profile variants"
+}

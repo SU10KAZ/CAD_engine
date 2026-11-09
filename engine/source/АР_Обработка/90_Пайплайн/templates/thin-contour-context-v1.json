@@ -1,0 +1,15 @@
+{
+  "id": "thin-contour-context-v1",
+  "version": 1,
+  "collinear_tolerance_mm": 0.5,
+  "axis_long_dash_min_mm": 1200,
+  "axis_min_long_dashes": 3,
+  "axis_period_relative_tolerance": 0.02,
+  "axis_short_to_long_ratio": [0.01, 0.15],
+  "room_mark_max_size_mm": 3500,
+  "lift_profile_length_mm": [900, 3000],
+  "lift_label_max_distance_mm": 2000,
+  "lift_parallel_profile_gap_mm": [5, 100],
+  "required_context": ["dash sequence for axes", "closed frame enclosing room identifier", "lift label and paired profile geometry"],
+  "requires_native_cad": false
+}

@@ -1,0 +1,8 @@
+{
+  "id": "door-pair-v1",
+  "version": 1,
+  "maximum_closed_endpoint_gap_mm": 10,
+  "maximum_hinge_span_residual_mm": 10,
+  "required_evidence": ["two matched leaves", "closed endpoints meet", "hinge distance equals the sum of swing radii"],
+  "result": "one double-leaf opening with two persistent leaf IDs"
+}

@@ -1,0 +1,16 @@
+{
+  "id": "existing-plaster-20-v1",
+  "version": 1,
+  "thickness_mm": 20,
+  "thickness_tolerance_mm": 1,
+  "minimum_length_mm": 400,
+  "minimum_base_coverage": 0.95,
+  "base_tolerance_mm": 1,
+  "junction_tolerance_mm": 22,
+  "opening_termination_max_hinge_distance_mm": 150,
+  "required_evidence": ["source contour outside recognized host", "parallel host boundary at 20 mm", "source junctions or recognized PDF door opening at both terminations", "annotation, equipment and board-interface exclusions"],
+  "binder": null,
+  "work_scope_confirmed": false,
+  "quantity_release_allowed": false,
+  "requires_native_cad": false
+}

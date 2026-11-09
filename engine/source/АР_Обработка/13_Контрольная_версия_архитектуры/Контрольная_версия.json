@@ -1,0 +1,10 @@
+{
+  "engine_files": [],
+  "protected_artifacts": [
+    {
+      "path": "00_Исходники/Происхождение.json",
+      "sha256": "4d39e66b6e2c282116f44617c4823aad8ee5bfc20b54acd34e52c23db72b0bd1"
+    }
+  ],
+  "version": "synthetic-package-smoke-only"
+}

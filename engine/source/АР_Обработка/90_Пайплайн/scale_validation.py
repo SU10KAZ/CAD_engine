@@ -1,0 +1,450 @@
+"""Dimension-chain scale checks from PDF ink, without CAD or nominal-size priors.
+
+Select dimension intervals geometrically before inspecting their numeric ratio.
+Split at every tick, including ticks inside an extended/shared dimension line.
+Whole collinear chains stay together in the fit/held-out split.
+"""
+from __future__ import annotations
+import collections
+import json
+import math
+import re
+import statistics
+import pipeline as p
+import numpy as np
+from shapely.geometry import LineString, Point
+from shapely.strtree import STRtree
+
+
+APARTMENT_LABEL = re.compile(r'Кв\.?\s*(\d+)', re.IGNORECASE)
+
+
+def native_spans(page,crop):
+    """Keep the actual text quadrilateral for rotated/mirrored associations."""
+    rows=[]
+    for block_index,block in enumerate(page.get_text('dict')['blocks']):
+        lines=block.get('lines',[])
+        apartment_labels=collections.defaultdict(list)
+        for line_index,line in enumerate(lines):
+            text=' '.join(span['text'].strip() for span in line['spans'])
+            match=APARTMENT_LABEL.fullmatch(text)
+            if match:
+                apartment_labels[match[1]].append((line_index,line,text))
+        for line in lines:
+            direction=p.fitz.Point(*line['dir'])*page.rotation_matrix-p.fitz.Point(0,0)*page.rotation_matrix
+            for span in line['spans']:
+                rect=p.displayed_rect(page,span['bbox'])
+                if not crop.intersects(rect):continue
+                quad=p.fitz.recover_quad(line['dir'],span)
+                row={'text':span['text'],'bbox':list(rect),'size':span['size'],
+                    'angle':math.degrees(math.atan2(-direction.y,direction.x)),
+                    'quad':[list(q*page.rotation_matrix)for q in quad]}
+                for line_index,tag,text in apartment_labels.get(span['text'].strip(),()):
+                    # The source may print both a full tag and an overlaid
+                    # numeric span. Keep equal dimensions elsewhere eligible.
+                    ux,uy=tag['dir']
+                    x,y=span['origin'];tx,ty=tag['spans'][0]['origin']
+                    bbox=p.fitz.Rect(tag['bbox'])+(-.01,-.01,.01,.01)
+                    if (line['dir']==tag['dir'] and abs((x-tx)*uy-(y-ty)*ux)<=.01
+                            and bbox.contains(p.fitz.Rect(span['bbox']))):
+                        row['apartment_label_context']={'text':text,'block_index':block_index,'line_index':line_index}
+                        break
+                rows.append(row)
+    return rows
+
+
+def pdf_segments(page,drawings,crop):
+    result=[]
+    for sid,d in enumerate(drawings):
+        if d['type']not in ('s','fs')or not p.isgray(d.get('color'),0):continue
+        if not p.overlaps(crop,p.displayed_rect(page,d['rect'])):continue
+        for part,item in enumerate(d['items']):
+            if item[0]!='l':continue
+            a,b=item[1]*page.rotation_matrix,item[2]*page.rotation_matrix
+            if abs(a-b)<1e-5:continue
+            result.append({'a':list(a),'b':list(b),'width':d.get('width')or 0,
+                'source_path':sid,'item':part,'dashes':d.get('dashes')})
+    return result
+
+
+
+def _source_line_tick_pairs(ticks, segment_indices, segments, axis, font, tolerance):
+    """An overlapping total may span intermediate ticks on the same chain."""
+    result={}
+    for index in segment_indices:
+        segment=segments[index]
+        lo,hi=sorted(float(np.array(point)@axis)for point in (segment['a'],segment['b']))
+        inside=[tick for tick in ticks if lo<=tick['position']<=hi]
+        if len(inside)<2:
+            continue
+        first,last=inside[0],inside[-1]
+        leading,trailing=first['position']-lo,hi-last['position']
+        if tolerance<min(leading,trailing) and max(leading,trailing)<=font and abs(leading-trailing)<=tolerance:
+            key=(first['position'],last['position'])
+            result[key]=(first,last,[segment['source_path'],segment['item']])
+    return result
+
+def dimension_candidates(segments,spans,*,text_edge_fraction=0,include_source_totals=False,text_above_only=False):
+    numeric=[];rejected=[];font_sizes=[]
+    for index,row in enumerate(spans):
+        label=re.sub(r'[\s\u00a0\u202f]','',row['text'])
+        if re.fullmatch(r'\d{3,6}',label)and 500<=int(label)<=200000:
+            # Retain the source drawing tolerances. This exclusion changes
+            # label eligibility, never the tick or line detection thresholds.
+            font_sizes.append(row.get('size',6))
+            if 'apartment_label_context' in row:
+                rejected.append({'span_index':index,'label_mm':int(label),'label_bbox':row['bbox'],
+                    'reason':'native_apartment_number','apartment_label_context':row['apartment_label_context']})
+                continue
+            numeric.append((index,row,int(label)))
+    if not numeric:return [],rejected
+    font=statistics.median(font_sizes)
+    tolerance=max(.005,font*.002)
+    widths=[q['width']for q in segments if q['width']>0]
+    thin=sorted(widths)[len(widths)//4]if widths else .24
+    lines=[LineString([q['a'],q['b']])for q in segments]
+    tree=STRtree(lines)
+    # Use the centre of a whole slash. Intersecting its edge at an unrelated
+    # nearby wall line would shift the measured endpoints by several mm.
+    heavy=[i for i,q in enumerate(segments)if q['width']>=thin*1.5 and font*.15<=lines[i].length<=font*2.2]
+    endpoints=collections.defaultdict(list)
+    for i in heavy:
+        for end in ('a','b'):
+            point=np.array(segments[i][end]);other=np.array(segments[i]['b'if end=='a'else'a'])
+            endpoints[tuple(round(float(q)/tolerance)for q in point)].append((i,point,(other-point)/lines[i].length))
+    markers=[]
+    for rows in endpoints.values():
+        pairs=[(a,b)for a in rows for b in rows if a[0]<b[0] and float(a[2]@b[2])<-.999]
+        if not pairs:continue
+        a,b=pairs[0];markers.append({'point':a[1],'direction':a[2],
+            'width':min(segments[a[0]]['width'],segments[b[0]]['width']),
+            'source_parts':[[segments[i]['source_path'],segments[i]['item']]for i in (a[0],b[0])]})
+    joined={tuple(q)for m in markers for q in m['source_parts']}
+    for i in heavy:
+        row=segments[i]
+        if (row['source_path'],row['item'])in joined:continue
+        a,b=np.array(row['a']),np.array(row['b']);u=(b-a)/lines[i].length
+        markers.append({'point':(a+b)/2,'direction':u,'width':row['width'],
+            'source_parts':[[row['source_path'],row['item']]]})
+    marker_tree=STRtree([Point(q['point'])for q in markers])
+    chains={}
+    for sid,segment in enumerate(segments):
+        if segment['width']<=0 or segment['width']>thin*1.4 or segment.get('dashes')not in (None,'[] 0','[ ] 0'):continue
+        a,b=np.array(segment['a']),np.array(segment['b']);delta=b-a;length=float(np.linalg.norm(delta))
+        if length<font*.8:continue
+        u=delta/length
+        if u[0]<-1e-8 or(abs(u[0])<1e-8 and u[1]<0):u=-u
+        n=np.array([-u[1],u[0]])
+        angle=math.atan2(u[1],u[0]);offset=float(a@n)
+        key=(round(angle,5),round(offset/tolerance))
+        if key not in chains:chains[key]={'u':u,'n':n,'offset':offset,'segments':[],'ticks':{}}
+        chain=chains[key];chain['segments'].append(sid)
+        for ti in marker_tree.query(lines[sid].buffer(tolerance)):
+            tick=markers[int(ti)];v=tick['direction']
+            if tick['width']<segment['width']*1.5:continue
+            # Architectural slashes, not perpendicular extension lines.
+            if not .5<=abs(float(v@u))<=.87:continue
+            crossing=tick['point']
+            if abs(float(crossing@n)-offset)>tolerance:continue
+            along=float((crossing-a)@(delta/length))
+            if not -tolerance<=along<=length+tolerance:continue
+            extensions=[]
+            for ei in tree.query(Point(crossing).buffer(tolerance)):
+                ei=int(ei);edge=segments[ei];direction=(np.array(edge['b'])-edge['a'])/lines[ei].length
+                if edge['width']<=segment['width']*1.4 and abs(float(direction@u))<.015 and lines[ei].length>=font*.35:
+                    extensions.append([edge['source_path'],edge['item']])
+            if not extensions:continue
+            x=float(crossing@u);tk=round(x/tolerance)
+            entry=chain['ticks'].setdefault(tk,{'position':x,'source_parts':[],'extension_parts':[]})
+            entry['source_parts'].extend(tick['source_parts']);entry['extension_parts'].extend(extensions)
+    intervals=[]
+    for chain_id,(key,chain)in enumerate(sorted(chains.items()),1):
+        ticks=sorted(chain['ticks'].values(),key=lambda q:q['position'])
+        u,n=chain['u'],chain['n'];off=chain['offset']
+        totals=_source_line_tick_pairs(ticks,chain['segments'],segments,u,font,tolerance)if include_source_totals else {}
+        pairs={(a['position'],b['position']):(a,b)for a,b in zip(ticks,ticks[1:])}
+        pairs.update({key:(a,b)for key,(a,b,_)in totals.items()})
+        for key,(first,last)in pairs.items():
+            lo,hi=first['position'],last['position']
+            if hi-lo<font*.7:continue
+            aa,bb=u*lo+n*off,u*hi+n*off
+            # Fragmented linework must cover the complete interval. A pair of
+            # nearby slashes alone cannot create a dimension line.
+            coverage=[]
+            for index in chain['segments']:
+                xs=sorted(float(np.array(q)@u)for q in (segments[index]['a'],segments[index]['b']))
+                if xs[1]>=lo-tolerance and xs[0]<=hi+tolerance:coverage.append((max(lo,xs[0]),min(hi,xs[1]),index))
+            end=lo;support=[]
+            for start,finish,index in sorted(coverage):
+                if start>end+tolerance:break
+                if finish>end:end=finish;support.append(index)
+            if end<hi-tolerance:continue
+            intervals.append({'chain_id':chain_id,'u':u,'n':n,'offset':off,'lo':lo,'hi':hi,
+                'endpoints_pt':[aa.tolist(),bb.tolist()],
+                'source_line_parts':[[segments[i]['source_path'],segments[i]['item']]for i in support],
+                'dimension_tick_parts':[first['source_parts'],last['source_parts']],
+                'extension_line_parts':[first['extension_parts'],last['extension_parts']]})
+            if key in totals:
+                intervals[-1]['source_line_terminal_tick_part']=totals[key][2]
+    candidates=[]
+    for index,span,value in numeric:
+        theta=math.radians(span['angle']);direction=np.array([math.cos(theta),-math.sin(theta)])
+        b=span['bbox'];center=np.array([(b[0]+b[2])/2,(b[1]+b[3])/2]);size=span.get('size',font)
+        matches=[];opposite_side=False
+        for interval in intervals:
+            u,n=interval['u'],interval['n']
+            if abs(float(direction@u))<.985:continue
+            vertices=span.get('quad',[(b[0],b[1]),(b[2],b[1]),(b[2],b[3]),(b[0],b[3])])
+            normal_extent=[float(np.array(point)@n)for point in vertices]
+            # PDF font quads include a small descender/shear overhang beyond
+            # the visible digits. A source-format fallback can allow only
+            # that edge band; lines crossing the text interior still fail.
+            edge_tolerance=tolerance+size*text_edge_fraction
+            if min(normal_extent)+edge_tolerance<interval['offset']<max(normal_extent)-edge_tolerance:continue
+            x=float(center@u);gap=abs(float(center@n)-interval['offset'])
+            lo,hi=interval['lo'],interval['hi'];length=hi-lo
+            if gap>size*1.5 or not lo+length*.08-tolerance<=x<=hi-length*.08+tolerance:continue
+            if text_above_only and float(direction@u)*(float(center@n)-interval['offset'])>=0:
+                opposite_side=True
+                continue
+            score=gap/size+abs(x-(lo+hi)/2)/length
+            matches.append((score,interval))
+        if not matches:
+            rejected.append({'span_index':index,'label_mm':value,'label_bbox':b,
+                'reason':'source_text_on_opposite_side_of_dimension_line'if opposite_side else'no_geometric_tick_pair_and_dimension_line'});continue
+        _,selected=min(matches,key=lambda q:q[0])
+        length=selected['hi']-selected['lo'];u=selected['u']
+        candidates.append({k:v for k,v in selected.items()if k not in ('u','n','offset','lo','hi')})
+        candidates[-1].update(label_mm=value,length_pt=length,scale_mm_per_pt=value/length,
+            label_bbox=b,span_index=index,axis_angle_deg=math.degrees(math.atan2(u[1],u[0]))%180,
+            measured_between='source_dimension_ticks',association_uses_nominal_scale=False,
+            text_edge_tolerance_fraction=text_edge_fraction)
+    # One numeric label and one tick interval each; retain conflicts for review.
+    unique={}
+    for row in candidates:
+        key=tuple(round(v,4)for point in row['endpoints_pt']for v in point)
+        if key in unique and unique[key]['label_mm']!=row['label_mm']:
+            rejected.append({**row,'reason':'multiple_numeric_labels_for_one_tick_interval'})
+        else:unique[key]=row
+    return list(unique.values()),rejected
+
+
+def orthogonal_axes(values):
+    return any(abs(math.sin(math.radians(a-b)))>.9 for a in values for b in values)
+
+
+def balanced_chain_holdout(rows,groups):
+    """Balance counts using complete source chains, not errors or scale values."""
+    counts=collections.Counter(q['chain_id']for q in rows)
+    combined={0:()}
+    for angle,ids in sorted(groups.items()):
+        ids=sorted(set(ids))
+        if len(ids)<2:options={0:()}
+        else:
+            options={0:()}
+            for id in ids:
+                for count,chosen in list(options.items()):
+                    key=count+counts[id];candidate=chosen+(id,)
+                    if key not in options or candidate<options[key]:options[key]=candidate
+            total=sum(counts[id]for id in ids)
+            options={k:v for k,v in options.items()if 0<k<total}
+        next_options={}
+        for first,held in combined.items():
+            for second,choice in options.items():
+                key=first+second;candidate=tuple(sorted(held+choice))
+                if key not in next_options or candidate<next_options[key]:next_options[key]=candidate
+        combined=next_options
+    accepted=[];total=len(rows)
+    for count,ids in combined.items():
+        held=set(ids)
+        if min(count,total-count)<3:continue
+        fit_axes={round(q['axis_angle_deg']/5)*5%180 for q in rows if q['chain_id']not in held}
+        hold_axes={round(q['axis_angle_deg']/5)*5%180 for q in rows if q['chain_id']in held}
+        if orthogonal_axes(fit_axes)and orthogonal_axes(hold_axes):accepted.append((abs(total-2*count),ids))
+    return set(min(accepted)[1])if accepted else None
+
+
+def validate_candidates(candidates,printed_scales=(),existing_scale=None):
+    if not candidates:return {'status':'unknown','controls':[],'release_allowed':False}
+    # Consensus rejects geometric associations only with an explicit conflict
+    # record. An anchored conflict keeps the global result open for review.
+    seed=max(candidates,key=lambda a:sum(abs(b['scale_mm_per_pt']/a['scale_mm_per_pt']-1)<=.002 for b in candidates))
+    seed_scale=seed['scale_mm_per_pt']
+    chosen=[]
+    conflicts=[]
+    for row in candidates:
+        # A short, correctly anchored dimension can exceed the relative
+        # consensus band and still satisfy the absolute dimension tolerance.
+        tolerance=max(8,.0015*row['label_mm'])
+        residual=abs(row['length_pt']*seed_scale-row['label_mm'])
+        if abs(row['scale_mm_per_pt']/seed_scale-1)<=.002 or residual<=tolerance:
+            chosen.append({**row,'tolerance_mm':tolerance})
+        else:
+            conflicts.append(row)
+    groups=collections.defaultdict(list)
+    for row in chosen:
+        # Opposite/mirrored text directions describe the same geometric axis.
+        orientation=round(row['axis_angle_deg']/5)*5%180
+        groups[orientation].append(row['chain_id'])
+    heldout=set()
+    for orientation,ids in groups.items():heldout.update(sorted(set(ids))[1::2])
+    fit=[q for q in chosen if q['chain_id']not in heldout]
+    controls=[q for q in chosen if q['chain_id']in heldout]
+    partition='interleaved_whole_source_chains'
+    if min(len(fit),len(controls))<3:
+        balanced=balanced_chain_holdout(chosen,groups)
+        if balanced is not None:
+            heldout=balanced;partition='whole_source_chains_balanced_by_label_counts_only'
+            fit=[q for q in chosen if q['chain_id']not in heldout]
+            controls=[q for q in chosen if q['chain_id']in heldout]
+    scale=statistics.median(q['scale_mm_per_pt']for q in fit)if fit else None
+    for row in chosen:
+        row['role']='held_out'if row['chain_id']in heldout else'fit'
+        row['fitted_measured_mm']=row['length_pt']*scale if scale else None
+        row['residual_mm']=row['fitted_measured_mm']-row['label_mm']if scale else None
+        row['within_tolerance']=scale is not None and abs(row['residual_mm'])<=row['tolerance_mm']
+        if existing_scale:
+            row['existing_cad_residual_mm']=row['length_pt']*existing_scale-row['label_mm']
+            row['existing_cad_within_tolerance']=abs(row['existing_cad_residual_mm'])<=row['tolerance_mm']
+    directions=sorted(groups)
+    independent_axes=orthogonal_axes(directions)
+    holdout_axes={round(q['axis_angle_deg']/5)*5%180 for q in controls}
+    fit_axes={round(q['axis_angle_deg']/5)*5%180 for q in fit}
+    denominator=scale*72/25.4 if scale else None
+    printed_ok=not printed_scales or any(abs(denominator/q-1)<=.005 for q in printed_scales)
+    passed=(len(controls)>=3 and len(fit)>=3 and independent_axes and orthogonal_axes(holdout_axes)and orthogonal_axes(fit_axes)
+        and all(q['within_tolerance']for q in chosen)and not conflicts and printed_ok)
+    return {'status':'dimension_checks_passed'if passed else'needs_review',
+        'method':'geometric_tick_intervals_with_whole_chain_holdout','mm_per_pdf_point_fitted':scale,
+        'existing_cad_mm_per_pdf_point':existing_scale,'scale_denominator_fitted':denominator,
+        'printed_scale_labels':list(printed_scales),'printed_scale_consistent':printed_ok,
+        'fit_controls':len(fit),'heldout_controls':len(controls),
+        'fit_chains':len({q['chain_id']for q in fit}),'heldout_chains':len(heldout),
+        'holdout_partition':partition,'partition_uses_numeric_values_or_residuals':False,
+        'fit_and_holdout_chains_disjoint':not({q['chain_id']for q in fit}&heldout),
+        'independent_axes':independent_axes,'controls':chosen,'anchored_conflicts':conflicts,
+        'existing_cad_scale_validated':bool(existing_scale and passed and all(q['existing_cad_within_tolerance']for q in chosen)),
+        'scale_engineering_acceptance':'not_inferred_from_node_acceptance',
+        'release_allowed':False,'quantity_release_allowed':False}
+
+
+
+def _recover_source_totals(page, drawings, spans, printed_scales, existing_scale, base):
+    rejected=base.get('unassociated_numeric_labels',[])
+    duplicate_indices={q['span_index']for q in rejected if q['reason']=='multiple_numeric_labels_for_one_tick_interval'}
+    if (page is None or not duplicate_indices or base.get('anchored_conflicts')
+            or not all(q['within_tolerance']for q in base['controls'])):
+        return None
+    candidates,remaining=dimension_candidates(pdf_segments(page,drawings,page.rect),spans,
+        text_edge_fraction=base['text_edge_tolerance_fraction'],include_source_totals=True)
+    old={q['span_index']:q['endpoints_pt']for q in base['controls']}
+    bound={q['span_index']:q for q in candidates}
+    if not all(i in bound and bound[i]['endpoints_pt']==ends for i,ends in old.items()):
+        return None
+    if not all(i in bound and bound[i].get('source_line_terminal_tick_part')for i in duplicate_indices):
+        return None
+    kept=set(old)|duplicate_indices
+    if any(q['reason']=='multiple_numeric_labels_for_one_tick_interval' and q['span_index']in kept for q in remaining):
+        return None
+    result=validate_candidates([q for q in candidates if q['span_index']in kept],printed_scales,existing_scale)
+    if result['status']!='dimension_checks_passed':
+        return None
+    result.update(unassociated_numeric_labels=[q for q in rejected if q['span_index']not in duplicate_indices],
+        text_edge_tolerance_fraction=base['text_edge_tolerance_fraction'],
+        association_variant='native_total_line_terminal_ticks_preserve_view_label_scope',
+        source_total_recovery={'preserved_tick_pair_count':len(old),'recovered_span_indices':sorted(duplicate_indices),
+            'expanded_native_stroke_scope':'full_page','expanded_numeric_label_scope':False})
+    return result
+
+def _text_above_associated_line(candidate,span):
+    x0,y0,x1,y1=span['bbox']
+    a,b=candidate['endpoints_pt']
+    angle=math.radians(span['angle'])
+    dx=(x0+x1-a[0]-b[0])/2;dy=(y0+y1-a[1]-b[1])/2
+    return dx*math.sin(angle)+dy*math.cos(angle)<0
+
+
+def analyze(page,drawings,crop,spans,printed_scales=(),existing_scale=None):
+    segments=pdf_segments(page,drawings,crop)
+    def attempt(fraction,*,text_above_only=False):
+        candidates,rejected=dimension_candidates(segments,spans,text_edge_fraction=fraction,text_above_only=text_above_only)
+        result=validate_candidates(candidates,printed_scales,existing_scale)
+        result['unassociated_numeric_labels']=rejected
+        result['text_edge_tolerance_fraction']=fraction
+        if any(q['reason']=='multiple_numeric_labels_for_one_tick_interval'for q in rejected):
+            result['status']='needs_review';result['existing_cad_scale_validated']=False
+        return result
+    strict=attempt(0)
+    if strict['status']=='dimension_checks_passed':return strict
+    padded=attempt(.03)
+    padded['strict_text_clearance_attempt']={k:strict.get(k)for k in(
+        'status','mm_per_pdf_point_fitted','fit_controls','heldout_controls','fit_chains','heldout_chains')}
+    if padded['status']=='dimension_checks_passed':
+        padded['association_variant']='font_quad_edge_overhang_with_unchanged_source_tick_centres'
+        return padded
+    base=padded if len(padded.get('controls',[]))>len(strict.get('controls',[]))else strict
+    recovered=_recover_source_totals(page,drawings,spans,printed_scales,existing_scale,base)
+    if recovered:
+        return recovered
+    conflicts=base.get('anchored_conflicts',[])
+    if (conflicts and base.get('controls')
+            and all(q['within_tolerance'] and _text_above_associated_line(q,spans[q['span_index']])for q in base['controls'])
+            and not any(_text_above_associated_line(q,spans[q['span_index']])for q in conflicts)):
+        reviewed=attempt(base['text_edge_tolerance_fraction'],text_above_only=True)
+        prior={q['span_index']:q['endpoints_pt']for q in base['controls']}
+        later={q['span_index']:q['endpoints_pt']for q in reviewed['controls']}
+        if reviewed['status']=='dimension_checks_passed' and all(later.get(i)==ends for i,ends in prior.items()):
+            reviewed.update(association_variant='native_glyph_side_preserves_existing_tick_pairs',
+                source_text_side_recovery={'preserved_tick_pair_count':len(prior),
+                    'opposite_side_span_indices':[q['span_index']for q in conflicts]})
+            return reviewed
+    # Keep incomplete evidence visible for diagnosis; never discard anchored
+    # conflicts or weaken the independent-chain acceptance requirements.
+    if len(padded.get('controls',[]))>len(strict.get('controls',[])):return padded
+    strict['font_edge_attempt']={k:padded.get(k)for k in(
+        'status','mm_per_pdf_point_fitted','fit_controls','heldout_controls')}
+    return strict
+
+
+def load_approved_exclusion(root, scope, source_sha256):
+    path=(root/scope['path']).resolve()
+    if not path.is_relative_to(root/'Отзывы_пользователя') or p.digest(path)!=scope['sha256']:
+        raise ValueError('Scale exclusion must match the registered user decision')
+    receipt=json.loads(path.read_bytes())
+    if (receipt['schema']!='cad-approved-source-dimension-exclusion-v1'
+            or receipt['source_sha256']!=source_sha256 or receipt['scope']!='scale_controls_only'
+            or receipt['approved_label_mm']!=1200 or receipt['engineering_acceptance'] or receipt['quantity_release_allowed']):
+        raise ValueError('Scale exclusion has the wrong source or authority')
+    return {**receipt,'receipt_sha256':scope['sha256']}
+
+
+def analyze_approved_exclusion(page,drawings,crop,spans,printed_scales,existing_scale,case,receipt_sha256):
+    baseline=analyze(page,drawings,crop,spans,printed_scales,existing_scale)
+    conflict=case['conflict']
+    index=conflict['span_index']
+    if (list(crop)!=case['crop_pdf_display_pt'] or page.number+1!=case['pdf_page']
+            or baseline.get('anchored_conflicts')!=[conflict] or conflict['label_mm']!=1200
+            or index>=len(spans) or spans[index]['bbox']!=conflict['label_bbox']
+            or spans[index]['text']!=case['native_label_text'] or spans[index]['quad']!=case['native_label_quad']):
+        baseline['authorized_exclusion_applied']=False
+        baseline['authorized_exclusion_reason']='registered_source_label_or_ticks_do_not_match'
+        return baseline
+    filtered=list(spans)
+    filtered[index]={**spans[index],'text':''}
+    candidates,rejected=dimension_candidates(pdf_segments(page,drawings,crop),filtered,
+        text_edge_fraction=case['text_edge_tolerance_fraction'])
+    result=validate_candidates(candidates,printed_scales,existing_scale)
+    bound={q['span_index']:q['endpoints_pt']for q in result['controls']}
+    expected={q['span_index']:q['endpoints_pt']for q in case['original_controls']}
+    if (result['status']!='dimension_checks_passed' or bound!=expected
+            or any(q['reason']=='multiple_numeric_labels_for_one_tick_interval'for q in rejected)):
+        baseline['authorized_exclusion_applied']=False
+        baseline['authorized_exclusion_reason']='remaining_independent_chain_check_did_not_reproduce'
+        return baseline
+    result.update(unassociated_numeric_labels=rejected,authorized_exclusion_applied=True,
+        association_variant='user_approved_exact_native_scale_control_exclusion',
+        text_edge_tolerance_fraction=case['text_edge_tolerance_fraction'],
+        authorized_excluded_dimension={'source_conflict':conflict,'decision_receipt_sha256':receipt_sha256,
+            'fitted_interval_mm':conflict['length_pt']*result['mm_per_pdf_point_fitted'],
+            'dimension_discrepancy_remains_open':True})
+    return result

@@ -1,0 +1,9 @@
+{
+ "id":"local-source-glazing-v1","version":1,
+ "purpose":"Local native profile pairs and cross profiles at recessed facade portions, independent of four global facade extremes",
+ "required_evidence":["two actual parallel source profiles","at least two groups of original cross profiles","source opaque supports at both ends","little opaque material in the profile corridor"],
+ "facade_context":"opposite outside and inside probes after source opening and profile topology barriers",
+ "dense_regular_short_bars_rejected":true,
+ "nominal_height_mm":null,"window_or_full_height_glazing":null,"product_system":null,
+ "quantity_release_allowed":false
+}

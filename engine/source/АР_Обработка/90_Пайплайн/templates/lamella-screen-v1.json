@@ -1,0 +1,13 @@
+{
+  "id": "lamella-screen-v1",
+  "version": 1,
+  "minimum_repeated_bar_groups": 8,
+  "bar_edge_merge_mm": 110,
+  "minimum_bar_depth_mm": 100,
+  "maximum_bar_depth_mm": 350,
+  "spacing_relative_tolerance": 0.25,
+  "minimum_regular_spacing_fraction": 0.75,
+  "class": "lamella_or_grille_screen",
+  "is_window": false,
+  "evidence": "repeated transverse bars, distinct from longitudinal window profiles; user review of technical niche"
+}

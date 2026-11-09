@@ -1,0 +1,14 @@
+{
+  "id": "door-offset-leaf-v1",
+  "version": 1,
+  "minimum_leaf_radius_fraction": 0.6,
+  "maximum_radial_angle_deg": 3,
+  "hinge_offset_max_mm": 100,
+  "tip_offset_max_mm": 110,
+  "normal_offset_max_mm": 100,
+  "parallel_deviation_mm": 2.5,
+  "cap_tolerance_mm": 1.5,
+  "required_evidence": ["existing quarter-circle", "two parallel original source leaf faces", "both end caps supported by source ink", "two independent closed-position host contacts"],
+  "quantity_release_allowed": false,
+  "material_and_nominal_size": null
+}

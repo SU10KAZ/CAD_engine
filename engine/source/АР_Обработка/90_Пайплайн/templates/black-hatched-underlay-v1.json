@@ -1,0 +1,8 @@
+{
+  "id": "black-hatched-underlay-v1", "version": 1,
+  "minimum_effective_width_mm": 25, "maximum_effective_width_mm": 300,
+  "minimum_source_boundary_fraction": 0.9, "minimum_convention_instances": 3,
+  "required_evidence": ["native closed white filled region", "at least three contained diagonal source strokes", "source ink covering at least 90 percent of the boundary"],
+  "exclusions": ["faces created only by polygonizing ramp/floor lines", "texture clipped from a larger floor region"],
+  "nominal_material_and_thickness": null, "quantity_release_allowed": false
+}

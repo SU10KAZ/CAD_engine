@@ -1,0 +1,11 @@
+{
+  "id": "door-leaf-source-axis-v1",
+  "version": 1,
+  "purpose": "Closed source leaf faces measured on their own physical axis when the fitted swing endpoint has chord or radius sampling deviation",
+  "priority": "Only after all established leaf templates; previously assigned source parts remain reserved",
+  "required_evidence": ["native quarter-circle", "closed physical leaf profile", "long original leaf edge", "hinge and tip agreement", "original leaf template dimensions and occupancy"],
+  "angle_uses_unit_endpoint_direction": true,
+  "circle_fit_replaces_source_geometry": false,
+  "nominal_type_height_and_width": null,
+  "quantity_release_allowed": false
+}

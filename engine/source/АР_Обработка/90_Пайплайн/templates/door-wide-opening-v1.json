@@ -1,0 +1,19 @@
+{
+  "id": "door-wide-opening-v1",
+  "version": 1,
+  "object_scope": "door leaf contour and swing arc near 170 degrees",
+  "leaf_template": "door-swing-v1",
+  "circle": {
+    "radius_min_mm": 330,
+    "radius_max_mm": 1850,
+    "sweep_min_deg": 164,
+    "sweep_max_deg": 176,
+    "max_residual_mm": 1.5,
+    "max_relative_residual": 0.003,
+    "minimum_samples": 4,
+    "maximum_samples": 200
+  },
+  "required_evidence": ["circle fit", "leaf sides and end closure", "shared hinge and radius", "no source parts shared with previously matched doors"],
+  "unmatched_arc_policy": "review candidate only; do not include in confirmed geometric matches",
+  "verification": "geometrically matched, pending manual review"
+}
