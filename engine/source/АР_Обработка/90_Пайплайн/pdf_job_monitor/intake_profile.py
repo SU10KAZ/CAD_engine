@@ -43,6 +43,9 @@ _REFERENCE = re.compile(
     r"\b(?:разрез\w*|фасад\w*|узел|узлы|узлов|детал\w*|сечени\w*|развертк\w*)\b",
     re.IGNORECASE,
 )
+# A plan title may follow a prefix ("Корпус 9. Секция 3. План 14 этажа"), but not a reference
+# word or a mention ("см. план 1 этажа", "по плану").
+_MENTION_TAIL = re.compile(r"(?:\bсм\.?|\bсогл\w*\.?|\bпо|\bна|\bк|\bот)\s*$", re.IGNORECASE)
 # Table-of-contents style lines: leader dots or "лист N" / trailing page refs.
 _TOC = re.compile(
     r"(?:\.{3,}|…{2,}|\bсодержание\b|\bведомость\s+(?:рабочих\s+)?чертежей\b|"
@@ -110,6 +113,15 @@ def _lines(page: pymupdf.Page) -> list[tuple[str, float]]:
     return out
 
 
+def _is_title(pattern: re.Pattern[str], head: str) -> bool:
+    """The plan pattern occurs in the line, preceded by neither a reference word nor a mention."""
+    found = pattern.search(head)
+    if found is None:
+        return False
+    before = head[: found.start()]
+    return not (_REFERENCE.search(before) or _MENTION_TAIL.search(before))
+
+
 def _is_toc(text: str) -> bool:
     return bool(_TOC.search(text) or _TOC_LINE_TAIL.search(text))
 
@@ -137,16 +149,17 @@ def _classify(lines: list[tuple[str, float]]) -> tuple[str, str, str]:
     hits: dict[str, list[str]] = {"roof_plan": [], "floor_plan": [], "technical_plan": []}
     refs: list[str] = []
     for text, _ in cands:
-        # Only treat a match as a title if the line starts with it (not a mention).
+        # A line starting with a reference word stays a reference. A plan title may follow a
+        # prefix ("Корпус 9. Секция 3. План 14 этажа"), but not a reference word or a mention.
         head = text.lstrip(" «\"'")
-        if _ROOF.match(head):
-            hits["roof_plan"].append(text)
-        elif _TECH.match(head):
-            hits["technical_plan"].append(text)
-        elif _FLOOR.match(head):
-            hits["floor_plan"].append(text)
-        elif _REFERENCE.match(head):
+        if _REFERENCE.match(head):
             refs.append(text)
+        elif _is_title(_ROOF, head):
+            hits["roof_plan"].append(text)
+        elif _is_title(_TECH, head):
+            hits["technical_plan"].append(text)
+        elif _is_title(_FLOOR, head):
+            hits["floor_plan"].append(text)
 
     kinds = [k for k, v in hits.items() if v]
     if len(kinds) == 1:

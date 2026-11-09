@@ -448,3 +448,40 @@ def analyze_approved_exclusion(page,drawings,crop,spans,printed_scales,existing_
             'fitted_interval_mm':conflict['length_pt']*result['mm_per_pdf_point_fitted'],
             'dimension_discrepancy_remains_open':True})
     return result
+
+
+# Operator calibration: the human-set scale is the view scale; dimension chains only verify it.
+CALIBRATION_REVIEW_TOLERANCE = 0.01
+CALIBRATION_REJECT_TOLERANCE = 0.05
+CALIBRATION_REJECTED_REASON = 'Калибровка расходится с размерами чертежа — проверьте калибровку'
+CALIBRATION_UNCONFIRMED_REASON = 'Калибровка не подтверждена размерами'
+
+
+def operator_calibration(operator_mm_per_pt, calibration_id, dimension_mm_per_pt=None):
+    """Compare the operator scale with the dimension-chain scale; both are real mm per PDF point.
+
+    Published status: passed | needs_review | failed (chain-only scale.json keeps dimension_checks_passed).
+    Only failed withholds the DXF.
+    """
+    operator = float(operator_mm_per_pt)
+    if not math.isfinite(operator) or operator <= 0:
+        raise ValueError('Калибровка масштаба: mm_per_pt должен быть положительным числом.')
+    dimension = dimension_mm_per_pt
+    if dimension is not None:
+        dimension = float(dimension)
+        if not math.isfinite(dimension) or dimension <= 0:
+            dimension = None
+    deviation = abs(operator / dimension - 1) if dimension is not None else None
+    if deviation is None:
+        status, reason = 'needs_review', CALIBRATION_UNCONFIRMED_REASON
+    elif deviation <= CALIBRATION_REVIEW_TOLERANCE:
+        status, reason = 'passed', 'Калибровка подтверждена размерами чертежа'
+    elif deviation <= CALIBRATION_REJECT_TOLERANCE:
+        status = 'needs_review'
+        reason = f'Калибровка отличается от размеров чертежа на {deviation * 100:.1f} % — проверьте калибровку'
+    else:
+        status, reason = 'failed', CALIBRATION_REJECTED_REASON
+    return {'status': status, 'source': 'operator_calibration', 'operator_mm_per_pt': operator,
+        'calibration_id': calibration_id, 'dimension_mm_per_pt': dimension, 'deviation': deviation,
+        'tolerances': {'review': CALIBRATION_REVIEW_TOLERANCE, 'reject': CALIBRATION_REJECT_TOLERANCE},
+        'reason': reason}

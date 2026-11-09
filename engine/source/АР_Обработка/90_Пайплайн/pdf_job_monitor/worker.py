@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -101,6 +102,43 @@ def write_attempt_report(root, views):
     (root / 'Проверка_переноса.html').write_text(body, encoding='utf-8')
 
 
+def read_operator_scales(job):
+    """Optional job.json field: {"<pdf_page from 1>": {"mm_per_pt": float > 0, "calibration_id": str}}.
+
+    mm_per_pt is real building millimetres per PDF user-space point, the same unit as mm_per_pdf_point.
+    """
+    raw = job.get('operator_scales')
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError('Калибровка масштаба: operator_scales должен быть объектом.')
+    result = {}
+    for key, row in raw.items():
+        if not (isinstance(key, str) and key.isascii() and key.isdigit() and int(key) >= 1):
+            raise ValueError('Калибровка масштаба: ключ operator_scales — номер страницы PDF с 1.')
+        value = row.get('mm_per_pt') if isinstance(row, dict) else None
+        ident = row.get('calibration_id') if isinstance(row, dict) else None
+        if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                or not isinstance(ident, str) or not 0 < len(ident) <= 200):
+            raise ValueError('Калибровка масштаба: нужны mm_per_pt > 0 и calibration_id.')
+        result[int(key)] = {'mm_per_pt': float(value), 'calibration_id': ident}
+    return result
+
+
+def page_records(inventory, pages, operator_pages):
+    """Records for run_view. Operator-chosen pages may be any page of the PDF, not only plan sheets."""
+    listed = {r['pdf_page']: r for r in inventory['pages']}
+    if not operator_pages:
+        eligible = {n: r for n, r in listed.items() if r['selected']}
+        if not pages or len(set(pages)) != len(pages) or not set(pages) <= eligible.keys():
+            raise ValueError('Задание содержит страницы вне перечня плановых листов этого PDF.')
+        return eligible
+    if not pages or len(set(pages)) != len(pages) or not all(1 <= n <= inventory['page_count'] for n in pages):
+        raise ValueError('Задание содержит страницы вне документа.')
+    return {n: {'pdf_page': n, 'title': '', 'kind': 'unknown', 'selected': False, 'scale_labels': [],
+                **listed.get(n, {})} for n in pages}
+
+
 def run_attempt(upload, attempt, pages_text):
     authorize_attempt(upload, attempt, pages_text)
     sys.path.insert(0, str(ENGINE))
@@ -116,14 +154,17 @@ def run_attempt(upload, attempt, pages_text):
     if inventory['source_sha256'] != source_sha or inventory['schema'] != 'local-pdf-inventory-v1':
         raise ValueError('Перечень листов не соответствует SHA256 загруженного PDF.')
     pages = [int(v) for v in pages_text.split(',')]
-    eligible = {r['pdf_page']: r for r in inventory['pages'] if r['selected']}
-    if not pages or len(set(pages)) != len(pages) or not set(pages) <= eligible.keys():
-        raise ValueError('Задание содержит страницы вне перечня плановых листов этого PDF.')
+    job = json.loads((upload.parent / 'job.json').read_bytes())
+    operator_pages = job.get('operator_pages')
+    if operator_pages is not None and type(operator_pages) is not bool:
+        raise ValueError('Задание содержит неверное поле operator_pages.')
+    eligible = page_records(inventory, pages, operator_pages is True)
+    operator_scales = read_operator_scales(job)
     pipeline.write_json(attempt / 'Перечень_листов.json', inventory)
 
     protected_before = transfer.protected_checks(baseline)
     engine = transfer.engine_manifest()
-    expected = json.loads((upload.parent / 'job.json').read_bytes()).get('revision')
+    expected = job.get('revision')
     if expected is not None and expected != manifest_revision(engine):
         raise ValueError('Версия движка изменилась после постановки в очередь. Повторите обработку.')
     pipeline.write_json(attempt / 'Версия_движка.json', engine)
@@ -132,6 +173,8 @@ def run_attempt(upload, attempt, pages_text):
            'engine_manifest_sha256': transfer.fingerprint(engine), 'jobs': [],
            'require_dimension_verified_scale': True, 'require_nonempty_dxf': True,
            'quantity_release_allowed': False}
+    if operator_scales:
+        run['operator_scales'] = {n: operator_scales[n] for n in pages if n in operator_scales}
     review_scopes = json.loads(Path(__file__).with_name('upload_review_scopes.json').read_bytes())
     run['upload_review_scopes'] = review_scopes.get(source_sha, {})
     scale_scope = run['upload_review_scopes'].get('scale_controls')
@@ -186,6 +229,9 @@ def run_attempt(upload, attempt, pages_text):
                      for v in event['views'])
     if scale_held and not errors and not any(item['path'].endswith('.dxf') for item in artifacts):
         event['stage'] = 'Нужна проверка масштаба · DXF не создан'
+        rejected = [j['scale_reason'] for j in run['jobs'] if j.get('scale_status') == 'failed']
+        if rejected:
+            event['stage'] = rejected[0] + ' · DXF не создан'
     if errors:
         error_stages = [j['current_stage'] for j in run['jobs'] if j['status'] == 'error']
         event['error'] = f'Видов с ошибкой: {errors}. {error_stages[0]}'
@@ -218,7 +264,7 @@ if __name__ == '__main__':
         views = json.loads(previous.read_bytes()).get('views', []) if previous.is_file() else []
         safe_error = str(error) if type(error) is ValueError and str(error).startswith(
             ('Для запуска', 'Запуск требует', 'Перечень листов', 'Задание содержит', 'Число страниц',
-             'Локальный допуск', 'Версия движка изменилась')) else 'Обработка прервана. Проверьте журнал задания.'
+             'Локальный допуск', 'Версия движка изменилась', 'Калибровка масштаба')) else 'Обработка прервана. Проверьте журнал задания.'
         write_events(output, {'status': 'error', 'stage': 'Задание остановлено', 'error': safe_error,
                               'views': views, 'artifacts': []})
         exit_code = 1

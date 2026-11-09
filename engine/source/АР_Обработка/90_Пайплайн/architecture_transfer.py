@@ -386,7 +386,9 @@ def run_view(page,drawings,record,region,view,run,root):
             report.update(source_sha256=run['source_sha256'],pdf_page=record['pdf_page'],view=view,
                           scale_rules_sha256=p.digest(CODE/'scale_validation.py'),
                           coordinate_source='native_pdf_vector_strokes_and_native_text_quads')
-            scale,basis,status=choose_scale(report,record['scale_labels']);p.write_json(folder/'Масштаб.json',report)
+            scale,basis,status=choose_scale(report,record['scale_labels'])
+            if not run.get('operator_scales',{}).get(record['pdf_page']):report['source']='dimension_chains'
+            p.write_json(folder/'Масштаб.json',report)
             if region.get('input_fixed_to_baseline')and report.get('existing_cad_scale_validated'):
                 scale=region['validated_scale'];basis='reference_source_scale_revalidated_by_dimensions';status='dimension_checks_passed'
             if fixed:
@@ -400,13 +402,26 @@ def run_view(page,drawings,record,region,view,run,root):
                 p.write_json(folder/'Масштаб.json',report)
             if run.get('require_dimension_verified_scale')and report['status']!='dimension_checks_passed':
                 scale=None;basis='independent_pdf_dimension_confirmation_required';status='needs_review'
+            operator=run.get('operator_scales',{}).get(record['pdf_page'])
+            if operator:
+                # The human-set scale is the view scale; dimension chains (computed above, unchanged) only verify it.
+                chain_scale=report.get('mm_per_pdf_point_fitted')if basis=='dimension_chains'else None
+                calibration=sv.operator_calibration(operator['mm_per_pt'],operator['calibration_id'],chain_scale)
+                report.update(dimension_status=report['status'],scale_used_for_geometry=operator['mm_per_pt'],
+                    operator_scale_denominator=operator['mm_per_pt']*72/25.4,**calibration)
+                p.write_json(folder/'Масштаб.json',report)
+                status='dimension_checks_passed'if calibration['status']=='passed'else calibration['status'];basis='operator_calibration'
+                scale=None if status=='failed'else operator['mm_per_pt']
+                job.update(scale_source='operator_calibration',scale_reason=calibration['reason'])
             job.update(scale_status=status,scale_basis=basis,scale_fit=report.get('fit_controls',0),scale_holdout=report.get('heldout_controls',0))
             q['status']='done'if status=='dimension_checks_passed'else'needs_review'
             if scale is None:
-                job.update(status='needs_review',current_stage='Требуется масштаб',diagnostic_report=True)
-                job['issues'].append('Масштаб не определён. Распознавание в миллиметрах не запускалось.')
+                rejected=status=='failed'
+                job.update(status='needs_review',current_stage=job['scale_reason']if rejected else'Требуется масштаб',diagnostic_report=True)
+                job['issues'].append(job['scale_reason']+' Распознавание в миллиметрах не запускалось.'if rejected else'Масштаб не определён. Распознавание в миллиметрах не запускалось.')
                 source,_=fp.source_image(page,p.fitz.Rect(region['crop']),1200);source.save(folder/'Исходник.png')
-                (folder/'Проверка.html').write_text(html_doc('Нужен масштаб',f'<p><a href="../Проверка_переноса.html">← Прогон</a></p><h1>PDF {job["pdf_page"]} · вид {view}</h1><p>Движок пока не подтвердил масштаб по независимым размерным привязкам. Метрическое распознавание и CAD не выполнялись; масштаб другого плана не подставлялся.</p><p><a href="Масштаб.json">Проверки масштаба</a></p><img loading="eager" src="Исходник.png" alt="Исходный вид для проверки масштаба">'),encoding='utf-8')
+                message=html.escape(job['scale_reason'])+' Метрическое распознавание и CAD не выполнялись.'if rejected else'Движок пока не подтвердил масштаб по независимым размерным привязкам. Метрическое распознавание и CAD не выполнялись; масштаб другого плана не подставлялся.'
+                (folder/'Проверка.html').write_text(html_doc('Нужен масштаб',f'<p><a href="../Проверка_переноса.html">← Прогон</a></p><h1>PDF {job["pdf_page"]} · вид {view}</h1><p>{message}</p><p><a href="Масштаб.json">Проверки масштаба</a></p><img loading="eager" src="Исходник.png" alt="Исходный вид для проверки масштаба">'),encoding='utf-8')
                 return job
             if status!='dimension_checks_passed':job['issues'].append('Масштаб требует проверки; размеры в DXF предварительные. Основание: '+basis+'.')
         crop=fixed['analysis_crop']if fixed else region.get('analysis_crop')or analysis_region(region['core'],region['crop'],scale)

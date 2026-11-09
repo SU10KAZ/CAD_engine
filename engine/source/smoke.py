@@ -34,13 +34,12 @@ def read_json(path):
     return json.loads(path.read_bytes())
 
 
-def make_pdf(path, *, dimensions=True, linework=True):
+def make_pdf(path, *, dimensions=True, linework=True, title="План первого этажа"):
     import pymupdf as pdf
 
     with pdf.open() as doc:
         page = doc.new_page(width=1000, height=800)
         font = pdf.Font("cjk")
-        title = "План первого этажа"
         require(all(font.has_glyph(ord(c)) for c in title), "Fixture font lacks Cyrillic glyphs")
         page.insert_font(fontname="fixturetitle", fontbuffer=font.buffer)
         page.insert_text((85, 48), title, fontname="fixturetitle", fontsize=14)
