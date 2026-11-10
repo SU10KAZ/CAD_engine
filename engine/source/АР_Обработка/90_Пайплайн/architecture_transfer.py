@@ -24,7 +24,7 @@ import full_plan_pass as fp
 import scale_validation as sv
 import pdf_finish_engine
 from PIL import Image
-from shapely.geometry import shape
+from shapely.geometry import shape,Polygon
 from shapely.strtree import STRtree
 from shapely import get_parts
 from architectural_geometry import source_strokes
@@ -32,6 +32,7 @@ from pdf_finish_engine import PDFContext
 from topology_pass import apply_topology
 from door_assemblies import add_cad_door_blocks,write_door_schedule
 from catalog_review import fingerprint
+import masonry_thickness as mt
 from recognition_progress import report_to
 from pdf_job_monitor.engine_version import engine_manifest as snapshot_engine
 
@@ -212,14 +213,33 @@ def cad_export(data,scene,folder,*,require_geometry=False):
     summary=data['summary'];scale=summary['mm_per_pdf_point'];crop=summary['crop_pdf_display_pt']
     origin=summary.get('cad_origin_pdf_display_pt',[crop[0],crop[3]])
     model=lambda pts:[((x-origin[0])*scale,(origin[1]-y)*scale)for x,y in pts]
-    counts={}
+    counts={};masonry_report=None
+    for _,color,layer,aci in mt.CLASS_STYLES.values():
+        doc.layers.new(layer,dxfattribs={'color':aci,'true_color':(color[0]<<16)|(color[1]<<8)|color[2]})
     for key,(_,color,layer,aci)in fp.STYLES.items():
+        if key=='masonry':_,color,layer,aci=mt.HATCH_STROKES_STYLE
+        layer=mt.cad_layer_name(layer)
         doc.layers.new(layer,dxfattribs={'color':aci,'true_color':(color[0]<<16)|(color[1]<<8)|color[2]})
         if key in('doors','gates','closures'):
             blocks=data['door_assemblies']if key=='doors'else data.get('gate_assemblies'if key=='gates'else'closure_assemblies',[])
             counts[key]=len(add_cad_door_blocks(doc,blocks,layer,model));continue
         count=0
-        for geometry in scene.layers[key]['polygons']:
+        polygons=scene.layers[key]['polygons']
+        if key=='masonry':
+            # Masonry polygons are merged: thickness is taken locally, classes go to their own layers.
+            parts=[Polygon(model(part.exterior.coords),[model(ring.coords)for ring in part.interiors])
+                   for geometry in polygons for part in fp.polygon_parts(geometry)]
+            by_class,source_area=mt.split_masonry(parts)
+            masonry_report=mt.thickness_report(by_class,source_area)
+            for name in mt.CLASSES:
+                class_layer=mt.CLASS_STYLES[name][2]
+                for polygon in by_class[name]:
+                    hatch=doc.modelspace().add_hatch(dxfattribs={'layer':class_layer})
+                    hatch.paths.add_polyline_path(fp.clean_cad_ring(list(polygon.exterior.coords)),is_closed=True,flags=1)
+                    for ring in polygon.interiors:hatch.paths.add_polyline_path(fp.clean_cad_ring(list(ring.coords)),is_closed=True,flags=0)
+                    hatch.set_xdata('AR_PLAN_PASS',[(1000,key),(1071,summary['pdf_page'])]);count+=1
+            polygons=[]
+        for geometry in polygons:
             for polygon in fp.polygon_parts(geometry):
                 if key=='qa':
                     rings=[polygon.exterior,*polygon.interiors]
@@ -249,7 +269,8 @@ def cad_export(data,scene,folder,*,require_geometry=False):
     if errors:raise RuntimeError('Reopened DXF audit failed')
     return {'file':target.name,'sha256':p.digest(target),'audit_errors':errors,'door_block_inserts':len(expected_doors),'gate_block_inserts':len(expected_gates),
             'source_closure_system_inserts':len(expected_closures),
-            'one_insert_per_door_block':True,'units':'mm','origin_pdf_display_pt':origin,'layers':counts,'dwg_exported':False,'quantity_release_allowed':False}
+            'one_insert_per_door_block':True,'units':'mm','origin_pdf_display_pt':origin,'layers':counts,'dwg_exported':False,'quantity_release_allowed':False,
+            **({'masonry_by_thickness':masonry_report}if masonry_report else{})}
 
 
 CSS='''*{box-sizing:border-box}body{margin:0;background:#f0f4f7;color:#172d3c;font:16px/1.55 "Segoe UI",sans-serif}main{max-width:1160px;margin:32px auto;padding:0 22px}h1{font-size:32px;line-height:1.2}h2{font-size:22px}section,.card{background:white;border:1px solid #dbe4ea;border-radius:16px;padding:24px;margin:20px 0}a{color:#006e79;overflow-wrap:anywhere}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px 9px;border-bottom:1px solid #e1e8ed}small,.muted{color:#596d7c}.scroll{overflow:auto}img{display:block;width:100%;height:auto;margin-top:14px}details{margin:16px 0}summary{cursor:pointer;font-weight:600}.pill{display:inline-block;background:#fff1cf;color:#815500;border-radius:99px;padding:4px 12px}.steps{display:flex;gap:6px;flex-wrap:wrap}.steps span{padding:5px 10px;border-radius:6px;background:#e9f2f0}.error{color:#aa2733}code{overflow-wrap:anywhere}button{padding:9px 14px;border:1px solid #abc1c7;border-radius:7px;background:white;cursor:pointer}@media(max-width:620px){main{margin:18px auto;padding:0 12px}section,.card{padding:16px}h1{font-size:26px}td,th{padding:8px}}'''
