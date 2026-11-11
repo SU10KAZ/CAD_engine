@@ -92,6 +92,17 @@ def _issues(data: dict[str, object]) -> list[dict[str, object]]:
     return [i for i in issues if isinstance(i, dict)]
 
 
+def _rect(value: object) -> list[float]:
+    assert isinstance(value, list) and len(value) == 4
+    return [float(v) for v in value]
+
+
+def _markup(level: dict[str, object]) -> dict[str, object]:
+    markup = level["markup"]
+    assert isinstance(markup, dict)
+    return markup
+
+
 def _levels(data: dict[str, object]) -> list[dict[str, object]]:
     found = _section(data)["levels"]
     assert isinstance(found, list)
@@ -100,7 +111,7 @@ def _levels(data: dict[str, object]) -> list[dict[str, object]]:
 
 def test_typical_chain_gives_levels_with_floors(tmp_path: Path) -> None:
     data = extract_sections(_pdf(tmp_path / "a.pdf", TYPICAL_MARKS, TYPICAL), None, None)
-    assert data["schema"] == "cad_sections.v1" and data["generator_version"] == "cad_mep.v9"
+    assert data["schema"] == "cad_sections.v2" and data["generator_version"] == "cad_mep.v9"
     section = _section(data)
     assert (section["page_index"], section["corps"], section["section"]) == (2, "1", "2")
     assert section["title"] == TITLE and section["cuts"] == ["1-1"]
@@ -138,6 +149,9 @@ def test_chain_mismatch_is_issue_without_level(tmp_path: Path) -> None:
     assert _codes(data).count("section_chain_mismatch") == 1
     issue = _issues(data)[0]
     assert "3300" in str(issue["message"]) and issue["page_index"] == 2
+    bbox = _rect(issue["bbox"])  # место на листе: интервал, не вся страница
+    assert 0 <= bbox[0] < bbox[2] <= 1 and 0 <= bbox[1] < bbox[3] <= 1
+    assert bbox[3] - bbox[1] < 0.2
     assert len(_levels(data)) == 3
 
 
@@ -195,7 +209,7 @@ def test_cli_writes_schema_and_respects_pages(tmp_path: Path) -> None:
     summary = json.loads(proc.stdout.strip().splitlines()[-1])
     assert (summary["ok"], summary["sections"], summary["levels"]) == (True, 1, 4)
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["schema"] == "cad_sections.v1" and len(data["source"]["pdf_sha256"]) == 64
+    assert data["schema"] == "cad_sections.v2" and len(data["source"]["pdf_sha256"]) == 64
     # страница без заголовка разреза — замечание и пропуск, не молчаливый разбор
     bad = subprocess.run([*cmd, "--pages", "0"], capture_output=True, text=True, check=False)
     assert bad.returncode == 2
@@ -230,3 +244,116 @@ def test_validate_clear() -> None:
     with pytest.raises(MepError) as info:
         levels.validate_clear(3000, 200)
     assert info.value.code == "levels_conflict"
+
+
+def _page_with_two_cuts(path: Path) -> Path:
+    """Лист с двумя разрезами: «Разрез 5-5» слева, «Разрез 6-6» справа, у каждого своя цепочка."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=1200, height=1000)
+    _text(page, (50, 950), "Корпус 1. Секция 2. Разрез 5-5. Разрез 6-6")  # штамп: положения не даёт
+    _text(page, (250, 40), "Разрез 5-5")
+    _text(page, (850, 40), "Разрез 6-6")
+    for x_marks, x_chain, marks in (
+        (400.0, 300.0, [9900, 6600, 3300]),
+        (1000.0, 900.0, [10200, 6900, 3600]),
+    ):
+        for i, mm in enumerate(marks):
+            _text(page, (x_marks, 120 + MARK_STEP * 3 * i), _mark(mm))
+        for i, mm in enumerate([3000, 300, 3000, 300]):
+            _text(page, (x_chain + (14 if i % 2 else 0), 60 + 150 * i), _dim(mm), rotated=True)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_markup_is_normalized_and_band_covers_marks_and_dims(tmp_path: Path) -> None:
+    data = extract_sections(_pdf(tmp_path / "a.pdf", TYPICAL_MARKS, TYPICAL), None, None)
+    section = _section(data)
+    assert section["page_size_pt"] == [1200.0, 1000.0] and section["rotation"] == 0
+    for level in _levels(data):
+        markup = _markup(level)
+        band = _rect(markup["band"])
+        upper, lower = _rect(markup["upper_mark"]), _rect(markup["lower_mark"])
+        dims = markup["dims"]
+        assert isinstance(dims, list) and [d["role"] for d in dims] == ["clear", "structure"]
+        assert [d["value_mm"] for d in dims] == [3000, 300]
+        boxes = [upper, lower, *(_rect(d["bbox"]) for d in dims)]
+        for box in [band, *boxes]:
+            assert all(0 <= v <= 1 for v in box) and box[0] < box[2] and box[1] < box[3]
+        # по x охватывает звенья и отметки; по y — от центра верхней отметки до центра нижней
+        assert band[0] <= min(b[0] for b in boxes) and band[2] >= max(b[2] for b in boxes)
+        assert band[1] == pytest.approx((upper[1] + upper[3]) / 2, abs=1e-6)
+        assert band[3] == pytest.approx((lower[1] + lower[3]) / 2, abs=1e-6)
+    first = _rect(_markup(_levels(data)[0])["upper_mark"])  # «+9,900»: строка (900, 120 + 100·3)
+    assert first[0] == pytest.approx(900 / 1200, abs=0.01) and first[1] == pytest.approx(
+        0.41, abs=0.02
+    )
+
+
+def test_markup_of_rotated_page_follows_displayed_view(tmp_path: Path) -> None:
+    """При /Rotate 90 разметка — в отображаемом виде (1000 × 1200): (x, y) → (H − y, x)."""
+    pdf = _pdf(tmp_path / "a.pdf", TYPICAL_MARKS, TYPICAL)
+    plain = extract_sections(pdf, None, None)
+    with pymupdf.open(str(pdf)) as doc:
+        page = doc[2]
+        raw = next(
+            ln["bbox"]
+            for b in page.get_text("dict")["blocks"]
+            for ln in b.get("lines", [])
+            if "".join(sp["text"] for sp in ln["spans"]).strip() == "+9,900"
+        )
+        page.set_rotation(90)
+        matrix = page.rotation_matrix
+        shown = [pymupdf.Point(x, y) * matrix for x in (raw[0], raw[2]) for y in (raw[1], raw[3])]
+        w, h = page.rect.width, page.rect.height
+        expected = [
+            min(p.x for p in shown) / w,
+            min(p.y for p in shown) / h,
+            max(p.x for p in shown) / w,
+            max(p.y for p in shown) / h,
+        ]
+        doc.save(str(tmp_path / "r.pdf"))
+    data = extract_sections(tmp_path / "r.pdf", None, None)
+    section = _section(data)
+    assert section["page_size_pt"] == [1000.0, 1200.0] and section["rotation"] == 90
+    assert [lv["elevation_mm"] for lv in _levels(data)] == [6600, 9900, 13200, 16500]
+    level = next(lv for lv in _levels(data) if lv["upper_elevation_mm"] == 9900 + 3300 - 3300)
+    got = _rect(_markup(level)["upper_mark"])
+    assert got == pytest.approx(expected, abs=1e-6)
+    # независимая проверка формулой поворота на 90°: (x, y) → (H_raw − y, x)
+    analytic = [(1000 - raw[3]) / 1000, raw[0] / 1200, (1000 - raw[1]) / 1000, raw[2] / 1200]
+    assert got == pytest.approx(analytic, abs=1e-5)
+    # без поворота те же уровни, но разметка другая
+    plain_level = next(lv for lv in _levels(plain) if lv["upper_elevation_mm"] == 9900)
+    assert _rect(_markup(plain_level)["upper_mark"]) != got
+
+
+def test_cut_is_nearest_heading_by_x(tmp_path: Path) -> None:
+    data = extract_sections(_page_with_two_cuts(tmp_path / "a.pdf"), None, None)
+    assert _section(data)["cuts"] == ["5-5", "6-6"]
+    by_top = {lv["upper_elevation_mm"]: lv["cut"] for lv in _levels(data)}
+    assert by_top == {6600: "5-5", 9900: "5-5", 6900: "6-6", 10200: "6-6"}
+    single = extract_sections(_pdf(tmp_path / "b.pdf", TYPICAL_MARKS, TYPICAL), None, None)
+    assert all(lv["cut"] == "1-1" for lv in _levels(single))  # единственный разрез страницы
+
+
+def test_issues_have_bbox_only_when_tied_to_a_place(tmp_path: Path) -> None:
+    pdf = _pdf(tmp_path / "a.pdf", TYPICAL_MARKS, TYPICAL, marks_x=MARKS_X + 600)
+    (issue,) = [
+        i
+        for i in _issues(extract_sections(pdf, None, None))
+        if i["code"] == "section_chain_without_marks"
+    ]
+    assert 0 <= _rect(issue["bbox"])[0] < _rect(issue["bbox"])[2] <= 1
+    single = extract_sections(_pdf(tmp_path / "b.pdf", [6600, 3300], [3300, 3300]), None, None)
+    (no_split,) = _issues(single)
+    assert (
+        no_split["code"] == "section_no_slab_split"
+        and _rect(no_split["bbox"])[1] < _rect(no_split["bbox"])[3]
+    )
+    empty = extract_sections(_pdf(tmp_path / "c.pdf", [6600, 3300], [1650, 1650]), None, None)
+    by_code = {i["code"]: i["bbox"] for i in _issues(empty)}
+    assert (
+        by_code["section_structure_suspicious"] is not None
+        and by_code["section_levels_not_found"] is None
+    )

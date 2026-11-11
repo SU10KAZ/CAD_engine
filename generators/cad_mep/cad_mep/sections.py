@@ -28,9 +28,16 @@ from cad_mep.errors import MepError
 from cad_mep.params import Params, load_params
 from cad_mep.version import GENERATOR_VERSION
 
-SECTIONS_SCHEMA = "cad_sections.v1"
+SECTIONS_SCHEMA = "cad_sections.v2"
 _DIRECTION_EPS = 0.1
 _MINUS_SIGNS = ("-", "−")
+_COORD_DIGITS = 6
+
+# Прямоугольник текста: (x0, y0, x1, y1) в системе страницы до поворота, pt (как отдаёт get_text).
+_Box = tuple[float, float, float, float]
+# Нормализованный прямоугольник разметки: [x0, y0, x1, y1] в 0..1 от левого верхнего угла
+# отображаемой страницы.
+_NormRect = list[float]
 
 
 @dataclass(frozen=True)
@@ -40,6 +47,7 @@ class _Line:
     cy: float
     horizontal: bool
     vertical: bool
+    box: _Box
 
 
 @dataclass(frozen=True)
@@ -50,6 +58,7 @@ class _Item:
     text: str
     cx: float
     cy: float
+    box: _Box
 
 
 @dataclass(frozen=True)
@@ -69,9 +78,26 @@ class _Issue:
     code: str
     message: str
     page_index: int
+    bbox: _NormRect | None = None  # место на листе (нормализованный прямоугольник); None — нет
 
     def out(self) -> dict[str, object]:
-        return {"code": self.code, "message": self.message, "page_index": self.page_index}
+        return {
+            "code": self.code,
+            "message": self.message,
+            "page_index": self.page_index,
+            "bbox": self.bbox,
+        }
+
+
+@dataclass(frozen=True)
+class _Markup:
+    """Разметка интервала на листе: страница, подсветка, номер разреза, отметки U и L."""
+
+    page: pymupdf.Page
+    band: _NormRect
+    cut: str | None
+    upper: _NormRect
+    lower: _NormRect
 
 
 @dataclass(frozen=True)
@@ -147,9 +173,73 @@ def _page_lines(page: pymupdf.Page) -> list[_Line]:
                     (y0 + y1) / 2,
                     abs(dy) < _DIRECTION_EPS and dx > 0,
                     abs(dx) < _DIRECTION_EPS,
+                    (x0, y0, x1, y1),
                 )
             )
     return out
+
+
+def _norm_rect(page: pymupdf.Page, box: _Box) -> _NormRect:
+    """Текст страницы → [x0, y0, x1, y1] в 0..1 от левого верхнего угла отображаемой страницы.
+
+    get_text отдаёт координаты до поворота страницы: к отображаемому виду (с учётом /Rotate)
+    их приводит `page.rotation_matrix`, размер отображаемой страницы — `page.rect`.
+    """
+    shown = pymupdf.Rect(*box) * page.rotation_matrix
+    shown.normalize()
+    w, h = float(page.rect.width), float(page.rect.height)
+
+    def unit(value: float, size: float) -> float:
+        return round(min(max(value / size, 0.0), 1.0), _COORD_DIGITS)
+
+    return [unit(shown.x0, w), unit(shown.y0, h), unit(shown.x1, w), unit(shown.y1, h)]
+
+
+def _union(rects: Sequence[_NormRect]) -> _NormRect:
+    return [
+        min(r[0] for r in rects),
+        min(r[1] for r in rects),
+        max(r[2] for r in rects),
+        max(r[3] for r in rects),
+    ]
+
+
+def _band(
+    up: _NormRect, low: _NormRect, chain: Sequence[_NormRect], marks: Sequence[_NormRect]
+) -> _NormRect:
+    """Интервал для подсветки: по y — от центра верхней отметки до центра нижней, по x — звенья
+    цепочки и отметки столбца (охватывает и то, и другое)."""
+    ys = sorted([(up[1] + up[3]) / 2, (low[1] + low[3]) / 2])
+    xs = _union([*chain, *marks])
+    return [
+        xs[0],
+        round(ys[0], _COORD_DIGITS),
+        xs[2],
+        round(ys[1], _COORD_DIGITS),
+    ]
+
+
+def _cut_name(raw: str) -> str:
+    return re.sub(r"\s*[–-]\s*", "-", raw).upper()
+
+
+def _cut_headings(page: pymupdf.Page, lines: list[_Line], rules: _Rules) -> list[tuple[str, float]]:
+    """Заголовки разрезов страницы: (номер, x центра на отображаемой странице, 0..1).
+
+    Строка штампа с несколькими номерами («Разрез 5-5. Разрез 6-6») положения не даёт; если есть
+    строки, начинающиеся с «Разрез», берутся только они.
+    """
+    found: list[tuple[str, float, bool]] = []
+    for ln in lines:
+        matches = list(rules.cut.finditer(ln.text))
+        if len(matches) != 1:
+            continue
+        rect = _norm_rect(page, ln.box)
+        found.append(
+            (_cut_name(matches[0].group(1)), (rect[0] + rect[2]) / 2, matches[0].start() == 0)
+        )
+    pure = [(name, x) for name, x, starts in found if starts]
+    return pure or [(name, x) for name, x, _ in found]
 
 
 def _marks_of(lines: list[_Line], rules: _Rules) -> list[_Item]:
@@ -160,7 +250,7 @@ def _marks_of(lines: list[_Line], rules: _Rules) -> list[_Item]:
             continue
         sign, whole, frac = m.groups()
         mm = int(whole) * 1000 + int(frac)
-        out.append(_Item(-mm if sign in _MINUS_SIGNS else mm, ln.text, ln.cx, ln.cy))
+        out.append(_Item(-mm if sign in _MINUS_SIGNS else mm, ln.text, ln.cx, ln.cy, ln.box))
     return out
 
 
@@ -171,7 +261,7 @@ def _dims_of(lines: list[_Line], rules: _Rules) -> list[_Item]:
             continue
         mm = int(re.sub(r"\s+", "", ln.text))
         if rules.dim_min <= mm <= rules.dim_max:
-            out.append(_Item(mm, ln.text, ln.cx, ln.cy))
+            out.append(_Item(mm, ln.text, ln.cx, ln.cy, ln.box))
     return out
 
 
@@ -294,6 +384,13 @@ def _evidence(page: int, links: Sequence[_Item], low: _Item, up: _Item) -> str:
     return f'стр. {page + 1}: звенья {texts} мм между отметками "{low.text}" и "{up.text}"'
 
 
+def _role(mm: int, clear: int | None, structure: int | None) -> str:
+    """Роль звена в интервале: чистая высота, плита с полом, прочее (одно звено на этаж)."""
+    if clear is None or structure is None:
+        return "other"
+    return "structure" if mm == structure else "clear"
+
+
 def _interval_level(
     page: int,
     links: Sequence[_Item],
@@ -302,6 +399,7 @@ def _interval_level(
     floors: dict[int, int],
     rules: _Rules,
     issues: list[_Issue],
+    mark: _Markup,
 ) -> dict[str, object] | None:
     where = f"{fmt_mark(low.mm)} … {fmt_mark(up.mm)}"
     clear: int | None = None
@@ -313,6 +411,7 @@ def _interval_level(
                 f"стр. {page + 1}, {where}: один размер {links[0].mm} мм на этаж, плита от чистой "
                 "высоты не отделена",
                 page,
+                mark.band,
             )
         )
     elif len(links) == 2:
@@ -325,6 +424,7 @@ def _interval_level(
                     f"стр. {page + 1}, {where}: пол с плитой {structure} мм при чистой высоте "
                     f"{clear} мм (допустимо до {rules.structure_max} мм), уровень не выдан",
                     page,
+                    mark.band,
                 )
             )
             return None
@@ -335,6 +435,7 @@ def _interval_level(
                     f"стр. {page + 1}, {where}: чистая высота {clear} мм вне "
                     f"{rules.clear_min}…{rules.clear_max} мм, уровень не выдан",
                     page,
+                    mark.band,
                 )
             )
             return None
@@ -346,6 +447,7 @@ def _interval_level(
                 f"стр. {page + 1}, {where}: интервал из {len(links)} звеньев ({sizes} мм), "
                 "уровень не выдан",
                 page,
+                mark.band,
             )
         )
         return None
@@ -357,24 +459,56 @@ def _interval_level(
         "structure_mm": structure,
         "source": "observed",
         "evidence": _evidence(page, links, low, up),
+        "cut": mark.cut,
+        "markup": {
+            "upper_mark": mark.upper,
+            "lower_mark": mark.lower,
+            "dims": [
+                {
+                    "value_mm": ln.mm,
+                    "role": _role(ln.mm, clear, structure),
+                    "bbox": _norm_rect(mark.page, ln.box),
+                }
+                for ln in links
+            ],
+            "band": mark.band,
+        },
     }
 
 
+def _nearest_cut(headings: list[tuple[str, float]], x: float) -> str | None:
+    """Номер разреза по ближайшему по x заголовку разреза страницы; заголовков нет — None."""
+    return min(headings, key=lambda h: abs(h[1] - x))[0] if headings else None
+
+
 def _chain_levels(
-    page: int,
+    pg: pymupdf.Page,
+    headings: list[tuple[str, float]],
     chain: list[_Item],
     column: _Column,
     floors: dict[int, int],
     rules: _Rules,
     issues: list[_Issue],
 ) -> list[dict[str, object]]:
+    page = pg.number
     links = sorted(chain, key=lambda i: i.cy)  # сверху вниз
     marks = column.marks
+    link_rects = [_norm_rect(pg, ln.box) for ln in links]
+    mark_rects = [_norm_rect(pg, m.box) for m in marks]
+    chain_x = _union(link_rects)
+    cut = _nearest_cut(headings, (chain_x[0] + chain_x[2]) / 2)
     targets = [marks[i].mm - marks[i + 1].mm for i in range(len(marks) - 1)]
     sizes = [ln.mm for ln in links]
     out: list[dict[str, object]] = []
     for i, fit in enumerate(_best_fit(sizes, targets, rules)):
         up, low = marks[i], marks[i + 1]
+        mark = _Markup(
+            pg,
+            _band(mark_rects[i], mark_rects[i + 1], link_rects, mark_rects),
+            cut,
+            mark_rects[i],
+            mark_rects[i + 1],
+        )
         if fit.count == 0:
             seen = ", ".join(str(s) for s in sizes[fit.start : fit.start + rules.max_links])
             issues.append(
@@ -383,11 +517,12 @@ def _chain_levels(
                     f"стр. {page + 1}: интервал {fmt_mark(low.mm)} … {fmt_mark(up.mm)} = "
                     f"{targets[i]} мм не сходится со звеньями цепочки ({seen or 'звеньев нет'})",
                     page,
+                    mark.band,
                 )
             )
             continue
         level = _interval_level(
-            page, links[fit.start : fit.start + fit.count], low, up, floors, rules, issues
+            page, links[fit.start : fit.start + fit.count], low, up, floors, rules, issues, mark
         )
         if level is not None:
             out.append(level)
@@ -406,16 +541,13 @@ def _section_page(
     index = page.number
     head = next(ln.text for ln in lines if rules.title.search(ln.text))
     cuts = list(
-        dict.fromkeys(
-            re.sub(r"\s*[–-]\s*", "-", m.group(1)).upper()
-            for ln in lines
-            for m in rules.cut.finditer(ln.text)
-        )
+        dict.fromkeys(_cut_name(m.group(1)) for ln in lines for m in rules.cut.finditer(ln.text))
     )
     corps = _only(rules.corps, head, lines, 1)
     section = _only(rules.section, head, lines, 1)
     section = re.sub(r"\s+", "", section) if section else None
     floors = _floor_by_mark(titles, corps, section)
+    headings = _cut_headings(page, lines, rules)
 
     columns = [
         grp for grp in _cluster_x(_marks_of(lines, rules), rules.marks_x_tol) if len(grp) >= 2
@@ -427,7 +559,7 @@ def _section_page(
     ]
     if not explicit and not chains:
         return None
-    levels: dict[tuple[int, int, int | None, int | None], dict[str, object]] = {}
+    levels: dict[tuple[str | None, int, int, int | None, int | None], dict[str, object]] = {}
     for chain in chains:
         cx = _mean_x(chain)
         near = min(columns, key=lambda g: abs(_mean_x(g) - cx), default=None)
@@ -439,6 +571,7 @@ def _section_page(
                     f"({chain[0].text} … {chain[-1].text}) без столбца отметок рядом, "
                     "уровни не выданы",
                     index,
+                    _union([_norm_rect(page, ln.box) for ln in chain]),
                 )
             )
             continue
@@ -455,15 +588,18 @@ def _section_page(
         if len(marks) < 2:
             continue
         for level in _chain_levels(
-            index, chain, _Column(_mean_x(marks), tuple(marks)), floors, rules, issues
+            page, headings, chain, _Column(_mean_x(marks), tuple(marks)), floors, rules, issues
         ):
+            cut = level["cut"]
             key = (
+                cut if isinstance(cut, str) else None,
                 int(str(level["elevation_mm"])),
                 int(str(level["upper_elevation_mm"])),
                 _opt_int(level["clear_height_mm"]),
                 _opt_int(level["structure_mm"]),
             )
-            levels.setdefault(key, level)  # та же отметка на соседнем разрезе страницы — не дубль
+            # дубль — та же отметка того же разреза; соседний разрез размечается отдельно
+            levels.setdefault(key, level)
     if not levels:
         issues.append(
             _Issue(
@@ -478,6 +614,8 @@ def _section_page(
         "corps": corps,
         "section": section,
         "cuts": cuts,
+        "page_size_pt": [round(float(page.rect.width), 2), round(float(page.rect.height), 2)],
+        "rotation": int(page.rotation),
         "levels": sorted(levels.values(), key=lambda lv: int(str(lv["elevation_mm"]))),
     }
 
@@ -498,7 +636,7 @@ def _only(rx: re.Pattern[str], head: str, lines: list[_Line], group: int) -> str
 def extract_sections(
     pdf: Path, pages: Sequence[int] | None, params_path: Path | None
 ) -> dict[str, object]:
-    """Кандидаты уровней по разрезам: JSON `cad_sections.v1`."""
+    """Кандидаты уровней по разрезам: JSON `cad_sections.v2`."""
     if not pdf.is_file():
         raise MepError("pdf_unreadable", f"нет файла {pdf.name}")
     params = load_params(params_path)
