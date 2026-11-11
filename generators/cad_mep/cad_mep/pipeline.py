@@ -48,6 +48,9 @@ class Args:
     floor_height_mm: int | None = None
     # None - толщина плиты из params (assumed) с замечанием; число - ввод человека (100-600 мм)
     slab_thickness_mm: int | None = None
+    # None - плита и пол как выше; число - чистая высота по разрезу (пол - низ плиты, 1500-6000 мм),
+    # несовместима со slab_thickness_mm
+    clear_height_mm: int | None = None
     approval_id: str | None = None
     # реестр стояков cad_risers.v1 (None — стояки по подписям шахт АР)
     risers: Path | None = None
@@ -68,6 +71,7 @@ def _validate(args: Args) -> None:
             "height_invalid", f"высота этажа {height} мм вне {HEIGHT_MIN_MM}…{HEIGHT_MAX_MM}"
         )
     levels.validate_slab(args.slab_thickness_mm)
+    levels.validate_clear(args.clear_height_mm, args.slab_thickness_mm)
     elevation = args.floor_elevation_mm
     if elevation is not None and abs(elevation) > elevations.ELEVATION_LIMIT_MM:
         raise MepError("elevation_invalid", f"отметка пола {elevation} мм вне допустимого")
@@ -143,6 +147,7 @@ def generate(args: Args) -> dict[str, object]:
         prof,
         registry or None,
         float(args.slab_thickness_mm) if args.slab_thickness_mm is not None else None,
+        float(args.clear_height_mm) if args.clear_height_mm is not None else None,
     )
     res = planner.run()
     res.issues[:0] = assigned

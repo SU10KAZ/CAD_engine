@@ -1,8 +1,10 @@
 """Вертикальные отметки трасс под потолком коридора: от низа плиты, два яруса.
 
 Отметка этажа — чистый пол. Низ плиты следующего этажа = пол + высота этажа − конструкция пола −
-толщина плиты. Ярус 1 (у плиты) — АУП; ярус 2 — ВПВ, В1, Т3, Т4. Отопление (в стяжке) и узел учёта
-сюда не входят: их отметки — от пола (z_heat_mm, z_meter_mm).
+толщина плиты; либо пол + чистая высота по разрезу (--clear-height-mm): тогда пол и плиту по
+отдельности не знаем, толщина плиты и конструкция пола — null. Ярус 1 (у плиты) — АУП; ярус 2 —
+ВПВ, В1, Т3, Т4. Отопление (в стяжке) и узел учёта сюда не входят: их отметки — от пола
+(z_heat_mm, z_meter_mm).
 """
 
 from __future__ import annotations
@@ -15,6 +17,8 @@ from cad_mep.params import Params
 
 SLAB_MIN_MM = 100
 SLAB_MAX_MM = 600
+CLEAR_MIN_MM = 1500
+CLEAR_MAX_MM = 6000
 
 
 @dataclass(frozen=True)
@@ -23,19 +27,29 @@ class Levels:
 
     floor_mm: float
     height_mm: float
-    slab_thickness_mm: float
-    slab_source: str  # operator | assumed
-    floor_finish_mm: float
+    slab_thickness_mm: float | None  # None — задана чистая высота по разрезу
+    slab_source: str  # operator | assumed | section
+    floor_finish_mm: float | None  # None — задана чистая высота по разрезу
     slab_bottom_mm: float
     ceiling_mm: float
     tier1_mm: float
     tier2_mm: float
     pipe_half_mm: float
 
+    @property
+    def clear_height_mm(self) -> float:
+        """Чистый пол — низ плиты."""
+        return self.slab_bottom_mm - self.floor_mm
+
+    @property
+    def clear_height_source(self) -> str:
+        """section — задана по разрезу; derived — выведена из высоты этажа, пола и плиты."""
+        return "section" if self.slab_source == "section" else "derived"
+
     def issues(self) -> list[Issue]:
         """Замечания по толщине плиты и запасу высоты над потолком; расчёт не прерывают."""
         out: list[Issue] = []
-        if self.slab_source == "assumed":
+        if self.slab_source == "assumed" and self.slab_thickness_mm is not None:
             out.append(
                 Issue(
                     "slab_thickness_assumed",
@@ -69,18 +83,45 @@ def validate_slab(slab_thickness_mm: int | None) -> None:
         )
 
 
+def validate_clear(clear_height_mm: int | None, slab_thickness_mm: int | None) -> None:
+    if clear_height_mm is None:
+        return
+    if not (CLEAR_MIN_MM <= clear_height_mm <= CLEAR_MAX_MM):
+        raise MepError(
+            "clear_height_invalid",
+            f"чистая высота {clear_height_mm} мм вне {CLEAR_MIN_MM}…{CLEAR_MAX_MM}",
+        )
+    if slab_thickness_mm is not None:
+        raise MepError(
+            "levels_conflict",
+            "чистая высота по разрезу (--clear-height-mm) и толщина плиты (--slab-thickness-mm) "
+            "задаются взаимоисключающе: разрез не делит пол и плиту",
+        )
+
+
 def compute(
-    params: Params, floor_mm: float, height_mm: float, slab_thickness_mm: float | None
+    params: Params,
+    floor_mm: float,
+    height_mm: float,
+    slab_thickness_mm: float | None,
+    clear_height_mm: float | None = None,
 ) -> Levels:
     """Единственное место расчёта отметок: Planner, candidate и routes3d берут их отсюда."""
-    slab = params.num("slab_thickness_mm") if slab_thickness_mm is None else slab_thickness_mm
-    finish = params.num("floor_finish_mm")
-    bottom = floor_mm + height_mm - finish - slab
+    slab: float | None
+    finish: float | None
+    if clear_height_mm is not None:
+        slab, finish, source = None, None, "section"
+        bottom = floor_mm + clear_height_mm
+    else:
+        slab = params.num("slab_thickness_mm") if slab_thickness_mm is None else slab_thickness_mm
+        finish = params.num("floor_finish_mm")
+        source = "assumed" if slab_thickness_mm is None else "operator"
+        bottom = floor_mm + height_mm - finish - slab
     return Levels(
         floor_mm=floor_mm,
         height_mm=height_mm,
         slab_thickness_mm=slab,
-        slab_source="assumed" if slab_thickness_mm is None else "operator",
+        slab_source=source,
         floor_finish_mm=finish,
         slab_bottom_mm=bottom,
         ceiling_mm=floor_mm + params.num("ceiling_height_mm"),

@@ -34,6 +34,7 @@ class Planner:
         prof: facade.Profile,
         registry: list[RiserEntry] | None = None,
         slab_thickness_mm: float | None = None,
+        clear_height_mm: float | None = None,
     ) -> None:
         self.m, self.L, self.doors, self.rg, self.p = m, labels, doors, rg, params
         self.prof = prof
@@ -50,7 +51,9 @@ class Planner:
         self.h = height_mm
         self.z_heat = floor_mm + params.num("z_heat_mm")
         # отметки под потолком — от низа плиты, два яруса (levels.py); None — толщина по умолчанию
-        self.levels = levels.compute(params, floor_mm, height_mm, slab_thickness_mm)
+        self.levels = levels.compute(
+            params, floor_mm, height_mm, slab_thickness_mm, clear_height_mm
+        )
         self.z_tier1 = self.levels.tier1_mm  # АУП
         self.z_tier2 = self.levels.tier2_mm  # ВПВ, В1, Т3, Т4
         self.z_meter = floor_mm + params.num("z_meter_mm")

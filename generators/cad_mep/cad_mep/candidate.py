@@ -314,6 +314,10 @@ def build_candidate(
                 "value": prov.levels.slab_thickness_mm,
                 "source": prov.levels.slab_source,
             },
+            "clear_height_mm": {
+                "value": prov.levels.clear_height_mm,
+                "source": prov.levels.clear_height_source,
+            },
             "floor_finish_mm": prov.levels.floor_finish_mm,
             "slab_bottom_mm": prov.levels.slab_bottom_mm,
             "ceiling_mm": prov.levels.ceiling_mm,

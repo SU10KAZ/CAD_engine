@@ -57,6 +57,7 @@ def _run(
     params: Path | None = None,
     risers: Path | None = None,
     slab: int | None = None,
+    clear: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [
         sys.executable,
@@ -83,6 +84,8 @@ def _run(
         cmd += ["--floor-height-mm", str(height)]
     if slab is not None:
         cmd += ["--slab-thickness-mm", str(slab)]
+    if clear is not None:
+        cmd += ["--clear-height-mm", str(clear)]
     if params is not None:
         cmd += ["--params", str(params)]
     if risers is not None:
@@ -205,6 +208,41 @@ def test_slab_thickness_shifts_tiers(inputs: dict[str, Path], run_a: Path, tmp_p
     issue = next(i for i in base["issues"] if i["code"] == "slab_thickness_assumed")
     assert "200 мм" in issue["message"]
     assert base["elevation"]["slab_thickness_mm"] == {"value": 200, "source": "assumed"}
+
+
+def test_clear_height_gives_same_tiers(
+    inputs: dict[str, Path], run_a: Path, tmp_path: Path
+) -> None:
+    """Чистая высота 3000 по разрезу = плита 200 и пол 100 при высоте 3300: те же ярусы."""
+    proc = _run(inputs, tmp_path / "out", clear=3000)
+    assert proc.returncode == 0, proc.stderr
+    out = tmp_path / "out" / "views" / FOLDER
+    assert _z_by_layer(out) == _z_by_layer(run_a)
+    assert _routes3d(out)["slab_bottom_mm"] == SLAB_BOTTOM
+    data = json.loads((out / "candidate.json").read_text(encoding="utf-8"))
+    assert "slab_thickness_assumed" not in [i["code"] for i in data["issues"]]
+    elev = data["elevation"]
+    assert elev["slab_thickness_mm"] == {"value": None, "source": "section"}
+    assert elev["floor_finish_mm"] is None
+    assert elev["clear_height_mm"] == {"value": 3000, "source": "section"}
+    assert elev["slab_bottom_mm"] == ELEVATION + SLAB_BOTTOM
+    assert (elev["tier1_mm"], elev["tier2_mm"]) == (ELEVATION + TIER1, ELEVATION + TIER2)
+    # без аргумента чистая высота выводится из высоты этажа, плиты и пола
+    base = json.loads((run_a / "candidate.json").read_text(encoding="utf-8"))
+    assert base["elevation"]["clear_height_mm"] == {"value": 3000, "source": "derived"}
+
+
+def test_clear_height_with_slab_conflicts(inputs: dict[str, Path], tmp_path: Path) -> None:
+    proc = _run(inputs, tmp_path, slab=200, clear=3000)
+    assert proc.returncode == 2
+    assert json.loads(proc.stderr.strip().splitlines()[-1])["code"] == "levels_conflict"
+
+
+@pytest.mark.parametrize("clear", [1499, 6001, 0, -3000])
+def test_clear_height_out_of_range(inputs: dict[str, Path], tmp_path: Path, clear: int) -> None:
+    proc = _run(inputs, tmp_path, clear=clear)
+    assert proc.returncode == 2
+    assert json.loads(proc.stderr.strip().splitlines()[-1])["code"] == "clear_height_invalid"
 
 
 def test_candidate_elevation_levels(candidate: dict[str, object]) -> None:
