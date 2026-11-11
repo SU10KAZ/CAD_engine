@@ -32,11 +32,11 @@ def aup_branch(
     ap_paths = aup.extend(rg, node, aup_rooms, pl.p)
     if ap_paths:
         pl.riser(sh, "M-PT-AUP", tag, slot)
-        pl.leadin(sh, "M-PT-AUP", pl.z_ceil, node, slot)
+        pl.leadin(sh, "M-PT-AUP", pl.z_tier1, node, slot)  # АУП — ярус 1, у плиты
         pl.add_chains(
             "M-PT-AUP",
             tree_chains(rg, ap_paths, pl.simplify),
-            pl.z_ceil,
+            pl.z_tier1,
             None,
             pl.node_xy(node),
             tips=True,
@@ -87,11 +87,11 @@ def route(pl: Planner) -> None:
     paths = [p for p in (node_path(btree, n) for n in pl.pk_nodes) if p]
     for n in pl.pk_nodes:  # метка шкафа ПК: конечная точка ВПВ для проверки топологии
         xy = (float(rg.xy[n][0]), float(rg.xy[n][1]))
-        res.nodes.append(NodeMark("M-NODE", "pk", xy, pl.z_ceil, None, "fire"))
+        res.nodes.append(NodeMark("M-NODE", "pk", xy, pl.z_tier2, None, "fire"))
     pl.riser(best, "M-PT-VPV")
-    pl.leadin(best, "M-PT-VPV", pl.z_ceil, bn0)
+    pl.leadin(best, "M-PT-VPV", pl.z_tier2, bn0)
     root = pl.node_xy(bn0)
-    pl.add_chains("M-PT-VPV", tree_chains(rg, paths, pl.simplify), pl.z_ceil, None, root)
+    pl.add_chains("M-PT-VPV", tree_chains(rg, paths, pl.simplify), pl.z_tier2, None, root)
     # АУП: ветка от той же шахты до дальних точек каждого внеквартирного помещения
     ap_paths, cover = aup_branch(pl, best, bn0)
     res.fire = {

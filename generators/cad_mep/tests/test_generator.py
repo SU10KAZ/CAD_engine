@@ -25,6 +25,9 @@ ROOT = Path(__file__).resolve().parent.parent
 RUN = ROOT / "run_mep.py"
 FOLDER = "p001_v01"
 ELEVATION, HEIGHT = 47600, 3300
+# по умолчанию: плита 200, пол 100, потолок 2700; ярусы 100 и 200 мм ниже низа плиты
+SLAB_BOTTOM, CEILING = 3000, 2700
+TIER1, TIER2 = 2900, 2800
 ROUTE_LAYERS = [
     "M-OV-T1",
     "M-OV-T2",
@@ -53,6 +56,7 @@ def _run(
     scale: Path | None = None,
     params: Path | None = None,
     risers: Path | None = None,
+    slab: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [
         sys.executable,
@@ -77,6 +81,8 @@ def _run(
         cmd += ["--floor-elevation-mm", str(elevation)]
     if height is not None:
         cmd += ["--floor-height-mm", str(height)]
+    if slab is not None:
+        cmd += ["--slab-thickness-mm", str(slab)]
     if params is not None:
         cmd += ["--params", str(params)]
     if risers is not None:
@@ -105,6 +111,7 @@ def run_a(inputs: dict[str, Path], tmp_path_factory: pytest.TempPathFactory) -> 
 INFO_ISSUES = {
     "heat_ov_shafts_unused",
     "risers_registry_missing",
+    "slab_thickness_assumed",
 }  # справка, не замечание: проверяется отдельно
 
 
@@ -135,9 +142,18 @@ def _routes3d(out: Path) -> dict[str, Any]:
 def test_routes3d_matches_dxf_polylines(run_a: Path) -> None:
     """routes3d.json: те же 3D-полилинии слоёв трасс и стояков, что в DXF, Z - от отметки этажа."""
     data = _routes3d(run_a)
-    assert list(data) == ["schema", "frame", "floor_elevation_mm", "floor_height_mm", "polylines"]
+    assert list(data) == [
+        "schema",
+        "frame",
+        "floor_elevation_mm",
+        "floor_height_mm",
+        "slab_bottom_mm",
+        "ceiling_mm",
+        "polylines",
+    ]
     assert data["schema"] == "cad_mep_routes3d.v1" and data["frame"] == "view_dxf_mm"
     assert (data["floor_elevation_mm"], data["floor_height_mm"]) == (ELEVATION, HEIGHT)
+    assert (data["slab_bottom_mm"], data["ceiling_mm"]) == (SLAB_BOTTOM, CEILING)
     polylines = data["polylines"]
     doc = readfile(str(run_a / "mep_routes.dxf"))
     in_dxf = [
@@ -151,16 +167,83 @@ def test_routes3d_matches_dxf_polylines(run_a: Path) -> None:
         assert all(isinstance(v, int) for p in row["pts"] for v in p)
 
 
+def _z_by_layer(out: Path) -> dict[str, set[int]]:
+    by_layer: dict[str, set[int]] = {}
+    for row in _routes3d(out)["polylines"]:
+        by_layer.setdefault(row["layer"], set()).update(p[2] for p in row["pts"])
+    return by_layer
+
+
 def test_routes3d_heights_follow_params(run_a: Path) -> None:
     params = load_params(None)
+    assert params.num("z_heat_mm") == 50
     z_heat = round(params.num("z_heat_mm"))
-    z_ceil = HEIGHT - round(params.num("ceiling_below_slab_mm"))
-    by_layer: dict[str, set[int]] = {}
-    for row in _routes3d(run_a)["polylines"]:
-        by_layer.setdefault(row["layer"], set()).update(p[2] for p in row["pts"])
+    by_layer = _z_by_layer(run_a)
     assert by_layer["M-OV-T1"] >= {z_heat} and min(by_layer["M-OV-T1"]) >= 0
-    assert z_ceil in by_layer["M-VK-T4"]  # ВК под потолком
+    assert TIER1 in by_layer["M-PT-AUP"] and TIER2 not in by_layer["M-PT-AUP"]
+    for layer in ("M-PT-VPV", "M-VK-V1", "M-VK-T3", "M-VK-T4"):
+        assert TIER2 in by_layer[layer], layer  # ярус 2, ниже АУП
+        assert TIER1 not in by_layer[layer], layer
     assert max(max(zs) for zs in by_layer.values()) <= HEIGHT
+
+
+def test_slab_thickness_shifts_tiers(inputs: dict[str, Path], run_a: Path, tmp_path: Path) -> None:
+    proc = _run(inputs, tmp_path / "out", slab=240)
+    assert proc.returncode == 0, proc.stderr
+    out = tmp_path / "out" / "views" / FOLDER
+    by_layer = _z_by_layer(out)
+    assert TIER1 - 40 in by_layer["M-PT-AUP"]
+    assert TIER2 - 40 in by_layer["M-VK-T4"] and TIER2 - 40 in by_layer["M-PT-VPV"]
+    assert by_layer["M-OV-T1"] >= {50}  # отопление в стяжке не сдвигается
+    assert _routes3d(out)["slab_bottom_mm"] == SLAB_BOTTOM - 40
+    data = json.loads((out / "candidate.json").read_text(encoding="utf-8"))
+    assert "slab_thickness_assumed" not in [i["code"] for i in data["issues"]]
+    elev = data["elevation"]
+    assert elev["slab_thickness_mm"] == {"value": 240, "source": "operator"}
+    # без аргумента толщина принимается по умолчанию, и об этом сказано
+    base = json.loads((run_a / "candidate.json").read_text(encoding="utf-8"))
+    issue = next(i for i in base["issues"] if i["code"] == "slab_thickness_assumed")
+    assert "200 мм" in issue["message"]
+    assert base["elevation"]["slab_thickness_mm"] == {"value": 200, "source": "assumed"}
+
+
+def test_candidate_elevation_levels(candidate: dict[str, object]) -> None:
+    elev = candidate["elevation"]
+    assert isinstance(elev, dict)
+    assert elev["floor_finish_mm"] == 100
+    assert elev["slab_bottom_mm"] == ELEVATION + SLAB_BOTTOM
+    assert elev["ceiling_mm"] == ELEVATION + CEILING
+    assert elev["tier1_mm"] == ELEVATION + TIER1
+    assert elev["tier2_mm"] == ELEVATION + TIER2
+    levels = elev["levels_mm"]
+    assert isinstance(levels, dict)
+    assert levels["ceiling_m"] == ELEVATION + TIER2  # прежнее поле: теперь ярус 2
+    assert levels["heating_m"] == ELEVATION + 50 and levels["meter_m"] == ELEVATION + 1000
+
+
+@pytest.mark.parametrize("slab", [99, 601, 0, -200])
+def test_slab_thickness_out_of_range(inputs: dict[str, Path], tmp_path: Path, slab: int) -> None:
+    proc = _run(inputs, tmp_path, slab=slab)
+    assert proc.returncode == 2
+    assert json.loads(proc.stderr.strip().splitlines()[-1])["code"] == "slab_thickness_invalid"
+
+
+def test_low_floor_height_reports_ceiling_space(inputs: dict[str, Path], tmp_path: Path) -> None:
+    proc = _run(inputs, tmp_path / "out", elevation=ELEVATION, height=2900, slab=200)
+    assert proc.returncode == 0, proc.stderr
+    issues = _candidate_of(tmp_path / "out")["issues"]
+    assert isinstance(issues, list)
+    found = [i for i in issues if i["code"] == "ceiling_space_insufficient"]
+    assert len(found) == 1
+    # низ плиты 2600 от пола, потолок 2700, ярусы 2500 и 2400
+    for number in ("2600", "2700", "2500", "2400"):
+        assert number in found[0]["message"]
+
+
+def test_normal_height_has_room_above_ceiling(candidate: dict[str, object]) -> None:
+    issues = candidate["issues"]
+    assert isinstance(issues, list)
+    assert "ceiling_space_insufficient" not in [i["code"] for i in issues]
 
 
 def test_dxf_layers_and_audit(run_a: Path) -> None:
@@ -211,7 +294,7 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
     assert candidate["schema"] == "quantor.cad_mep.candidate.v1"
     prov = candidate["provenance"]
     assert isinstance(prov, dict)
-    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v8"
+    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v9"
     assert prov["pdf_sha256"] == _sha(inputs["pdf"])
     assert prov["view_dxf_sha256"] == _sha(inputs["dxf"])
     params = load_params(None)
@@ -237,7 +320,11 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
     # замечаний нет, только справки: шахты ОВ шкафом не используются, реестра стояков нет
     issues = candidate["issues"]
     assert isinstance(issues, list)
-    assert [i["code"] for i in issues] == ["heat_ov_shafts_unused", "risers_registry_missing"]
+    assert [i["code"] for i in issues] == [
+        "heat_ov_shafts_unused",
+        "risers_registry_missing",
+        "slab_thickness_assumed",
+    ]
     assert checks_topology_ok(candidate)
     assert isinstance(candidate["assumptions"], list) and candidate["assumptions"]
     routes = candidate["routes"]
@@ -369,7 +456,8 @@ def test_height_mismatch_is_issue(
     assert proc.returncode == 0, proc.stderr
     issues = _candidate_of(out)["issues"]
     assert isinstance(issues, list)
-    assert [i["code"] for i in issues] == ["floor_height_mismatch"]
+    # высота 3000: низ плиты 2700 от пола — под потолком 2700 места нет, это тоже замечание
+    assert [i["code"] for i in issues] == ["floor_height_mismatch", "ceiling_space_insufficient"]
 
 
 def test_no_title_asks_for_manual_elevation(tmp_path: Path) -> None:

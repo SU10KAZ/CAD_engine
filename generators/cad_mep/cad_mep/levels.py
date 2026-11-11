@@ -1,0 +1,90 @@
+"""Вертикальные отметки трасс под потолком коридора: от низа плиты, два яруса.
+
+Отметка этажа — чистый пол. Низ плиты следующего этажа = пол + высота этажа − конструкция пола −
+толщина плиты. Ярус 1 (у плиты) — АУП; ярус 2 — ВПВ, В1, Т3, Т4. Отопление (в стяжке) и узел учёта
+сюда не входят: их отметки — от пола (z_heat_mm, z_meter_mm).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from cad_mep.errors import MepError
+from cad_mep.issues import Issue
+from cad_mep.params import Params
+
+SLAB_MIN_MM = 100
+SLAB_MAX_MM = 600
+
+
+@dataclass(frozen=True)
+class Levels:
+    """Абсолютные отметки, мм."""
+
+    floor_mm: float
+    height_mm: float
+    slab_thickness_mm: float
+    slab_source: str  # operator | assumed
+    floor_finish_mm: float
+    slab_bottom_mm: float
+    ceiling_mm: float
+    tier1_mm: float
+    tier2_mm: float
+    pipe_half_mm: float
+
+    def issues(self) -> list[Issue]:
+        """Замечания по толщине плиты и запасу высоты над потолком; расчёт не прерывают."""
+        out: list[Issue] = []
+        if self.slab_source == "assumed":
+            out.append(
+                Issue(
+                    "slab_thickness_assumed",
+                    f"Толщина плиты не задана, принято {self.slab_thickness_mm:.0f} мм "
+                    "по умолчанию — уточните по КР",
+                )
+            )
+        if (
+            self.tier2_mm - self.pipe_half_mm < self.ceiling_mm
+            or self.tier1_mm >= self.slab_bottom_mm
+        ):
+            out.append(
+                Issue(
+                    "ceiling_space_insufficient",
+                    "Над потолком коридора не хватает места для трасс: "
+                    f"низ плиты {self.slab_bottom_mm - self.floor_mm:.0f} мм, "
+                    f"потолок {self.ceiling_mm - self.floor_mm:.0f} мм, "
+                    f"ярус 1 {self.tier1_mm - self.floor_mm:.0f} мм, "
+                    f"ярус 2 {self.tier2_mm - self.floor_mm:.0f} мм "
+                    f"(отметки от чистого пола, полугабарит трубы {self.pipe_half_mm:.0f} мм)",
+                )
+            )
+        return out
+
+
+def validate_slab(slab_thickness_mm: int | None) -> None:
+    if slab_thickness_mm is not None and not (SLAB_MIN_MM <= slab_thickness_mm <= SLAB_MAX_MM):
+        raise MepError(
+            "slab_thickness_invalid",
+            f"толщина плиты {slab_thickness_mm} мм вне {SLAB_MIN_MM}…{SLAB_MAX_MM}",
+        )
+
+
+def compute(
+    params: Params, floor_mm: float, height_mm: float, slab_thickness_mm: float | None
+) -> Levels:
+    """Единственное место расчёта отметок: Planner, candidate и routes3d берут их отсюда."""
+    slab = params.num("slab_thickness_mm") if slab_thickness_mm is None else slab_thickness_mm
+    finish = params.num("floor_finish_mm")
+    bottom = floor_mm + height_mm - finish - slab
+    return Levels(
+        floor_mm=floor_mm,
+        height_mm=height_mm,
+        slab_thickness_mm=slab,
+        slab_source="assumed" if slab_thickness_mm is None else "operator",
+        floor_finish_mm=finish,
+        slab_bottom_mm=bottom,
+        ceiling_mm=floor_mm + params.num("ceiling_height_mm"),
+        tier1_mm=bottom - params.num("tier1_below_slab_mm"),
+        tier2_mm=bottom - params.num("tier2_below_slab_mm"),
+        pipe_half_mm=params.num("tier_pipe_half_mm"),
+    )

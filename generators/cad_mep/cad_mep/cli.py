@@ -36,6 +36,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--view-folder", required=True)
     p.add_argument("--floor-elevation-mm", type=int, default=None)
     p.add_argument("--floor-height-mm", type=int, default=None)
+    p.add_argument(
+        "--slab-thickness-mm",
+        type=int,
+        default=None,
+        help="толщина плиты, мм (100–600); не задана — из params с замечанием",
+    )
     p.add_argument("--approval-id", default=None)
     p.add_argument("--risers", type=Path, default=None, help="реестр стояков cad_risers.v1")
     return p
@@ -54,6 +60,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         view_folder=ns.view_folder,
         floor_elevation_mm=ns.floor_elevation_mm,
         floor_height_mm=ns.floor_height_mm,
+        slab_thickness_mm=ns.slab_thickness_mm,
         approval_id=ns.approval_id,
         risers=ns.risers,
     )

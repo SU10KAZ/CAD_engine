@@ -14,6 +14,7 @@ from cad_mep import (
     dxfout,
     elevations,
     facade,
+    levels,
     risers,
     rooms,
     route,
@@ -45,6 +46,8 @@ class Args:
     # None - определить по тексту документации; число - переопределение человека
     floor_elevation_mm: int | None = None
     floor_height_mm: int | None = None
+    # None - толщина плиты из params (assumed) с замечанием; число - ввод человека (100-600 мм)
+    slab_thickness_mm: int | None = None
     approval_id: str | None = None
     # реестр стояков cad_risers.v1 (None — стояки по подписям шахт АР)
     risers: Path | None = None
@@ -64,6 +67,7 @@ def _validate(args: Args) -> None:
         raise MepError(
             "height_invalid", f"высота этажа {height} мм вне {HEIGHT_MIN_MM}…{HEIGHT_MAX_MM}"
         )
+    levels.validate_slab(args.slab_thickness_mm)
     elevation = args.floor_elevation_mm
     if elevation is not None and abs(elevation) > elevations.ELEVATION_LIMIT_MM:
         raise MepError("elevation_invalid", f"отметка пола {elevation} мм вне допустимого")
@@ -138,6 +142,7 @@ def generate(args: Args) -> dict[str, object]:
         float(floor_height),
         prof,
         registry or None,
+        float(args.slab_thickness_mm) if args.slab_thickness_mm is not None else None,
     )
     res = planner.run()
     res.issues[:0] = assigned
@@ -146,6 +151,7 @@ def generate(args: Args) -> dict[str, object]:
         reasons = "; ".join(i.message for i in res.issues[:5])
         raise MepError("routes_not_built", f"трассы не построены: {reasons}", EXIT_NO_ROUTES)
     res.issues.extend(Issue(code, message) for code, message in resolved.issues)
+    res.issues.extend(planner.levels.issues())
     if not tie_by_name:
         res.issues.append(
             Issue(
@@ -218,6 +224,7 @@ def generate(args: Args) -> dict[str, object]:
         args.view_folder,
         resolved.elevation,
         resolved.height,
+        planner.levels,
         sha256_file(args.risers) if args.risers is not None else None,
     )
     cand = candidate.build_candidate(
@@ -238,7 +245,7 @@ def generate(args: Args) -> dict[str, object]:
     _dump(folder / "preview.json", preview)
     routes3d.write(
         folder / "routes3d.json",
-        routes3d.build(res, (fx0, fy0), float(floor_elevation), float(floor_height)),
+        routes3d.build(res, (fx0, fy0), planner.levels),
     )
     _dump(folder / "candidate.json", cand)
     return {

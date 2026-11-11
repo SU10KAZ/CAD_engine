@@ -169,8 +169,8 @@ def _horizontal(
         lay = WATER_LAYER[system]
         slot = _slot(lay, own[0], 0)
         pl.riser(sh, lay, own[1], slot)
-        pl.leadin(sh, lay, pl.z_ceil, n0, slot)
-        pl.add_chains(lay, chains, pl.z_ceil, None, root, drops)
+        pl.leadin(sh, lay, pl.z_tier2, n0, slot)
+        pl.add_chains(lay, chains, pl.z_tier2, None, root, drops)
     t4 = first_own["T4"]
     if t4 is not None:
         _circulation(pl, sh, n0, apt_ids, near, t4)
@@ -209,7 +209,7 @@ def _circulation(
         if p4:
             p4s.append(p4)
             res.nodes.append(
-                NodeMark("M-NODE", "t4_end", pl.node_xy(p4[-1]), pl.z_ceil, last, "water")
+                NodeMark("M-NODE", "t4_end", pl.node_xy(p4[-1]), pl.z_tier2, last, "water")
             )
             pl.apt_info(m.apts[last])["t4_last_of_branch"] = True
     if not p4s:
@@ -217,8 +217,8 @@ def _circulation(
     lay = WATER_LAYER["T4"]
     slot = _slot(lay, own[0], 0)
     pl.riser(sh, lay, own[1], slot)
-    pl.leadin(sh, lay, pl.z_ceil, n0, slot)
-    pl.add_chains(lay, tree_chains(rg, p4s, pl.simplify), pl.z_ceil, None, pl.node_xy(n0))
+    pl.leadin(sh, lay, pl.z_tier2, n0, slot)
+    pl.add_chains(lay, tree_chains(rg, p4s, pl.simplify), pl.z_tier2, None, pl.node_xy(n0))
 
 
 # ---------- пожаротушение
@@ -239,7 +239,7 @@ def place_fire(pl: Planner, reg: list[RiserEntry]) -> None:
     _absent(pl, reg, ("VPV", "AUP"))
     for n in pl.pk_nodes:  # метка шкафа ПК, как при расчёте без реестра
         xy = (float(rg.xy[n][0]), float(rg.xy[n][1]))
-        res.nodes.append(NodeMark("M-NODE", "pk", xy, pl.z_ceil, None, "fire"))
+        res.nodes.append(NodeMark("M-NODE", "pk", xy, pl.z_tier2, None, "fire"))
     recs = [(i, e) for i, e in enumerate(reg) if e.system in FIRE_LAYER]
     niches = fire_niches(pl)
     placed: list[tuple[int, int, Shaft]] = []

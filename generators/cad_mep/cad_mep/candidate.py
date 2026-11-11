@@ -12,6 +12,7 @@ from cad_mep.frame import Frame, TieStats
 from cad_mep.heatdev import HEATED_BY_ADJACENT
 from cad_mep.labels import Labels
 from cad_mep.layers import MARK_LAYERS, ROUTE_LAYERS
+from cad_mep.levels import Levels
 from cad_mep.params import Params
 from cad_mep.result import Result
 from cad_mep.rooms import Model
@@ -34,6 +35,7 @@ class Provenance:
     view_folder: str
     floor_elevation: Value
     floor_height: Value
+    levels: Levels  # отметки под потолком: считает Planner (levels.py)
     risers_sha256: str | None = None  # sha256 файла реестра стояков; None — реестра не было
 
 
@@ -228,9 +230,7 @@ def build_candidate(
     wall_viol = sum(int(str(v["bad_samples"])) for v in crossings.values())
     z: JsonObj = {
         "heating_m": prov.floor_elevation.value_mm + params.num("z_heat_mm"),
-        "ceiling_m": prov.floor_elevation.value_mm
-        + prov.floor_height.value_mm
-        - params.num("ceiling_below_slab_mm"),
+        "ceiling_m": prov.levels.tier2_mm,  # ярус 2 (ВПВ, В1, Т3, Т4); АУП — tier1_mm в elevation
         "meter_m": prov.floor_elevation.value_mm + params.num("z_meter_mm"),
     }
     no_shaft = [
@@ -310,6 +310,15 @@ def build_candidate(
                 "value": prov.floor_height.value_mm,
                 "source": prov.floor_height.source,
             },
+            "slab_thickness_mm": {
+                "value": prov.levels.slab_thickness_mm,
+                "source": prov.levels.slab_source,
+            },
+            "floor_finish_mm": prov.levels.floor_finish_mm,
+            "slab_bottom_mm": prov.levels.slab_bottom_mm,
+            "ceiling_mm": prov.levels.ceiling_mm,
+            "tier1_mm": prov.levels.tier1_mm,
+            "tier2_mm": prov.levels.tier2_mm,
             "sheet_marks_mm": list(labels.elevation_marks_mm),
             "levels_mm": z,
         },

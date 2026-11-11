@@ -540,11 +540,41 @@
   "source": "assumed",
   "note": "отопление в стяжке: от пола этажа"
  },
- "ceiling_below_slab_mm": {
-  "value": 400,
+ "slab_thickness_mm": {
+  "value": 200,
   "unit": "мм",
   "source": "assumed",
-  "note": "ВК и ПТ в МОП идут под потолком: на столько ниже перекрытия (при высоте 3300 мм — +2900)"
+  "note": "толщина плиты перекрытия по умолчанию; точное значение — из КР/разреза (--slab-thickness-mm)"
+ },
+ "floor_finish_mm": {
+  "value": 100,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "конструкция пола над плитой (чистый пол − верх плиты)"
+ },
+ "ceiling_height_mm": {
+  "value": 2700,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "пол–подвесной потолок коридора (минимум по стандартам заказчиков)"
+ },
+ "tier1_below_slab_mm": {
+  "value": 100,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "ось яруса 1 (АУП) ниже низа плиты"
+ },
+ "tier2_below_slab_mm": {
+  "value": 200,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "ось яруса 2 (ВПВ, ГВС, ХВС) ниже низа плиты; холодное и горячее разнесены в плане"
+ },
+ "tier_pipe_half_mm": {
+  "value": 40,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "половина габарита трубы с изоляцией для проверки потолка"
  },
  "z_meter_mm": {
   "value": 1000,
