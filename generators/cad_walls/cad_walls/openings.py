@@ -25,9 +25,10 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.strtree import STRtree
 
 from cad_walls.constructions import Construction
-from cad_walls.dxfin import Door
+from cad_walls.dxfin import Door, WindowBay
+from cad_walls.errors import Issue
 from cad_walls.params import Params
-from cad_walls.slab import lintel_strip
+from cad_walls.slab import lintel_shell, lintel_strip
 
 FloatArr = npt.NDArray[np.float64]
 MIN_BACK_MM = 100.0
@@ -53,6 +54,8 @@ AXIS_FIT_SLACK_MM = 5.0
 # Заход перемычки на стену площадью меньше этого — касание граней, а не заход
 LINTEL_OVERLAP_TOL_MM2 = 25.0
 LINTEL_FIT_STEPS = 8
+# Окно из слоя окон: разрыв стены, перекрывающий не меньше этой доли пролёта, — само окно
+WINDOW_GAP_OVERLAP = 0.5
 
 Pt = tuple[float, float]
 Seg = tuple[Pt, Pt]
@@ -71,12 +74,12 @@ class End:
 @dataclass
 class Opening:
     id: str
-    kind: str  # door | gap
+    kind: str  # door | gap | window
     status: str  # ok | estimate | no_data
     host_id: str | None
     adjacent_ids: list[str]
     width: float
-    width_source: str  # gap | block_bbox
+    width_source: str  # gap | block_bbox | window_bay
     thickness: float | None
     block_name: str | None
     handle: str | None
@@ -92,6 +95,8 @@ class Opening:
     # перемычка в плане (4 точки против часовой, стороны параллельны проёму) и ось полотна двери
     lintel: list[Pt] | None = None
     leaf_axis: Seg | None = None
+    # номер пролёта окна движка (GLAZING_BAY_NNN); только у kind == window
+    bay_id: str | None = None
 
 
 def _axis_point(con: Construction, center: tuple[float, float]) -> tuple[float, float] | None:
@@ -913,6 +918,171 @@ def build_openings(cons: list[Construction], doors: list[Door], p: Params) -> li
     openings += _gap_openings(free, cons, doors, p, claimed, tree)
     openings.sort(key=lambda o: (o.kind, o.center[1], o.center[0], o.id))
     return _unique(openings)
+
+
+def _window_frame(bay: WindowBay) -> tuple[Pt, tuple[float, float], float, float] | None:
+    """Прямоугольник пролёта: центр, направление вдоль стены, длина вдоль и толщина поперёк.
+
+    Вдоль стены — сторона, длина которой ближе к length_mm из XDATA; без length_mm — длинная.
+    """
+    rect = bay.rect.minimum_rotated_rectangle
+    if not isinstance(rect, Polygon):
+        return None
+    pts = list(rect.exterior.coords)[:4]
+    sides = [
+        (math.hypot(b[0] - a[0], b[1] - a[1]), (b[0] - a[0], b[1] - a[1]))
+        for a, b in zip(pts, pts[1:] + pts[:1], strict=True)
+    ]
+    first, second = sides[0], sides[1]
+    if bay.length_mm is None:
+        along, across = (first, second) if first[0] >= second[0] else (second, first)
+    else:
+        target = bay.length_mm
+        along, across = (
+            (first, second)
+            if abs(first[0] - target) <= abs(second[0] - target)
+            else (second, first)
+        )
+    direction = unit_direction(along[1][0], along[1][1])
+    if direction is None:
+        return None
+    c = rect.centroid
+    return (float(c.x), float(c.y)), direction, along[0], across[0]
+
+
+def _bay_ring(center: Pt, direction: tuple[float, float], length: float, depth: float) -> list[Pt]:
+    """Прямоугольник пролёта (4 точки против часовой, стороны параллельны проёму), как перемычка."""
+    ring = lintel_shell(center, direction, length, depth)
+    return [] if ring is None else [(round(x, 3), round(y, 3)) for x, y in ring]
+
+
+def _window_host(
+    rect: Polygon,
+    direction: tuple[float, float],
+    cons: list[Construction],
+    tree: STRtree,
+    cos_split: float,
+) -> Construction | None:
+    """Хозяин окна без разрыва: конструкция, в которую попадает прямоугольник пролёта.
+
+    Касание торцами опор считается попаданием (допуск `CLAIM_TOL_MM`); соосная стена важнее
+    перпендикулярной, среди равных — с большей площадью захода, затем первая по id.
+    """
+    zone = rect.buffer(CLAIM_TOL_MM)
+    centre = (float(rect.centroid.x), float(rect.centroid.y))
+    best: tuple[int, float, str] | None = None
+    found: Construction | None = None
+    for j in tree.query(zone):
+        con = cons[int(j)]
+        area = float(con.polygon.intersection(zone).area)
+        if area <= LINTEL_OVERLAP_TOL_MM2:
+            continue
+        axis = _axis_direction(con, centre)
+        coaxial = (
+            axis is not None and abs(axis[0] * direction[0] + axis[1] * direction[1]) >= cos_split
+        )
+        key = (0 if coaxial else 1, -area, con.id)
+        if best is None or key < best:
+            best, found = key, con
+    return found
+
+
+def _gap_overlap(
+    gap: Opening,
+    center: Pt,
+    direction: tuple[float, float],
+    length: float,
+    depth: float,
+    cos_split: float,
+) -> float:
+    """Доля пролёта, перекрытая разрывом вдоль оси стены; разрыв не вдоль пролёта — 0."""
+    if gap.direction is None or length <= 0:
+        return 0.0
+    if abs(gap.direction[0] * direction[0] + gap.direction[1] * direction[1]) < cos_split:
+        return 0.0
+    dx, dy = gap.center[0] - center[0], gap.center[1] - center[1]
+    s = dx * direction[0] + dy * direction[1]
+    u = abs(-dx * direction[1] + dy * direction[0])
+    if u > (depth + (gap.thickness or depth)) / 2:
+        return 0.0
+    half = gap.width / 2
+    return max(0.0, min(s + half, length / 2) - max(s - half, -length / 2)) / length
+
+
+def apply_windows(
+    cons: list[Construction], openings: list[Opening], windows: list[WindowBay], p: Params
+) -> tuple[list[Opening], list[Issue]]:
+    """Окна из слоя окон: разрыв, перекрывающий пролёт не меньше чем наполовину, становится окном.
+
+    Пролёт без такого разрыва — окно `no_data`: ширина — длина пролёта, перемычка — прямоугольник
+    пролёта, хозяин — конструкция под ним; хозяина нет — пролёт пропущен с предупреждением.
+    Двери и другие разрывы не меняются.
+    """
+    if not windows:
+        return openings, []
+    cos_split = math.cos(math.radians(p.num("split_angle_deg")))
+    tree = STRtree([c.polygon for c in cons])
+    taken: set[int] = set()
+    issues: list[Issue] = []
+    added: list[Opening] = []
+    for bay in windows:
+        frame = _window_frame(bay)
+        if frame is None:
+            issues.append(
+                Issue("window_bay_invalid", f"пролёт окна {bay.bay_id}: прямоугольник вырожден")
+            )
+            continue
+        center, direction, length, depth = frame
+        best: tuple[float, int] | None = None
+        for k, op in enumerate(openings):
+            if op.kind != "gap" or k in taken:
+                continue
+            share = _gap_overlap(op, center, direction, length, depth, cos_split)
+            if share >= WINDOW_GAP_OVERLAP and (best is None or share > best[0]):
+                best = (share, k)
+        wid = _opening_id("window", bay.bay_id, center)
+        if best is not None:
+            taken.add(best[1])
+            op = openings[best[1]]
+            op.id, op.kind, op.status, op.handle, op.bay_id = (
+                wid,
+                "window",
+                "ok",
+                bay.handle,
+                bay.bay_id,
+            )
+            continue
+        host = _window_host(bay.rect, direction, cons, tree, cos_split)
+        if host is None:
+            issues.append(
+                Issue(
+                    "window_bay_without_host",
+                    f"пролёт окна {bay.bay_id}: конструкция-хозяин не найдена, окно пропущено",
+                )
+            )
+            continue
+        added.append(
+            Opening(
+                id=wid,
+                kind="window",
+                status="no_data",
+                host_id=host.id,
+                adjacent_ids=[host.id],
+                width=length,
+                width_source="window_bay",
+                thickness=host.thickness,
+                block_name=None,
+                handle=bay.handle,
+                center=_round_pt(np.asarray(center, dtype=np.float64)),
+                direction=direction,
+                axis_point=_round_pt(np.asarray(center, dtype=np.float64)),
+                lintel=_bay_ring(center, direction, length, depth),
+                bay_id=bay.bay_id,
+            )
+        )
+    result = [*openings, *added]
+    result.sort(key=lambda o: (o.kind, o.center[1], o.center[0], o.id))
+    return _unique(result), issues
 
 
 def lintel_material(adjacent_ids: list[str], kinds: dict[str, str]) -> str | None:

@@ -19,7 +19,7 @@ from cad_walls.fill import build_fill
 from cad_walls.framed import extract_frame_partitions
 from cad_walls.heights import resolve_heights
 from cad_walls.legend import Legend, MaterialHint, material_hints, read_legend
-from cad_walls.openings import Opening, build_openings, lintel_material
+from cad_walls.openings import Opening, apply_windows, build_openings, lintel_material
 from cad_walls.params import Params, load_params
 from cad_walls.slab import BASIS_ZONES, SlabData, build_slab, lintel_shell, rect_along
 from cad_walls.version import GENERATOR_VERSION, SCHEMA
@@ -149,7 +149,7 @@ def _slab_holes(data: SlabData) -> list[dict[str, object]]:
 
 def _opening(o: Opening, leaf_mm: float, kinds: dict[str, str]) -> dict[str, object]:
     lintel = _lintel(o)
-    return {
+    item: dict[str, object] = {
         "id": o.id,
         "kind": o.kind,
         "status": o.status,
@@ -166,6 +166,12 @@ def _opening(o: Opening, leaf_mm: float, kinds: dict[str, str]) -> dict[str, obj
         "lintel_material": None if lintel is None else lintel_material(o.adjacent_ids, kinds),
         "leaf": _leaf(o, leaf_mm),
     }
+    if o.kind == "window":
+        # Окно плана АР: высота проёма по плану не определяется — unknown, без допущений
+        item["window"] = {"bay_id": o.bay_id}
+        item["opening_height_mm"] = None
+        item["opening_height_status"] = "unknown"
+    return item
 
 
 def _totals(cons: list[Construction]) -> list[dict[str, object]]:
@@ -204,6 +210,7 @@ def build(args: Args) -> Built:
         fill, {"masonry": dxf.masonry_layers, "monolith": dxf.monolith_layers}, params
     )
     openings = build_openings(cons, dxf.doors, params)
+    openings, window_issues = apply_windows(cons, openings, dxf.windows, params)
     heights = resolve_heights(args.pdf, args.page, params, args.view_zone)
     legend = _legend(args.pdf, args.page)
     hints = material_hints(cons, legend, params.num("legend_tolerance_mm"))
@@ -219,7 +226,7 @@ def build(args: Args) -> Built:
     residue = abs(area_union - area_cons) / area_union if area_union > 0 else 0.0
     zones = read_zones(args.zones) if args.zones is not None else []
     slab = build_slab([p for polys in fill.polygons.values() for p in polys], params, zones)
-    issues: list[Issue] = [*fill.issues, *slab.issues]
+    issues: list[Issue] = [*fill.issues, *slab.issues, *window_issues]
     issues += [
         Issue(
             "door_without_gap",

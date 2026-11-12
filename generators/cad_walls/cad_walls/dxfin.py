@@ -16,6 +16,7 @@ import ezdxf.path
 import shapely
 from ezdxf.entities.hatch import Hatch
 from ezdxf.entities.insert import Insert
+from ezdxf.entities.lwpolyline import LWPolyline
 from ezdxf.filemanagement import readfile
 from ezdxf.lldxf.const import DXFError
 from shapely.geometry import Polygon
@@ -25,6 +26,13 @@ from cad_walls.errors import WallsError
 from cad_walls.params import Params
 
 MIN_RING_AREA_MM2 = 1.0
+# Слой пролётов окон плана АР (движок 2026.11.13+): замкнутая LWPOLYLINE «длина пролёта x толщина
+# стены-хозяина», XDATA AR_PLAN_PASS: window_bay, bay_id=…, length_mm=…
+WINDOW_LAYERS = ("04_ОКНА",)
+WINDOW_APPID = "AR_PLAN_PASS"
+WINDOW_ROLE = "window_bay"
+WINDOW_BAY_ID_PREFIX = "bay_id="
+WINDOW_LENGTH_PREFIX = "length_mm="
 
 
 @dataclass(frozen=True)
@@ -42,6 +50,16 @@ class Door:
         return max(self.width, self.height)
 
 
+@dataclass(frozen=True)
+class WindowBay:
+    """Пролёт окна со слоя окон: прямоугольник проёма, его номер и длина пролёта из XDATA."""
+
+    bay_id: str
+    handle: str
+    length_mm: float | None
+    rect: Polygon
+
+
 @dataclass
 class DxfInput:
     """Содержимое DXF: геометрия по слоям (объединение штриховок слоя) и двери."""
@@ -50,6 +68,7 @@ class DxfInput:
     masonry_layers: dict[str, BaseGeometry] = field(default_factory=dict)
     monolith_layers: dict[str, BaseGeometry] = field(default_factory=dict)
     doors: list[Door] = field(default_factory=list)
+    windows: list[WindowBay] = field(default_factory=list)
 
 
 def file_sha256(path: Path) -> str:
@@ -117,6 +136,35 @@ def _door(entity: Insert) -> Door | None:
     )
 
 
+def _window_bay(entity: LWPolyline) -> WindowBay | None:
+    """Пролёт окна: нужны роль window_bay и bay_id в XDATA и непустой прямоугольник."""
+    if not entity.has_xdata(WINDOW_APPID):
+        return None
+    tags = [
+        str(t.value)
+        for t in entity.get_xdata(WINDOW_APPID)
+        if t.code == 1000 and isinstance(t.value, str)
+    ]
+    if not tags or tags[0] != WINDOW_ROLE:
+        return None
+    bay_id = next(
+        (t[len(WINDOW_BAY_ID_PREFIX) :] for t in tags if t.startswith(WINDOW_BAY_ID_PREFIX)), ""
+    )
+    if not bay_id:
+        return None
+    length: float | None = None
+    for t in tags:
+        if t.startswith(WINDOW_LENGTH_PREFIX):
+            try:
+                length = float(t[len(WINDOW_LENGTH_PREFIX) :])
+            except ValueError:
+                length = None
+    ring = _ring([(float(x), float(y)) for x, y in entity.get_points("xy")])
+    if ring is None:
+        return None
+    return WindowBay(bay_id=bay_id, handle=str(entity.dxf.handle), length_mm=length, rect=ring)
+
+
 def read_dxf(path: Path, params: Params) -> DxfInput:
     """Читает DXF; нечитаемый файл — ошибка входа."""
     try:
@@ -142,9 +190,14 @@ def read_dxf(path: Path, params: Params) -> DxfInput:
             door = _door(entity)
             if door is not None:
                 out.doors.append(door)
+        elif isinstance(entity, LWPolyline) and layer in WINDOW_LAYERS:
+            bay = _window_bay(entity)
+            if bay is not None:
+                out.windows.append(bay)
     for layer in sorted(parts["masonry"]):
         out.masonry_layers[layer] = shapely.union_all(parts["masonry"][layer])
     for layer in sorted(parts["monolith"]):
         out.monolith_layers[layer] = shapely.union_all(parts["monolith"][layer])
     out.doors.sort(key=lambda d: (d.handle, d.block_name))
+    out.windows.sort(key=lambda w: (w.bay_id, w.handle))
     return out
