@@ -1,0 +1,340 @@
+"""Вентиляция квартир и МОП (v12, А4): вытяжка VZH, местный отсос MO, вытяжка МОП VMOP.
+
+Стояки ставит riserplan_air по реестру; здесь — горизонтали от активных стояков этажа:
+коридорное дерево со смещением слоя, проход через входную дверь, дерево внутри квартиры до решёток.
+Ось воздуховода — на vent_axis_below_slab_mm ниже низа плиты. Без реестра стояков горизонталей нет.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from cad_mep.result import Line3D, NodeMark
+from cad_mep.risers import RiserEntry
+from cad_mep.rooms import Apartment, Shaft
+from cad_mep.route import node_path, spt, tree_chains
+
+if TYPE_CHECKING:
+    from cad_mep.systems import Planner
+
+LAYER = {"VZH": "M-OV-VZH", "MO": "M-OV-MO", "VMOP": "M-OV-VMOP"}
+FLOOR_UNKNOWN = "vent_floor_unknown"
+
+
+@dataclass(frozen=True)
+class Slot:
+    """Стояк реестра, поставленный на этаже: шахта, место в ней и запись реестра."""
+
+    shaft: Shaft
+    key: str
+    entry: RiserEntry
+    order: float
+
+
+@dataclass(frozen=True)
+class Grille:
+    room_id: str
+    name: str
+    node: int
+
+
+def floor_number(pl: Planner) -> int | None:
+    """Номер этажа, если планировщик его знает (атрибут floor_no); иначе None."""
+    value = getattr(pl, "floor_no", None)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def size_of(e: RiserEntry) -> str | None:
+    """Сечение воздуховода из реестра: «AxB» или «ØD»; не задано — None."""
+    if e.section_mm is not None:
+        return f"{e.section_mm[0]}x{e.section_mm[1]}"
+    if e.d_mm is not None:
+        return f"Ø{e.d_mm}"
+    return None
+
+
+def active_slots(pl: Planner, system: str) -> list[Slot]:
+    """Свои стояки системы, активные на этаже: role own и этаж в floors (не задан — все этажи)."""
+    floor_no = floor_number(pl)
+    out: list[Slot] = []
+    by_id = {s.id: s for s in pl.m.shafts}
+    for (sid, key), e in pl.slot_tag.items():
+        if e.system != system or e.role != "own" or sid not in by_id:
+            continue
+        if (
+            e.floors is not None
+            and floor_no is not None
+            and not (e.floors[0] <= floor_no <= e.floors[1])
+        ):
+            continue
+        out.append(Slot(by_id[sid], key, e, pl.riser_x[sid][key]))
+    return sorted(out, key=lambda s: (s.shaft.id, s.order))
+
+
+def note_floor_unknown(pl: Planner, systems: tuple[str, ...]) -> None:
+    """Один раз за прогон: у записей own задан floors, а номер этажа планировщику не передан."""
+    if floor_number(pl) is not None or any(i.code == FLOOR_UNKNOWN for i in pl.res.issues):
+        return
+    marks = sorted(
+        e.mark
+        for e in (pl.registry or [])
+        if e.system in systems and e.role == "own" and e.floors is not None
+    )
+    if marks:
+        pl.issue(
+            FLOOR_UNKNOWN,
+            "справка: номер этажа неизвестен — активными считаются все стояки role=own, "
+            f"этажи из реестра не проверены ({', '.join(marks)})",
+        )
+
+
+def _rooms(pl: Planner, ap: Apartment, regex: re.Pattern[str]) -> list[Grille]:
+    """Помещения квартиры по названию из экспликации: узел сетки у центра помещения."""
+    radius = pl.p.num("vent_grille_node_radius_mm")
+    pts: dict[str, list[tuple[float, float]]] = {}
+    comp_of: dict[str, int] = {}
+    for cid in ap.comps:
+        for rl in pl.m.comps[cid].room_labels:
+            row = pl.expl.get(rl.room_id)
+            if row is None or not regex.search(row.name.lower()):
+                continue
+            pts.setdefault(rl.room_id, []).append(rl.word.c)
+            comp_of.setdefault(rl.room_id, cid)
+    out: list[Grille] = []
+    taken: set[int] = set()
+    for rid in sorted(pts):
+        cx = sum(p[0] for p in pts[rid]) / len(pts[rid])
+        cy = sum(p[1] for p in pts[rid]) / len(pts[rid])
+        node = pl.rg.node(cx, cy, r_mm=radius, comp=comp_of[rid])
+        if node is not None and node not in taken:
+            taken.add(node)
+            out.append(Grille(rid, pl.expl[rid].name, node))
+    return out
+
+
+def _pick(
+    pl: Planner, slots: list[Slot], targets: dict[int, int]
+) -> tuple[dict[int, Slot], dict[int, list[int]]]:
+    """Квартира -> стояк: ближайшая по пути коридора шахта, внутри шахты — наименее загруженный.
+
+    Возвращает выбор и путь от шахты до МОП-стороны двери каждой квартиры (узлы сетки).
+    """
+    rg = pl.rg
+    by_node: dict[int, list[Slot]] = {}
+    for s in slots:
+        n = pl.shaft_node(s.shaft)
+        if n is None:
+            pl.issue(
+                "vent_no_path",
+                f"{s.entry.system} {s.entry.mark}: у шахты {s.shaft.id} нет выхода в МОП — "
+                "горизонталь не построена",
+            )
+            continue
+        by_node.setdefault(n, []).append(s)
+    if not by_node or not targets:
+        return {}, {}
+    closed = dict.fromkeys(
+        np.nonzero((pl.node_comp > 0) & ~pl.node_mop)[0].tolist(), math.inf
+    )  # путь — по коридору, не через квартиры
+    forest = spt(rg, list(by_node), set(targets.values()), extra=closed)
+    load: dict[tuple[str, str], int] = {}
+    pick: dict[int, Slot] = {}
+    paths: dict[int, list[int]] = {}
+    for ai in sorted(targets):
+        path = node_path(forest, targets[ai])
+        if not path or path[0] not in by_node:
+            continue
+        slot = min(by_node[path[0]], key=lambda s: (load.get((s.shaft.id, s.key), 0), s.order))
+        load[(slot.shaft.id, slot.key)] = load.get((slot.shaft.id, slot.key), 0) + 1
+        pick[ai] = slot
+        paths[ai] = path
+    return pick, paths
+
+
+def _lead(pl: Planner, slot: Slot, z: float, node: int) -> None:
+    """Подводка от стояка до узла коридора; сечение — только на этом участке."""
+    pl.leadin(slot.shaft, LAYER[slot.entry.system], z, node, slot.key)
+    pl.res.lines[-1].size = size_of(slot.entry)
+
+
+def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]]) -> None:
+    slots = active_slots(pl, system)
+    if not slots:
+        return
+    layer = LAYER[system]
+    rg = pl.rg
+    regex = re.compile(
+        pl.p.text("vent_mo_room_regex" if system == "MO" else "vent_exhaust_room_regex")
+    )
+    # внутри квартиры — дерево от МОП-стороны входной двери до решёток
+    inner: dict[int, tuple[list[Grille], list[list[int]]]] = {}
+    for ap in pl.m.apts.values():
+        grilles = _rooms(pl, ap, regex)
+        if ap.idx not in pl.entry:
+            pl.issue(
+                "vent_no_path",
+                f"{ap.number}: вентиляция {system} — нет точки входа в квартиру",
+                ap,
+            )
+            continue
+        if not grilles:
+            pl.issue(
+                "vent_no_path",
+                f"{ap.number}: вентиляция {system} — помещений под решётки не найдено",
+                ap,
+            )
+            continue
+        n_in, _, n_mop = pl.entry[ap.idx]
+        door = node_path(spt(rg, [n_mop], [n_in]), n_in)  # проход через входную дверь
+        tree = spt(rg, [n_in], [g.node for g in grilles], extra=pl.foreign(ap.idx))
+        reached: list[Grille] = []
+        paths: list[list[int]] = []
+        for g in grilles:
+            path = node_path(tree, g.node)
+            if path and door:
+                reached.append(g)
+                paths.append([*door, *path[1:]])
+            else:
+                pl.issue(
+                    "vent_no_path",
+                    f"{ap.number}: вентиляция {system} — путь до {g.room_id} {g.name} не найден",
+                    ap,
+                )
+        if paths:
+            inner[ap.idx] = (reached, paths)
+    pick, corridor = _pick(pl, slots, {a: pl.entry[a][2] for a in inner})
+    for ai in inner:
+        if ai not in pick:
+            ap = pl.m.apts[ai]
+            pl.issue(
+                "vent_no_path",
+                f"{ap.number}: вентиляция {system} — путь от шахты по коридору не найден",
+                ap,
+            )
+    by_slot: dict[tuple[str, str], list[int]] = {}
+    for ai, slot in pick.items():
+        by_slot.setdefault((slot.shaft.id, slot.key), []).append(ai)
+    for slot in slots:
+        apt_ids = sorted(by_slot.get((slot.shaft.id, slot.key), []))
+        if not apt_ids:
+            continue
+        n0 = corridor[apt_ids[0]][0]
+        _lead(pl, slot, z, n0)
+        chains = tree_chains(rg, [corridor[a] for a in apt_ids], pl.simplify)
+        pl.add_chains(layer, chains, z, None, pl.node_xy(n0))
+    for ai in sorted(pick):
+        ap, slot = pl.m.apts[ai], pick[ai]
+        reached, paths = inner[ai]
+        for ch in tree_chains(rg, paths, pl.simplify):
+            pl.res.lines.append(Line3D(layer, [(x, y, z) for x, y in ch], ai, "route"))
+        for g in reached:
+            pl.res.nodes.append(
+                NodeMark("M-NODE", "grille", pl.node_xy(g.node), z, ai, "vent", room=g.room_id)
+            )
+        pl.apt_info(ap)[f"vent_{system.lower()}"] = {
+            "mark": slot.entry.mark,
+            "shaft": slot.shaft.id,
+            "rooms": [g.room_id for g in reached],
+        }
+        conflict.setdefault(ai, set()).add(slot.entry.mark)
+    if system == "VZH" and len(slots) > 1:
+        rows = ", ".join(
+            f"{pl.m.apts[a].number} → {pick[a].entry.mark}"
+            for a in sorted(pick, key=lambda a: pl.m.apts[a].number)
+        )
+        pl.issue(
+            "vent_assignment_by_distance",
+            f"справка: активных стояков VZH {len(slots)}, квартира назначена ближайшему по "
+            f"пути коридора: {rows}",
+        )
+    if system == "MO" and pick:
+        pl.issue(
+            "vent_mo_path_assumed",
+            "справка: путь МО через коридор к кухням — допущение (ИОС4.2 не описывает)",
+        )
+
+
+def _long_run(pl: Planner, slot: Slot, n0: int) -> tuple[int, float]:
+    """Самая дальняя по пути точка коридора (того же помещения МОП) от шахты и длина пути, мм."""
+    comp = int(pl.node_comp[n0])
+    closed = dict.fromkeys(np.nonzero(pl.node_comp != comp)[0].tolist(), math.inf)
+    tree = spt(pl.rg, [n0], None, extra=closed)
+    cost = np.array(tree.dist4, dtype=np.float64).reshape(-1, 4).min(axis=1)
+    cost[pl.node_comp != comp] = -1.0
+    cost[~np.isfinite(cost)] = -1.0
+    far = int(np.argmax(cost))
+    path = node_path(tree, far)
+    return far, pl.path_len_mm(path) if path else 0.0
+
+
+def _mop(pl: Planner, z: float) -> None:
+    """VMOP: решётка у шахты; если дальняя точка коридора дальше порога — линия до неё."""
+    slots = active_slots(pl, "VMOP")
+    limit = pl.p.num("vent_mop_long_run_mm")
+    placed = False
+    for slot in slots:
+        n0 = pl.shaft_node(slot.shaft)
+        if n0 is None:
+            pl.issue(
+                "vent_no_path",
+                f"VMOP {slot.entry.mark}: у шахты {slot.shaft.id} нет выхода в МОП — "
+                "горизонталь не построена",
+            )
+            continue
+        _lead(pl, slot, z, n0)
+        end = n0
+        far, length = _long_run(pl, slot, n0)
+        if length > limit and far != n0:
+            path = node_path(spt(pl.rg, [n0], [far]), far)
+            if path:
+                pl.add_chains(
+                    LAYER["VMOP"], tree_chains(pl.rg, [path], pl.simplify), z, None, pl.node_xy(n0)
+                )
+                end = far
+        pl.res.nodes.append(NodeMark("M-NODE", "grille", pl.node_xy(end), z, None, "vent"))
+        placed = True
+    if placed:
+        pl.issue(
+            "vent_mop_grilles_assumed",
+            "справка: решётки вытяжки МОП — допущение: у шахты, а при пути больше "
+            f"{limit / 1000:.0f} м до дальней точки коридора — на конце линии до неё",
+        )
+
+
+def route(pl: Planner) -> None:
+    """Горизонтали VZH, MO и VMOP по реестру стояков; без реестра ничего не строится."""
+    if pl.registry is None:
+        return
+    systems = tuple(LAYER)
+    note_floor_unknown(pl, (*systems, "DU", "DP"))
+    z = pl.levels.slab_bottom_mm - pl.p.num("vent_axis_below_slab_mm")
+    conflict: dict[int, set[str]] = {}
+    for system in ("VZH", "MO"):
+        _apartments(pl, system, z, conflict)
+    _mop(pl, z)
+    for system in systems:
+        slots = active_slots(pl, system)
+        if slots and any(size_of(s.entry) is None for s in slots):
+            pl.issue(
+                "vent_section_unknown",
+                f"справка: сечение воздуховодов {system} в реестре не задано — размер "
+                "у стояка не указан",
+            )
+    low = z - pl.p.num("vent_duct_h_mm") / 2
+    need = pl.zf + pl.p.num("vent_door_top_mm") + pl.p.num("vent_over_door_gap_mm")
+    if low < need:
+        for ai in sorted(conflict, key=lambda a: pl.m.apts[a].number):
+            ap = pl.m.apts[ai]
+            pl.issue(
+                "vent_over_door_conflict",
+                f"{ap.number}: воздуховод ({', '.join(sorted(conflict[ai]))}) над входной дверью — "
+                f"низ короба {low - pl.zf:.0f} мм от пола, нужно не ниже {need - pl.zf:.0f} мм "
+                f"(верх двери {pl.p.num('vent_door_top_mm'):.0f} мм + зазор "
+                f"{pl.p.num('vent_over_door_gap_mm'):.0f} мм)",
+                ap,
+            )

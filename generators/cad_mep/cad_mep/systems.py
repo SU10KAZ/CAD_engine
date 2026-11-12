@@ -10,6 +10,7 @@ from shapely.geometry import LineString
 
 from cad_mep import (
     aptsewer,
+    aptvent,
     aptwater,
     facade,
     fire,
@@ -19,6 +20,7 @@ from cad_mep import (
     levels,
     riserplan,
     riserplan_air,
+    smoke,
 )
 from cad_mep.dxfin import Door
 from cad_mep.issues import Issue
@@ -395,6 +397,8 @@ class Planner:
         # v12: разводки по квартирам и помещениям (А4, этап Б) — вызовы модулей ниже
         fixtures.place(self)
         aptwater.route(self)
+        aptvent.route(self)
+        smoke.route(self)
         # канализация К1 из реестра заменяет автоматическую по подписям ВК
         if self.registry is None or not any(e.system == "K1" for e in self.registry):
             self.sewer()
