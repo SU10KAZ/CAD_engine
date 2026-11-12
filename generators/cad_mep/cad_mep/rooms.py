@@ -9,7 +9,7 @@ from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
 from cad_mep.dxfin import Door
-from cad_mep.labels import Labels, RoomLabel, ShaftLabel
+from cad_mep.labels import Labels, RoomLabel, ShaftLabel, is_apartment_word_mark
 from cad_mep.params import Params
 from cad_mep.raster import (
     BoolArr,
@@ -170,6 +170,8 @@ def build(
     for c in comps.values():
         if c.room_labels:
             c.kind = "mop" if any(r.mop for r in c.room_labels) else "room"
+            if c.kind == "mop" and any(is_apartment_word_mark(r) for r in c.room_labels):
+                c.kind = "room"  # резервный режим: метка квартиры сильнее номера МОП
         elif c.shaft_labels:
             c.kind = "shaft"
         elif c.area_m2 < params.num("min_room_area_m2"):
@@ -334,7 +336,9 @@ def build_apartments(m: Model, labels: Labels, params: Params) -> None:
         best = max(sorted(set(ks)), key=ks.count) if ks else None
         number = f"К-{n}"
         section, k = (best[0], best[1]) if best else ("", None)
-        if best:
+        if best and not section:  # резервный режим: номер — как в подписи «Квартира №14»
+            number = _marked_apt_number(m, comp_set, best[1])
+        elif best:
             number = _apt_number(section, best[1], labels.apt_numbers)
         apts[n] = Apartment(n, number, section, k, sorted(comp_set))
         apts[n].detached = [sorted(d) for d, _host in detached if d <= comp_set]
@@ -351,6 +355,15 @@ def build_apartments(m: Model, labels: Labels, params: Params) -> None:
                     ap.entry_door, ap.entry_mop_comp, ap.entry_apt_comp = lk.door, x, y
                 else:
                     ap.entry_note += f" доп.дверь {lk.door.id}"
+
+
+def _marked_apt_number(m: Model, comp_set: set[int], k: int) -> str:
+    """«Кв 14» из метки квартиры резервного режима: точное совпадение, нули как на листе."""
+    for c in sorted(comp_set):
+        for rl in m.comps[c].room_labels:
+            if is_apartment_word_mark(rl) and rl.apt_index == k:
+                return rl.room_id
+    return f"Кв {k}"
 
 
 def _apt_number(section: str, k: int, numbers: list[str]) -> str:

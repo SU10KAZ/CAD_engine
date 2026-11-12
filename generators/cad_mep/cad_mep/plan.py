@@ -166,6 +166,8 @@ def build_plan_model(plan: PlanInput) -> PlanModel:
         target = plan_words if (px0 <= cx <= px1 and py0 <= cy <= py1) else expl_words
         target.append(labels_mod.to_word(w, frame))
     lab = labels_mod.parse_plan(plan_words, params)
+    if not lab.rooms:  # марок по room_id_regex нет: «Квартира №14» и номера МОП из экспликации
+        lab.rooms.extend(labels_mod.fallback_room_labels(plan_words, expl_words, params))
     lab.expl = labels_mod.parse_explication(expl_words, params)
     lab.ac_sources = aircond.source_words(plan_words, params)
     lab.apt_numbers = labels_mod.parse_apt_numbers(page.words, params)

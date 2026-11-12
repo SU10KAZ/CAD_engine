@@ -156,3 +156,112 @@ def parse_apt_numbers(words: list[WordPt], params: Params) -> list[str]:
             if same_line and 0 <= w.x0 - tag.x1 < max_gap and num_re.match(w.text):
                 out.add(w.text)
     return sorted(out)
+
+
+# --- резервный режим: на плане нет марок по room_id_regex (лист вида «Квартира №14», МОП «2501»)
+
+
+def is_apartment_word_mark(rl: RoomLabel) -> bool:
+    """Метка квартиры резервного режима: секции нет (у марок «1-1/1» секция всегда непустая)."""
+    return rl.section == "" and rl.apt_index is not None
+
+
+def _yc(w: Word) -> float:
+    return (w.pt[1] + w.pt[3]) / 2
+
+
+def _apt_word_label(a: Word, b: Word, num: str) -> RoomLabel:
+    box = Word(
+        f"{a.text} {b.text}" if a is not b else a.text,
+        min(a.x0, b.x0),
+        min(a.y0, b.y0),
+        max(a.x1, b.x1),
+        max(a.y1, b.y1),
+        (
+            min(a.pt[0], b.pt[0]),
+            min(a.pt[1], b.pt[1]),
+            max(a.pt[2], b.pt[2]),
+            max(a.pt[3], b.pt[3]),
+        ),
+    )
+    return RoomLabel(box, f"Кв {num}", "", int(num), False)
+
+
+def parse_apartment_words(words: list[Word], params: Params) -> list[RoomLabel]:
+    """Метки квартир из слов «Квартира» + «№14» (рядом на одной строке) или одного «Квартира№14»."""
+    word_re = re.compile(params.text("apartment_word_regex"))
+    num_re = re.compile(params.text("apartment_word_number_regex"))
+    max_gap = params.num("apartment_word_gap_pt")
+    line_tol = params.num("expl_row_y_tol_pt")
+    out: list[RoomLabel] = []
+    for w in words:
+        head, sep, tail = w.text.partition("№")
+        if sep and head:  # слитно: «Квартира№14»
+            glued = num_re.match(sep + tail)
+            if glued and word_re.match(head):
+                out.append(_apt_word_label(w, w, glued.group(1)))
+            continue
+        if not word_re.match(w.text):
+            continue
+        best: tuple[float, Word, str] | None = None
+        for n in words:
+            m = num_re.match(n.text)
+            gap = n.pt[0] - w.pt[2]
+            if (
+                n is not w
+                and m
+                and abs(_yc(n) - _yc(w)) < line_tol
+                and -1.0 <= gap < max_gap
+                and (best is None or gap < best[0])
+            ):
+                best = (gap, n, m.group(1))
+        if best:
+            out.append(_apt_word_label(w, best[1], best[2]))
+    return out
+
+
+def parse_mop_explication(words: list[Word], params: Params) -> dict[str, str]:
+    """Строки экспликации МОП «2501 Лифтовый холл / ПБЗ 19,8»: номер -> название.
+
+    Берутся только строки, где название содержит одно из mop_room_names (без учёта регистра).
+    """
+    num_re = re.compile(params.text("mop_number_regex"))
+    area_re = re.compile(params.text("mop_area_regex"))
+    names = tuple(n.lower() for n in params.texts("mop_room_names"))
+    y_tol = params.num("expl_row_y_tol_pt")
+    max_dx = params.num("mop_expl_row_max_dx_pt")
+    rows: dict[str, str] = {}
+    for idw in words:
+        if not num_re.match(idw.text):
+            continue
+        line = sorted(
+            (
+                w
+                for w in words
+                if w is not idw
+                and abs(_yc(w) - _yc(idw)) < y_tol
+                and idw.pt[0] < w.pt[0] < idw.pt[0] + max_dx
+            ),
+            key=lambda w: w.pt[0],
+        )
+        cut = next((i for i, w in enumerate(line) if area_re.match(w.text)), 0)
+        name = " ".join(w.text for w in line[:cut])
+        if cut and any(n in name.lower() for n in names):
+            rows.setdefault(idw.text, name)
+    return rows
+
+
+def fallback_room_labels(
+    plan_words: list[Word], expl_words: list[Word], params: Params
+) -> list[RoomLabel]:
+    """Метки квартир («Квартира №14») и МОП (номер на плане + строка экспликации с названием).
+
+    Размерные числа без строки в экспликации МОП метками не становятся.
+    """
+    out = parse_apartment_words(plan_words, params)
+    num_re = re.compile(params.text("mop_number_regex"))
+    rows = parse_mop_explication(expl_words, params)
+    for w in plan_words:
+        if num_re.match(w.text) and w.text in rows:
+            out.append(RoomLabel(w, w.text, "", None, True))
+    return out
