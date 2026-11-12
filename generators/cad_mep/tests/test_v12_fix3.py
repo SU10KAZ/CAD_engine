@@ -197,7 +197,7 @@ def test_k1_risers_in_apartment_shafts_without_registry_k1(
     apt_shafts = [
         s
         for s in b.pl.m.shafts
-        if "ВК" in s.systems and s.place == "apartment" and s.contour_status == "found"
+        if "ВК" in s.systems and s.place == "apartment" and s.has_contour
     ]
     assert apt_shafts and len(tagged) == len(apt_shafts)
     assert b.issues("k1_apt_unreachable") == []

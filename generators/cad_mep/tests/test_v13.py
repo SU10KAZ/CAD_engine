@@ -195,7 +195,7 @@ def test_k1_riser_in_every_apartment_vk_shaft(
     apt_shafts = [
         s
         for s in b.pl.m.shafts
-        if "ВК" in s.systems and s.place == "apartment" and s.contour_status == "found"
+        if "ВК" in s.systems and s.place == "apartment" and s.has_contour
     ]
     assert apt_shafts
     for s in apt_shafts:
