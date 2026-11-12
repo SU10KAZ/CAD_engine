@@ -47,6 +47,7 @@ class Args:
     pdf: Path | None = None
     page: int | None = None
     zones: Path | None = None
+    view_zone: tuple[float, float, float, float] | None = None
 
 
 def _r(x: float) -> float:
@@ -203,7 +204,7 @@ def build(args: Args) -> Built:
         fill, {"masonry": dxf.masonry_layers, "monolith": dxf.monolith_layers}, params
     )
     openings = build_openings(cons, dxf.doors, params)
-    heights = resolve_heights(args.pdf, args.page, params)
+    heights = resolve_heights(args.pdf, args.page, params, args.view_zone)
     legend = _legend(args.pdf, args.page)
     hints = material_hints(cons, legend, params.num("legend_tolerance_mm"))
     frames = extract_frame_partitions(

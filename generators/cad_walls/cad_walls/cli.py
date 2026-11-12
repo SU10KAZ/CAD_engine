@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from collections.abc import Sequence
@@ -24,6 +25,21 @@ def _fail(code: str, message: str) -> None:
     sys.stderr.write(json.dumps({"code": code, "message": message}, ensure_ascii=False) + "\n")
 
 
+def parse_view_zone(text: str) -> tuple[float, float, float, float]:
+    """`X0,Y0,X1,Y1` -> прямоугольник вида; ошибка разбора — WallsError `bad_arguments`."""
+    parts = text.split(",")
+    try:
+        values = [float(x) for x in parts]
+    except ValueError:
+        values = []
+    if len(values) != 4 or not all(math.isfinite(v) for v in values):
+        raise WallsError("bad_arguments", f"--view-zone: нужно четыре числа X0,Y0,X1,Y1: {text!r}")
+    x0, y0, x1, y1 = values
+    if x1 <= x0 or y1 <= y0:
+        raise WallsError("bad_arguments", f"--view-zone: ожидается x1 > x0 и y1 > y0: {text!r}")
+    return x0, y0, x1, y1
+
+
 def _parser() -> argparse.ArgumentParser:
     p = _JsonArgumentParser(prog="run_walls.py", description="Конструкции кладки и монолита по DXF")
     p.add_argument("--dxf", type=Path, required=True)
@@ -32,6 +48,16 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--pdf", type=Path, default=None)
     p.add_argument("--page", type=int, default=None, help="индекс страницы PDF, с нуля")
     p.add_argument("--zones", type=Path, default=None, help="зоны помещений листа, мм DXF (JSON)")
+    p.add_argument(
+        "--view-zone",
+        default=None,
+        metavar="X0,Y0,X1,Y1",
+        help=(
+            "прямоугольник вида в пунктах PDF (система страницы pymupdf, начало в левом верхнем "
+            "углу отображаемой страницы, как plan.zone у cad_mep): по его центру выбирается "
+            "заголовок плана для отметки и высоты; без параметра - по центру листа"
+        ),
+    )
     return p
 
 
@@ -42,8 +68,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_INPUT
     started = time.monotonic()
     try:
+        view_zone = parse_view_zone(ns.view_zone) if ns.view_zone is not None else None
         summary = generate(
-            Args(dxf=ns.dxf, params=ns.params, out=ns.out, pdf=ns.pdf, page=ns.page, zones=ns.zones)
+            Args(
+                dxf=ns.dxf,
+                params=ns.params,
+                out=ns.out,
+                pdf=ns.pdf,
+                page=ns.page,
+                zones=ns.zones,
+                view_zone=view_zone,
+            )
         )
     except WallsError as exc:
         _fail(exc.code, exc.message)

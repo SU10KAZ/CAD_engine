@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cad_walls.cli import main
+from cad_walls.cli import main, parse_view_zone
 from cad_walls.errors import WallsError
 from cad_walls.params import DEFAULT_PARAMS_PATH, canonical_sha256, load_params
 from tests import synth
@@ -92,5 +92,22 @@ def test_bad_arguments_return_json_error(capsys: pytest.CaptureFixture[str]) -> 
 def test_pdf_requires_page(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     dxf = _dxf(tmp_path)
     code = main(["--dxf", str(dxf), "--out", str(tmp_path / "w.json"), "--pdf", "x.pdf"])
+    assert code == 2
+    assert json.loads(capsys.readouterr().err)["code"] == "bad_arguments"
+
+
+def test_parse_view_zone() -> None:
+    assert parse_view_zone("10, 20,300.5,400") == (10.0, 20.0, 300.5, 400.0)
+    for bad in ("1,2,3", "1,2,3,4,5", "a,b,c,d", "5,0,1,10", "0,5,10,5", "0,0,nan,1", ""):
+        with pytest.raises(WallsError) as info:
+            parse_view_zone(bad)
+        assert info.value.code == "bad_arguments"
+
+
+def test_view_zone_bad_value_returns_json_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dxf = _dxf(tmp_path)
+    code = main(["--dxf", str(dxf), "--out", str(tmp_path / "w.json"), "--view-zone", "9,0,1,5"])
     assert code == 2
     assert json.loads(capsys.readouterr().err)["code"] == "bad_arguments"

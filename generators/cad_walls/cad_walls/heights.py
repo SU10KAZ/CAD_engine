@@ -49,8 +49,9 @@ def _plan_title(
 ) -> dict[str, object] | None:
     """Заголовок плана листа: корпус, секция, этажи. Не найден — None.
 
-    Выбор как у отметки пола: однозначный заголовок «План N этажа на отм. …» ближе к центру листа,
-    иначе ближайший заголовок с этажами; отметка для заголовка не обязательна.
+    Выбор как у отметки пола: однозначный заголовок «План N этажа на отм. …» ближе к точке `at`
+    (центр вида, если он передан, иначе центр листа), иначе ближайший заголовок с этажами;
+    отметка для заголовка не обязательна.
     """
     from cad_mep import elevations
     from cad_mep.errors import MepError
@@ -73,8 +74,17 @@ def _plan_title(
     }
 
 
-def resolve_heights(pdf: Path | None, page: int | None, p: Params) -> dict[str, object]:
-    """Блок `heights` результата; без PDF или при ошибке разбора — статус `missing` с текстом."""
+def resolve_heights(
+    pdf: Path | None,
+    page: int | None,
+    p: Params,
+    view_zone: tuple[float, float, float, float] | None = None,
+) -> dict[str, object]:
+    """Блок `heights` результата; без PDF или при ошибке разбора — статус `missing` с текстом.
+
+    `view_zone` — прямоугольник вида (x0, y0, x1, y1) в пунктах страницы pymupdf, как `plan.zone`
+    у cad_mep: заголовок плана и отметка выбираются по его центру. Не задан — по центру листа.
+    """
     out = _base(p)
     if pdf is None or page is None:
         out["message"] = "PDF плана не передан: отметка пола и высота этажа не определены"
@@ -90,8 +100,12 @@ def resolve_heights(pdf: Path | None, page: int | None, p: Params) -> dict[str, 
     try:
         if not 0 <= page < doc.page_count:
             raise WallsError("bad_page", f"в PDF нет страницы с индексом {page}")
-        rect = doc[page].rect
-        at = ((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
+        if view_zone is not None:
+            x0, y0, x1, y1 = view_zone
+        else:
+            rect = doc[page].rect
+            x0, y0, x1, y1 = rect.x0, rect.y0, rect.x1, rect.y1
+        at = ((x0 + x1) / 2, (y0 + y1) / 2)
     finally:
         doc.close()
     mep = load_params(None)
@@ -106,5 +120,8 @@ def resolve_heights(pdf: Path | None, page: int | None, p: Params) -> dict[str, 
     out["floor_height_mm"] = resolved.height.value_mm
     out["elevation_status"] = resolved.elevation.source
     out["height_status"] = resolved.height.source
-    out["evidence"] = f"{resolved.elevation.evidence}; {resolved.height.evidence}"
+    basis = "по центру вида" if view_zone is not None else "по центру листа"
+    out["evidence"] = (
+        f"{resolved.elevation.evidence}; {resolved.height.evidence}; заголовок выбран {basis}"
+    )
     return out

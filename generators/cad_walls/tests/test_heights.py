@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import cast
 
+import pymupdf
+
 from cad_walls.heights import resolve_heights
 from cad_walls.params import load_params
 from tests import synth
@@ -100,3 +102,31 @@ def test_floor_finish_shifts_slab_top_and_matches_cad_mep_levels(tmp_path: Path)
         - cast(int, h["slab_thickness_mm"])
     )
     assert slab_bottom == levels.slab_bottom_mm == 53900
+
+
+def _two_plans_pdf(path: Path) -> Path:
+    """Одна страница с двумя планами: 14 этаж внизу слева, 15 этаж вверху справа."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=900, height=500)
+    # разные строки листа, иначе PyMuPDF склеит заголовки в один блок
+    for x, y, title in ((100.0, 450.0, TITLES[0]), (500.0, 60.0, TITLES[1])):
+        tw = pymupdf.TextWriter(page.rect)
+        tw.append((x, y), title, font=synth.FONT, fontsize=8)
+        tw.write_text(page)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_view_zone_center_selects_title(tmp_path: Path) -> None:
+    pdf = _two_plans_pdf(tmp_path / "two.pdf")
+    by_sheet = resolve_heights(pdf, 0, load_params())
+    left = resolve_heights(pdf, 0, load_params(), (0.0, 0.0, 300.0, 500.0))
+    right = resolve_heights(pdf, 0, load_params(), (400.0, 0.0, 900.0, 500.0))
+    assert by_sheet["floor_elevation_mm"] == 50900  # центр листа ближе к правому плану
+    assert "по центру листа" in str(by_sheet["evidence"])
+    assert left["floor_elevation_mm"] == 47600
+    assert cast(dict[str, object], left["title"])["floors"] == [14]
+    assert "по центру вида" in str(left["evidence"])
+    assert right["floor_elevation_mm"] == 50900
+    assert cast(dict[str, object], right["title"])["floors"] == [15]
