@@ -170,7 +170,9 @@ class Strokes:
 
     Кривая Безье берётся хордой (начало -> конец), прямоугольник и четырёхугольник — четырьмя
     сторонами. Признаки цвета: black — ровно (0, 0, 0); dark — наибольший канал не выше dark_max;
-    solid — линия без штриха.
+    solid — линия без штриха; red — красный (R >= 0.9, G <= 0.2, B <= 0.4: чистый (1, 0, 0) и
+    розово-красный (1, 0.13, 0.34) пунктир границ комнат; штрихи нарисованы отдельными отрезками,
+    признак solid у них истинен).
     """
 
     seg: NDArray[np.float64]  # (n, 4): x1, y1, x2, y2
@@ -178,6 +180,7 @@ class Strokes:
     black: NDArray[np.bool_]
     dark: NDArray[np.bool_]
     solid: NDArray[np.bool_]
+    red: NDArray[np.bool_]
     fills: list[tuple[PtList, tuple[float, ...]]]  # контур заливки и её цвет
 
 
@@ -230,7 +233,7 @@ def read_strokes(
             )
         zx0, zy0, zx1, zy1 = zone
         m = display_matrix(doc[page_index])
-        rows: list[tuple[float, float, float, float, float, bool, bool, bool]] = []
+        rows: list[tuple[float, float, float, float, float, bool, bool, bool, bool]] = []
         fills: list[tuple[PtList, tuple[float, ...]]] = []
         for dr in doc[page_index].get_drawings():
             r = dr["rect"]
@@ -249,6 +252,7 @@ def read_strokes(
                     c == (0.0, 0.0, 0.0),
                     max(c) <= dark_max,
                     str(dr.get("dashes")) in ("[] 0", "None"),
+                    len(c) == 3 and c[0] >= 0.9 and c[1] <= 0.2 and c[2] <= 0.4,
                 )
                 rows += [
                     (*_pt(m, s[0], s[1]), *_pt(m, s[2], s[3]), width, *flags)
@@ -256,8 +260,10 @@ def read_strokes(
                 ]
     finally:
         doc.close()
-    arr = np.array(rows, dtype=np.float64).reshape(-1, 8)
-    return Strokes(arr[:, :4], arr[:, 4], arr[:, 5] > 0, arr[:, 6] > 0, arr[:, 7] > 0, fills)
+    arr = np.array(rows, dtype=np.float64).reshape(-1, 9)
+    return Strokes(
+        arr[:, :4], arr[:, 4], arr[:, 5] > 0, arr[:, 6] > 0, arr[:, 7] > 0, arr[:, 8] > 0, fills
+    )
 
 
 def read_gray_rects(

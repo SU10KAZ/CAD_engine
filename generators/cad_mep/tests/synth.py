@@ -23,6 +23,8 @@ OX_PT, OY_PT = 40.0, 420.0  # начало DXF на листе (пт)
 SHIFT = (1000.0, 2000.0)  # здание в DXF смещено от начала координат
 WALL_FILL = (0.75, 0.75, 0.75)
 T = 120.0  # толщина перегородки, мм
+RED_DASH_COLOR = (1.0, 0.133, 0.344)  # розово-красный пунктир границ комнат листа 328
+RED_DASH_MM, RED_PERIOD_MM = 490.0, 640.0  # штрих и период пунктира, мм (зазор 150 мм, как в PDF)
 W, H = 24000.0, 12000.0
 
 Rect = tuple[float, float, float, float]
@@ -54,6 +56,8 @@ class Floor:
     # стены произвольной формы (вершины в мм здания) и тонкие чёрные линии плана (x0, y0, x1, y1)
     poly_walls: list[list[tuple[float, float]]] = field(default_factory=list)
     lines: list[Rect] = field(default_factory=list)
+    # красный пунктир границ комнат (x0, y0, x1, y1): штрихи отдельными отрезками, как на листе 328
+    red_dashes: list[Rect] = field(default_factory=list)
     # прямоугольники-обводки без заливки (тонкий чёрный штрих): граней стен в DXF у них нет
     outlines: list[Rect] = field(default_factory=list)
     # УГО сантехприборов: прямоугольники тонким чёрным штрихом (x0, y0, x1, y1) и их класс
@@ -333,6 +337,16 @@ def write_pdf(
         page.draw_line(
             pymupdf.Point(*_pt(x0, y0)), pymupdf.Point(*_pt(x1, y1)), color=(0, 0, 0), width=0.24
         )
+    for x0, y0, x1, y1 in floor.red_dashes:
+        length = math.hypot(x1 - x0, y1 - y0)
+        for k in range(int(length // RED_PERIOD_MM) + 1):
+            s, e = k * RED_PERIOD_MM, min(k * RED_PERIOD_MM + RED_DASH_MM, length)
+            page.draw_line(
+                pymupdf.Point(*_pt(x0 + (x1 - x0) * s / length, y0 + (y1 - y0) * s / length)),
+                pymupdf.Point(*_pt(x0 + (x1 - x0) * e / length, y0 + (y1 - y0) * e / length)),
+                color=RED_DASH_COLOR,
+                width=0.48,
+            )
     for x0, y0, x1, y1 in floor.outlines:
         a, b = _pt(x0, y1), _pt(x1, y0)
         page.draw_rect(pymupdf.Rect(a[0], a[1], b[0], b[1]), color=(0, 0, 0), fill=None, width=0.24)

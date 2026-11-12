@@ -190,7 +190,7 @@ def _build_field(
     in_frame = label_frame_mask(strokes.seg, boxes)
     axes = axis_mask(seg)
     arcs = door_arc_mask(seg, pm.doors)
-    lines = boundary_lines(seg, in_frame | axes)
+    lines = boundary_lines(seg, in_frame | axes, pm.lab.fallback)
 
     step = model.gr.step
     k = max(1, round(step / zc.RASTER_MM))

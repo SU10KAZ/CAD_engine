@@ -311,7 +311,9 @@ def attach_circle_marks(m: Model, labels: Labels, params: Params) -> None:
         comp.room_labels.append(rl)
         labels.rooms.append(rl)
         labels.plan_areas[rid] = c.area_m2
-        if comp.kind == "unlabeled":
+        if comp.kind == "unlabeled" or (comp.kind == "shaft" and ai is not None):
+            # малое помещение с подписью шахты, но с кружком комнаты из экспликации (лоджия 2 м²,
+            # ниша рядом с «ПД»/«ОВ»), — комната, а не шахта
             comp.kind = "room"
     for comp in m.comps.values():
         comp.room_labels = [rl for rl in comp.room_labels if not is_apartment_word_mark(rl)]

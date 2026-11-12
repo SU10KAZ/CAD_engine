@@ -30,6 +30,7 @@ class Segs:
     black: BoolArr
     dark: BoolArr
     solid: BoolArr
+    red: BoolArr
 
     @property
     def length(self) -> FloatArr:
@@ -49,6 +50,7 @@ def localize(st: Strokes, frame: Frame) -> Segs:
         st.black,
         st.dark,
         st.solid,
+        st.red,
     )
 
 
@@ -224,15 +226,32 @@ class BoundaryLines:
     relax: list[Line]
 
 
-def boundary_lines(seg: Segs, skip: BoolArr) -> BoundaryLines:
-    """skip — рамки подписей и оси: из линий границ исключаются."""
+def red_dashed_lines(seg: Segs, skip: BoolArr) -> list[Line]:
+    """Красный пунктир границ комнат: горизонтальные и вертикальные красные штрихи, слитые в линии.
+
+    Штрихи нарисованы отдельными отрезками с зазором, больше обычного допуска слияния, поэтому
+    сливаются с зазором RED_DASH_GAP_MM. Косая красная штриховка и надписи линиями не становятся.
+    """
+    sel = seg.red & ~skip & ((np.abs(seg.y1 - seg.y2) < 1.0) | (np.abs(seg.x1 - seg.x2) < 1.0))
+    return merge_lines(
+        seg.x1[sel], seg.y1[sel], seg.x2[sel], seg.y2[sel], zc.MIN_LINE_MM, zc.RED_DASH_GAP_MM
+    )
+
+
+def boundary_lines(seg: Segs, skip: BoolArr, red_dashed: bool = False) -> BoundaryLines:
+    """skip — рамки подписей и оси: из линий границ исключаются.
+
+    red_dashed — резервный режим марок: красный пунктир тоже разделяет комнаты (основные линии).
+    """
     base = seg.black & seg.solid & ~skip
     main_sel = base & (np.abs(seg.width - zc.SPLIT_WIDTH_PT) < zc.SPLIT_WIDTH_TOL_PT)
     relax_sel = base & (seg.width >= zc.RELAX_WIDTH_MIN_PT) & (seg.width <= zc.RELAX_WIDTH_MAX_PT)
+    red = red_dashed_lines(seg, skip) if red_dashed else []
     return BoundaryLines(
         merge_lines(
             seg.x1[main_sel], seg.y1[main_sel], seg.x2[main_sel], seg.y2[main_sel], zc.MIN_LINE_MM
-        ),
+        )
+        + red,
         merge_lines(
             seg.x1[relax_sel],
             seg.y1[relax_sel],

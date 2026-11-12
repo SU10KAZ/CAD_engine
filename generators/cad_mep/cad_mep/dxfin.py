@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from ezdxf.document import Drawing
 from ezdxf.entities import Hatch, PolylinePath
+from ezdxf.entities.dxfentity import DXFEntity
 from ezdxf.entities.insert import Insert
 from ezdxf.entities.line import Line
 from ezdxf.entities.lwpolyline import LWPolyline
@@ -133,6 +135,113 @@ def _fit_circle(pts: Arr2) -> tuple[Arr2, float]:
     return c, float(np.sqrt(sol[2] + c @ c))
 
 
+def _line_chains(lines: list[Line], join_mm: float) -> list[tuple[list[int], list[Arr2]]]:
+    """Цепочки отрезков, сшитых концами (допуск join_mm): (номера отрезков, вершины по порядку).
+
+    Цепочка идёт через вершины, в которых сходятся ровно два отрезка, и обрывается в узлах другой
+    степени: дуга, упирающаяся в прямоугольник полотна, не сливается с ним.
+    """
+    ends: list[tuple[Arr2, Arr2]] = [
+        (
+            np.array([x.dxf.start.x, x.dxf.start.y], dtype=np.float64),
+            np.array([x.dxf.end.x, x.dxf.end.y], dtype=np.float64),
+        )
+        for x in lines
+    ]
+    # узлы: слияние концов в пределах допуска (жадно, по первому найденному)
+    nodes: list[Arr2] = []
+
+    def node_of(p: Arr2) -> int:
+        for k, q in enumerate(nodes):
+            if float(np.hypot(*(p - q))) <= join_mm:
+                return k
+        nodes.append(p)
+        return len(nodes) - 1
+
+    edges = [(node_of(a), node_of(b)) for a, b in ends]
+    at: dict[int, list[int]] = {}
+    for i, (a, b) in enumerate(edges):
+        at.setdefault(a, []).append(i)
+        at.setdefault(b, []).append(i)
+    seen: set[int] = set()
+    chains: list[tuple[list[int], list[Arr2]]] = []
+    starts = [k for k, es in at.items() if len(es) != 2] + [
+        k for k, es in at.items() if len(es) == 2
+    ]
+    for s in starts:
+        for first in at[s]:
+            if first in seen:
+                continue
+            used: list[int] = []
+            path = [nodes[s]]
+            cur, e = s, first
+            while e not in seen:
+                seen.add(e)
+                used.append(e)
+                a, b = edges[e]
+                cur = b if a == cur else a
+                path.append(nodes[cur])
+                nxt = [x for x in at[cur] if x != e]
+                if len(at[cur]) != 2 or not nxt:
+                    break
+                e = nxt[0]
+            chains.append((used, path))
+    return chains
+
+
+def _split_by_turn(
+    used: list[int], pts: list[Arr2], max_turn_deg: float
+) -> list[tuple[list[int], list[Arr2]]]:
+    """Режет цепочку там, где ломаная поворачивает резко или меняет сторону поворота.
+
+    Хорды дуги поворачивают одинаково и на небольшой угол; стык дуги с полотном или соседней дугой
+    (на общей петле) — резкий излом.
+    """
+    pieces: list[tuple[list[int], list[Arr2]]] = []
+    start, prev = 0, 0
+    for k in range(1, len(pts) - 1):
+        v1, v2 = pts[k] - pts[k - 1], pts[k + 1] - pts[k]
+        turn = float(np.degrees(np.arctan2(v1[0] * v2[1] - v1[1] * v2[0], float(v1 @ v2))))
+        sign = 1 if turn > 0 else -1
+        if abs(turn) > max_turn_deg or (prev and sign != prev and abs(turn) > 0.5):
+            pieces.append((used[start:k], pts[start : k + 1]))
+            start, prev = k, 0
+        else:
+            prev = sign
+    pieces.append((used[start:], pts[start:]))
+    return pieces
+
+
+def _door_arcs(
+    blk: Iterable[DXFEntity], min_pts: int, join_mm: float, fit_tol: float, max_turn_deg: float
+) -> tuple[list[Arr2], list[Line]]:
+    """Дуги створок блока и прочие отрезки (полотно, порог).
+
+    Дуга — незамкнутая полилиния не короче min_pts точек либо цепочка отрезков LINE (движок в
+    профиле dark-monolith-shaft754 рисует дугу хордами) не короче min_pts вершин, с поворотом
+    хорд в одну сторону и лежащая на окружности (невязка не больше fit_tol радиуса).
+    """
+    ents = list(blk)
+    arcs: list[Arr2] = [
+        np.array([(p[0], p[1]) for p in x.get_points()], dtype=np.float64)
+        for x in ents
+        if isinstance(x, LWPolyline) and not x.closed and len(x) >= min_pts
+    ]
+    lines = [x for x in ents if isinstance(x, Line)]
+    in_arc: set[int] = set()
+    for chain_used, chain_pts in _line_chains(lines, join_mm):
+        for used, path in _split_by_turn(chain_used, chain_pts, max_turn_deg):
+            pts = np.array(path, dtype=np.float64)
+            if len(pts) < min_pts or float(np.hypot(*(pts[0] - pts[-1]))) <= join_mm:
+                continue
+            c, r = _fit_circle(pts)
+            if r <= 0 or float(np.abs(np.hypot(*(pts - c).T) - r).max()) > fit_tol * r:
+                continue
+            arcs.append(pts)
+            in_arc.update(used)
+    return arcs, [lines[i] for i in range(len(lines)) if i not in in_arc]
+
+
 def load_doors(doc: Drawing, params: Params, shift: tuple[float, float]) -> list[Door]:
     """Двери из блоков: центр дуги — петля, конец дуги вдали от полотна — кончик закрытой двери.
 
@@ -140,6 +249,9 @@ def load_doors(doc: Drawing, params: Params, shift: tuple[float, float]) -> list
     """
     near_mm = params.num("door_leaf_near_mm")
     min_arc_pts = params.count("door_arc_min_points")
+    join_mm = params.num("door_arc_chain_join_mm")
+    fit_tol = params.num("door_arc_chain_fit_tol")
+    max_turn = params.num("door_arc_chain_max_turn_deg")
     doors: list[Door] = []
     for e in doc.modelspace():
         if not isinstance(e, Insert):
@@ -151,18 +263,15 @@ def load_doors(doc: Drawing, params: Params, shift: tuple[float, float]) -> list
             v = _m.transform((x, y, 0))
             return (float(v.x) - shift[0], float(v.y) - shift[1])
 
+        arcs, leaf_lines = _door_arcs(blk, min_arc_pts, join_mm, fit_tol, max_turn)
         leaf_pts: list[tuple[float, float]] = []
-        for x in blk:
-            if isinstance(x, Line):
-                leaf_pts += [(x.dxf.start.x, x.dxf.start.y), (x.dxf.end.x, x.dxf.end.y)]
+        for x in leaf_lines:
+            leaf_pts += [(x.dxf.start.x, x.dxf.start.y), (x.dxf.end.x, x.dxf.end.y)]
         leaf = np.array(leaf_pts, dtype=np.float64).reshape(-1, 2)
-        # дуга створки — незамкнутая полилиния; у двустворчатой двери дуг две (у малой створки
-        # точек меньше), замкнутые полилинии блока — прямоугольники полотна и порога
-        arcs = [
-            x for x in blk if isinstance(x, LWPolyline) and not x.closed and len(x) >= min_arc_pts
-        ]
-        for k, arc in enumerate(arcs):
-            pts = np.array([(p[0], p[1]) for p in arc.get_points()], dtype=np.float64)
+        # дуга створки — незамкнутая полилиния или цепочка отрезков LINE; у двустворчатой двери дуг
+        # две (у малой створки точек меньше), замкнутые полилинии блока — прямоугольники полотна
+        # и порога
+        for k, pts in enumerate(arcs):
             c, _ = _fit_circle(pts)
             ends = [pts[0], pts[-1]]
             dist = [float(np.hypot(*(leaf - q).T).min()) if len(leaf) else 1e9 for q in ends]
