@@ -123,10 +123,14 @@ def locate_regions(page,drawings,split=False):
     centers=[(q['bbox'][0]+q['bbox'][2])/2 for q in captions]
     if centers[1]-centers[0]<page.rect.width*.15:raise RuntimeError('Plan captions are not separate view panels')
     split_x=sum(centers)/2;output=[]
+    from material_profiles import select_profile
+    # Same structural grays as view_regions.structural_fill_region: monolith and shaft fills of the sheet's profile.
+    profile,_=select_profile(drawings,page.get_text('words'),page,page.rect,None)
+    structural_grays=[*profile['monolith_fill_gray'],*profile['shaft_fill_gray']]
     for caption,(lo,hi)in zip(captions,[(0,split_x),(split_x,page.rect.width)]):
         solids=[]
         for d in drawings:
-            if d['type']not in('f','fs')or not p.isgray(d.get('fill'),.753):continue
+            if d['type']not in('f','fs')or not any(p.isgray(d.get('fill'),gray)for gray in structural_grays):continue
             r=p.displayed_rect(page,d['rect'])
             if r.width*r.height>=1 and lo<r.x0 and r.x1<hi and caption['bbox'][3]<r.y0 and r.y1<page.rect.height*.87:
                 solids.append(r)
@@ -154,12 +158,16 @@ def protected_checks(baseline):
 
 def fresh_bays(page,drawings,core,crop,scale):
     # find_bays consumes displayed rectangles; rotation is applied once here.
+    from material_profiles import select_profile
+    # The same profile choice as plan_layers.analyze: monolith fill gray and door pen/stitching differ per sheet convention.
+    profile,_=select_profile(drawings,page.get_text('words'),page,p.fitz.Rect(crop),scale)
+    monolith_grays=profile['monolith_fill_gray']
     displayed=[{**d,'rect':p.displayed_rect(page,d['rect'])}for d in drawings]
-    solids=[d for d in displayed if d['type']in('f','fs')and p.isgray(d.get('fill'),.753)
+    solids=[d for d in displayed if d['type']in('f','fs')and any(p.isgray(d.get('fill'),gray)for gray in monolith_grays)
             and p.fitz.Rect(core).contains(d['rect'])]
     if not solids:return [],['Нет опор монолита для текущего шаблона фасадных пролётов.']
-    elements=dd.extract_elements(page,drawings,p.fitz.Rect(crop),scale)
-    bays=wp.detect(wp.find_bays(displayed,p.fitz.Rect(core),scale),elements,scale)
+    elements=dd.extract_elements(page,drawings,p.fitz.Rect(crop),scale,profile)
+    bays=wp.detect(wp.find_bays(displayed,p.fitz.Rect(core),scale,monolith_grays),elements,scale)
     for bay in bays:
         if bay['status']=='lamella_screen_candidate':bay['parts']=wp.screen_parts(elements,bay,scale)
     return wp.normalize_physical_parts(bays),[]
@@ -207,6 +215,29 @@ class EmptyCadGeometry(ValueError):
     pass
 
 
+# Service shafts of a sheet whose material profile marks them by their own fill gray (data['shafts']): contours only,
+# never a material. The layer is created only when the sheet has shafts. Label words go to XDATA.
+SHAFT_LAYER='09_ШАХТЫ'
+SHAFT_STYLE=('Шахты и каналы: контуры заливки',(120,125,140),SHAFT_LAYER,8)
+SHAFT_LABEL_PREFIX='label='
+
+
+def add_shaft_layer(doc,data,model,pdf_page):
+    """Closed LWPOLYLINE per shaft fill part (holes as extra rings tagged `hole`) on SHAFT_LAYER; returns the number of shaft contours."""
+    shafts=data.get('shafts')or[]
+    if not shafts:return 0
+    _,color,layer,aci=SHAFT_STYLE
+    doc.layers.new(layer,dxfattribs={'color':aci,'true_color':(color[0]<<16)|(color[1]<<8)|color[2]})
+    count=0
+    for item in shafts:
+        labels=[(1000,SHAFT_LABEL_PREFIX+word)for word in item.get('labels',[])]
+        for polygon in fp.polygon_parts(shape(item['geometry'])):
+            for role,ring in [('shafts',polygon.exterior),*[('hole',ring)for ring in polygon.interiors]]:
+                entity=doc.modelspace().add_lwpolyline(fp.clean_cad_ring(model(ring.coords)),close=True,dxfattribs={'layer':layer})
+                entity.set_xdata('AR_PLAN_PASS',[(1000,role),(1071,pdf_page),*labels]);count+=role=='shafts'
+    return count
+
+
 def cad_export(data,scene,folder,*,require_geometry=False):
     """A fresh semantic DXF; no native-CAD underlay is read."""
     doc=p.ezdxf.new('R2018');doc.units=4;doc.appids.new('AR_PLAN_PASS')
@@ -252,6 +283,8 @@ def cad_export(data,scene,folder,*,require_geometry=False):
         for line in scene.layers[key]['lines']:
             doc.modelspace().add_lwpolyline(model(line.coords),dxfattribs={'layer':layer});count+=1
         counts[key]=count
+    shafts=add_shaft_layer(doc,data,model,summary['pdf_page'])
+    if shafts:counts['shafts']=shafts
     if require_geometry and not len(doc.modelspace()):
         raise EmptyCadGeometry('Не найдена геометрия для DXF')
     doc.ezdxf_metadata()['SOURCE_SHA256']=summary['source_sha256']

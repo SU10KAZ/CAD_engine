@@ -31,8 +31,9 @@ def merged(intervals):
     return result
 
 
-def find_bays(drawings,core,scale):
-    solids=[p.fitz.Rect(d['rect']) for d in drawings if d['type'] in ('f','fs') and p.isgray(d.get('fill'),.753) and core.contains(d['rect'])]
+def find_bays(drawings,core,scale,solid_grays=(.753,)):
+    # Facade supports are the monolith fills; their gray comes from the sheet's material profile (default: the first project's .753).
+    solids=[p.fitz.Rect(d['rect']) for d in drawings if d['type'] in ('f','fs') and any(p.isgray(d.get('fill'),gray) for gray in solid_grays) and core.contains(d['rect'])]
     x0,y0=min(r.x0 for r in solids),min(r.y0 for r in solids)
     x1,y1=max(r.x1 for r in solids),max(r.y1 for r in solids)
     depth0,depth1=T['profile_outward_offset_min_mm']/scale,T['profile_outward_offset_max_mm']/scale
