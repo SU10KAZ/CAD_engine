@@ -10,7 +10,7 @@ import pytest
 from shapely import affinity
 from shapely.geometry import Point, Polygon, box
 
-from cad_mep import clearance, levels, shaftlayout
+from cad_mep import aptwater, clearance, levels, shaftlayout
 from cad_mep.params import load_params
 from cad_mep.result import Line3D, NodeMark, Result, len3, plan_len
 from tests.test_generator import ELEVATION, SLAB_BOTTOM, TIER2
@@ -365,7 +365,7 @@ def _apt_water(b: Built) -> list[Line3D]:
 
 
 def test_apartment_water_in_screed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    b = _build(tmp_path, monkeypatch)
+    b = _build(tmp_path, monkeypatch, overrides={"wapt_place": "screed"})
     z_screed = ELEVATION - 55
     assert b.pl.z_wapt == z_screed
     lines = _apt_water(b)
@@ -431,3 +431,58 @@ def test_screed_crossings_are_not_clashes() -> None:
         Result(lines=[_y("M-VK-V1", floor + 300), _x("M-VK-T3", 0, floor + 300)]), p, floor_mm=floor
     )
     assert up["screed_crossings"] == {"count": 0, "by_pair": {}} and up["clashes"] == 1
+
+
+# ---------- 9а. вода в квартире под потолком (по умолчанию), жилые комнаты
+def test_apartment_water_under_slab_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch)
+    z_ceiling = ELEVATION + SLAB_BOTTOM - 100
+    assert b.pl.wapt_place == "ceiling" and b.pl.z_wapt == z_ceiling
+    lines = _apt_water(b)
+    horizontals = [ln for ln in lines if len({p[2] for p in ln.pts}) == 1 and len(ln.pts) >= 2]
+    assert horizontals and {ln.pts[0][2] for ln in horizontals} == {z_ceiling}
+    # опуски от потолочной отметки до подводок приборов
+    conn = b.pl.p.num_map("fix_conn_z_mm")
+    z_conn = {round(ELEVATION + v) for v in conn.values()}
+    lows = {round(p[2]) for ln in lines for p in ln.pts if ELEVATION < p[2] < b.pl.z_tier2}
+    assert lows and lows <= z_conn
+    # у ввода — короткий вертикальный участок с яруса 2 коридора на отметку квартиры
+    for layer in ("M-VK-V1", "M-VK-T3"):
+        assert any(
+            ln.layer == layer
+            and len(ln.pts) == 2
+            and ln.pts[0][2] == b.pl.z_tier2
+            and ln.pts[1][2] == z_ceiling
+            for ln in lines
+        )
+    assert sum(len3(ln.pts) for ln in lines) > sum(plan_len(ln.pts) for ln in lines)  # опуски
+
+
+def test_water_transit_living_room_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    quiet = _build(tmp_path / "a", monkeypatch)
+    assert (
+        quiet.issues("water_transit_living_room") == []
+    )  # на синтетике вода жилых комнат не пересекает
+    # прихожая объявлена жилой: вода из неё в санузел и кухню — транзит через «жилую» комнату
+    hall = _build(
+        tmp_path / "b",
+        monkeypatch,
+        overrides={"living_room_regex": "прихож", "living_room_exclude_regex": "zzz"},
+    )
+    (note,) = hall.issues("water_transit_living_room")
+    assert "п. 8.13" in note and "участков" in note and "Кв 101" in note
+
+
+def test_living_rooms_are_penalised_in_water_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch)
+    ap = next(a for a in b.pl.m.apts.values() if aptwater._living_comps(b.pl, a))
+    living = aptwater._living_comps(b.pl, ap)
+    extra = aptwater._avoid_living(b.pl, ap, living)
+    penalty = b.pl.p.num("wapt_living_room_penalty")
+    nodes = [n for n, c in enumerate(b.pl.node_comp.tolist()) if c in living]
+    assert nodes and all(extra[n] == penalty for n in nodes)
+    assert all(v == float("inf") for k, v in extra.items() if k not in set(nodes))

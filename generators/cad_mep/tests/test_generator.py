@@ -124,6 +124,7 @@ INFO_ISSUES = {
     "risers_registry_missing",
     "riser_shaft_overfill",  # справка: стояки не помещаются в контур шахты по габаритам
     "route_vertical_clash",  # справка: зазоры по высоте между системами (checks.vertical_clearance)
+    "water_transit_living_room",  # справка: СП 30.13330.2020 п. 8.13
     "vent_duct_crossing",  # воздуховоды разных сетей на одной отметке: на синтетике допускаются
     "slab_thickness_assumed",
     *A4_ISSUES,
