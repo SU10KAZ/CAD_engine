@@ -200,6 +200,7 @@ def test_routes3d_heights_follow_params(run_a: Path) -> None:
     assert TIER1 in by_layer["M-PT-AUP"] and TIER2 not in by_layer["M-PT-AUP"]
     for layer in ("M-PT-VPV", "M-VK-V1", "M-VK-T3", "M-VK-T4"):
         assert TIER2 in by_layer[layer], layer  # ярус 2, ниже АУП
+    for layer in ("M-PT-VPV", "M-VK-T4"):  # вода В1/Т3 в квартире — на 100 мм под плитой (ceiling)
         assert TIER1 not in by_layer[layer], layer
     assert 1000 not in by_layer["M-VK-V1"] and 1000 not in by_layer["M-VK-T3"]  # нет сброса к узлу
     assert max(max(zs) for zs in by_layer.values()) <= HEIGHT
@@ -379,7 +380,9 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
         "heat_ov_shafts_unused",
         "risers_registry_missing",
         "ac_source_not_found",
+        "riser_shaft_overfill",
         "slab_thickness_assumed",
+        "route_vertical_clash",
     ]
     assert checks_topology_ok(candidate)
     assert isinstance(candidate["assumptions"], list) and candidate["assumptions"]
@@ -513,7 +516,12 @@ def test_height_mismatch_is_issue(
     issues = _candidate_of(out)["issues"]
     assert isinstance(issues, list)
     # высота 3000: низ плиты 2700 от пола — под потолком 2700 места нет, это тоже замечание
-    assert [i["code"] for i in issues] == ["floor_height_mismatch", "ceiling_space_insufficient"]
+    assert [i["code"] for i in issues] == [
+        "floor_height_mismatch",
+        "ceiling_space_insufficient",
+        "duct_below_ceiling",
+        "duct_below_ceiling",
+    ]
 
 
 def test_no_title_asks_for_manual_elevation(tmp_path: Path) -> None:
