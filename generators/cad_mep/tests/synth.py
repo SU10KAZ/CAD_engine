@@ -258,10 +258,12 @@ def build_floor(
 # остальные квартиры — зеркально. Габариты — внутри диапазонов fix_dims_* параметров
 FIXTURE_RECTS: list[tuple[str, Rect, bool]] = [
     ("bath", (10150.0, 3150.0, 11850.0, 3900.0), True),
-    ("wc", (11450.0, 4100.0, 11820.0, 4750.0), True),
-    ("basin", (10500.0, 4350.0, 10950.0, 4730.0), True),
-    ("kitchen_sink", (7000.0, 700.0, 7600.0, 1200.0), False),
+    ("wc", (11300.0, 4300.0, 11780.0, 4680.0), True),
+    ("basin", (10300.0, 4350.0, 10900.0, 4770.0), True),
+    ("kitchen_sink", (7000.0, 700.0, 7500.0, 1180.0), False),
 ]
+FIXTURE_GRAY = (0.667, 0.667, 0.667)  # цвет штрихов оборудования на листе АР
+FIXTURE_PATHS = {"bath": 4, "wc": 40, "basin": 34, "kitchen_sink": 50}  # путей в УГО
 
 
 def drop_labels(floor: Floor, ids: set[str]) -> None:
@@ -325,9 +327,20 @@ def write_pdf(
     for x0, y0, x1, y1 in floor.outlines:
         a, b = _pt(x0, y1), _pt(x1, y0)
         page.draw_rect(pymupdf.Rect(a[0], a[1], b[0], b[1]), color=(0, 0, 0), fill=None, width=0.24)
-    for _cls, (x0, y0, x1, y1) in floor.fixture_rects:
+    for cls, (x0, y0, x1, y1) in floor.fixture_rects:
+        # УГО прибора — серые штрихи оборудования (0.667, ширина 0.24): контур и внутренние линии,
+        # число путей — как в правилах параметров fix_dims_*
         a, b = _pt(x0, y1), _pt(x1, y0)
-        page.draw_rect(pymupdf.Rect(a[0], a[1], b[0], b[1]), color=(0, 0, 0), fill=None, width=0.24)
+        rect = pymupdf.Rect(a[0], a[1], b[0], b[1])
+        page.draw_rect(rect, color=FIXTURE_GRAY, fill=None, width=0.24)
+        for k in range(FIXTURE_PATHS[cls] - 1):
+            y = rect.y0 + rect.height * (k + 1) / FIXTURE_PATHS[cls]
+            page.draw_line(
+                pymupdf.Point(rect.x0 + 1, y),
+                pymupdf.Point(rect.x0 + 2, y),
+                color=FIXTURE_GRAY,
+                width=0.24,
+            )
     tw = pymupdf.TextWriter(page.rect)
     for text, x, y in floor.labels:
         px, py = _pt(x, y)

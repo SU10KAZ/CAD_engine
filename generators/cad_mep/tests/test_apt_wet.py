@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from cad_mep import fixtures, pipeline
+from cad_mep import fixtures, fixvec, pipeline
 from cad_mep.params import load_params
 from cad_mep.result import Line3D, Result
 from cad_mep.systems import Planner
@@ -67,6 +67,21 @@ def default_run(tmp_path_factory: pytest.TempPathFactory) -> Run:
         mp.undo()
 
 
+@pytest.fixture(scope="module")
+def dark_run(tmp_path_factory: pytest.TempPathFactory) -> Run:
+    """УГО приборов нарисованы тёмными штрихами: по цвету оборудования не берутся."""
+    floor = synth.build_floor()
+    for _cls, (x0, y0, x1, y1), in_wet in synth.FIXTURE_RECTS:
+        if in_wet:
+            floor.outlines.append((x0, y0, x1, y1))
+            floor.lines += [(x0 + 5, y0 + 10 * k, x0 + 15, y0 + 10 * k) for k in range(1, 40)]
+    mp = pytest.MonkeyPatch()
+    try:
+        return _generate(tmp_path_factory.mktemp("dark"), floor, mp)
+    finally:
+        mp.undo()
+
+
 def _lines(res: Result, layer: str, apt: int | None = None) -> list[Line3D]:
     return [
         ln
@@ -94,6 +109,23 @@ def test_vector_fixtures_recognized(vector_run: Run) -> None:
 def test_vector_fixtures_have_no_room_type_note(vector_run: Run) -> None:
     res, _, _ = vector_run
     assert "fixtures_by_room_type" not in _codes(res)
+
+
+def test_dark_strokes_are_not_fixtures(dark_run: Run) -> None:
+    """Тёмные штрихи того же габарита — не приборы: набор по типу помещения."""
+    _, fx, _ = dark_run
+    assert {f.source for items in fx.values() for f in items} == {"room_type"}
+
+
+def test_fixture_classes_by_dims_and_paths() -> None:
+    """Класс — по габариту и числу путей: унитаз с инсталляцией 802×736, поддон 802×802."""
+    p = load_params()
+    allowed = ["bath", "shower_tray", "wc", "basin"]
+    assert fixvec.classify(p, 802, 736, 40, allowed) == "wc"
+    assert fixvec.classify(p, 802, 802, 44, allowed) == "shower_tray"
+    assert fixvec.classify(p, 601, 451, 49, allowed) == "basin"
+    assert fixvec.classify(p, 601, 451, 5, allowed) is None  # у умывальника путей не меньше 25
+    assert fixvec.classify(p, 1703, 701, 100, allowed) == "bath"
 
 
 def test_default_set_by_room_type(default_run: Run) -> None:
@@ -237,3 +269,10 @@ def test_params_are_registered_with_source() -> None:
     p = load_params()
     for key in ("fix_water", "fix_conn_z_mm", "wapt_dn_main_mm", "k1apt_slope_50"):
         assert p.dump()[key]["source"] == "assumed"
+
+
+def test_gray_stroke_params_observed() -> None:
+    dump = load_params().dump()
+    assert dump["fix_stroke_gray"]["value"] == [0.667, 0.824]
+    assert dump["fix_stroke_gray"]["source"] == "observed"
+    assert "fix_stroke_dark_max" not in dump

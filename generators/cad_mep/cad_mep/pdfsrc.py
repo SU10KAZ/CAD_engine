@@ -210,6 +210,38 @@ def read_strokes(
     return Strokes(arr[:, :4], arr[:, 4], arr[:, 5] > 0, arr[:, 6] > 0, arr[:, 7] > 0, fills)
 
 
+def read_gray_rects(
+    pdf: Path,
+    page_index: int,
+    zone: tuple[float, float, float, float],
+    grays: tuple[float, ...],
+    tol: float,
+) -> NDArray[np.float64]:
+    """Рамки штриховых путей (x0, y0, x1, y1, пт), цвет которых — один из серых grays с допуском tol
+    по каждому каналу, в пределах рамки плана zone. Один путь PDF — одна строка."""
+    try:
+        doc = pymupdf.open(str(pdf))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise MepError("pdf_unreadable", f"PDF не открывается: {exc}") from exc
+    rows: list[tuple[float, float, float, float]] = []
+    try:
+        if page_index < 0 or page_index >= doc.page_count:
+            raise MepError(
+                "page_out_of_range", f"страницы {page_index} нет (страниц: {doc.page_count})"
+            )
+        zx0, zy0, zx1, zy1 = zone
+        for dr in doc[page_index].get_drawings():
+            r = dr["rect"]
+            if dr["type"] != "s" or r.x1 < zx0 or r.x0 > zx1 or r.y1 < zy0 or r.y0 > zy1:
+                continue
+            col = dr.get("color")
+            if col and any(max(abs(float(c) - g) for c in col) < tol for g in grays):
+                rows.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+    finally:
+        doc.close()
+    return np.array(rows, dtype=np.float64).reshape(-1, 4)
+
+
 @dataclass(frozen=True)
 class GrayPath:
     """Серый (или штриховочный) штриховой путь страницы: рамка в пт и его линии.

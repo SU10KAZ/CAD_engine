@@ -11,28 +11,25 @@ import math
 import re
 import weakref
 from dataclasses import dataclass, field
-from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-from numpy.typing import NDArray
-from shapely import STRtree
-from shapely.geometry import LineString, MultiPoint, Polygon
 
-from cad_mep import pdfsrc
+from cad_mep import fixvec
+from cad_mep.fixvec import Group
 from cad_mep.frame import Frame
-from cad_mep.raster import dist_to_background
 from cad_mep.result import NodeMark, Pt, Pt3
 from cad_mep.rooms import Apartment, Shaft
 
 if TYPE_CHECKING:
     from cad_mep.systems import Planner
 
+HOB = "hob"
 ROOM_TYPES = ("kitchen", "laundry", "mop", "bath")  # порядок проверки названия
-VECTOR_CLASSES = ("bath", "shower_tray", "wc", "basin", "kitchen_sink", "washer")  # есть fix_dims_*
+# классы с fix_dims_*; hob (варочная панель) — только узел, в воду и К1 не подключается
+VECTOR_CLASSES = ("bath", "shower_tray", "wc", "basin", "kitchen_sink", "washer", "hob")
 REGEX_KEY = {t: f"fix_re_{t}" for t in ROOM_TYPES}
-SegArr = NDArray[np.float64]
 
 
 @dataclass(frozen=True)
@@ -61,6 +58,10 @@ class Fixture:
 class _State:
     source: StrokeSource | None = None
     fixtures: dict[int, list[Fixture]] = field(default_factory=dict)
+    hobs: dict[int, list[Fixture]] = field(default_factory=dict)  # только узел
+    unmatched: dict[int, list[Group]] = field(
+        default_factory=dict
+    )  # помещение -> группы без класса
 
 
 @dataclass(frozen=True)
@@ -128,123 +129,28 @@ def k1_shafts(pl: Planner, ap: Apartment) -> list[Shaft]:
 
 
 # ---------- векторы плана
-def _segments(pl: Planner, src: StrokeSource, comps: set[int]) -> tuple[SegArr, NDArray[np.int64]]:
-    """Тёмные штрихи в локальных мм: только в нужных помещениях, без стен и дверей."""
-    p, m = pl.p, pl.m
-    st = pdfsrc.read_strokes(src.pdf, src.page_index, src.zone, p.num("fix_stroke_dark_max"))
-    keep = st.dark
-    raw = st.seg[keep]
-    fr = src.frame
-    seg = np.empty_like(raw)
-    seg[:, 0] = (raw[:, 0] - fr.ox) * fr.scale - fr.x0
-    seg[:, 2] = (raw[:, 2] - fr.ox) * fr.scale - fr.x0
-    seg[:, 1] = (fr.oy - raw[:, 1]) * fr.scale - fr.y0
-    seg[:, 3] = (fr.oy - raw[:, 3]) * fr.scale - fr.y0
-    length = np.hypot(seg[:, 2] - seg[:, 0], seg[:, 3] - seg[:, 1])
-    ok = (length > 0) & (length <= p.num("fix_max_seg_mm"))
+def _find(
+    pl: Planner, src: StrokeSource, wet_of: dict[int, list[WetRoom]]
+) -> dict[int, list[Group]]:
+    """Группы серых путей УГО оборудования по мокрым помещениям; класс — допустимый для типа."""
+    m = pl.m
+    rects = fixvec.read_gray_rects(src.pdf, src.page_index, src.zone, src.frame, pl.p)
+    rooms_of = kv(pl.p.texts("fix_rooms"))
+    kinds_of: dict[int, set[str]] = {}
+    for ws in wet_of.values():
+        for w in ws:
+            kinds_of.setdefault(w.comp, set()).add(w.kind)
+    allowed_of = {
+        cid: [c for c, ks in rooms_of.items() if c in VECTOR_CLASSES and kinds.intersection(ks)]
+        for cid, kinds in kinds_of.items()
+    }
     gr = m.gr
-    mid_iy = np.floor((seg[:, 1] + seg[:, 3]) / 2 / gr.step).astype(np.int64)
-    mid_ix = np.floor((seg[:, 0] + seg[:, 2]) / 2 / gr.step).astype(np.int64)
+    mid_iy = np.floor((rects[:, 1] + rects[:, 3]) / 2 / gr.step).astype(np.int64)
+    mid_ix = np.floor((rects[:, 0] + rects[:, 2]) / 2 / gr.step).astype(np.int64)
     inside = (mid_iy >= 0) & (mid_iy < gr.ny) & (mid_ix >= 0) & (mid_ix < gr.nx)
-    ok &= inside
-    comp = np.zeros(len(seg), dtype=np.int64)
-    idx = np.nonzero(ok)[0]
-    comp[idx] = m.lab[mid_iy[idx], mid_ix[idx]]
-    ok &= np.isin(comp, list(comps))
-    seg, comp = seg[ok], comp[ok]
-    # штрихи на стенах и у стен (оба конца ближе fix_wall_exclude_mm) — контур стены
-    excl = p.num("fix_wall_exclude_mm")
-    rmax = math.ceil(excl / gr.step) + 1
-    dist = dist_to_background(~m.walls, rmax) * gr.step
-    near = np.ones(len(seg), dtype=np.bool_)
-    for ix_col, iy_col in ((0, 1), (2, 3)):
-        iy = np.clip(np.floor(seg[:, iy_col] / gr.step).astype(np.int64), 0, gr.ny - 1)
-        ix = np.clip(np.floor(seg[:, ix_col] / gr.step).astype(np.int64), 0, gr.nx - 1)
-        near &= dist[iy, ix] < excl
-    seg, comp = seg[~near], comp[~near]
-    # дверь: штрих целиком в круге створки вокруг петли и с концом на дуге (дуга, полотно)
-    tol = p.num("fix_door_tol_mm")
-    bad = np.zeros(len(seg), dtype=np.bool_)
-    for d in pl.doors:
-        r1 = np.hypot(seg[:, 0] - d.a[0], seg[:, 1] - d.a[1])
-        r2 = np.hypot(seg[:, 2] - d.a[0], seg[:, 3] - d.a[1])
-        w = d.width
-        bad |= (np.maximum(r1, r2) <= w + tol) & (np.maximum(r1, r2) >= w - tol)
-    return seg[~bad], comp[~bad]
-
-
-def _groups(seg: SegArr, gap: float) -> list[list[int]]:
-    """Связные группы отрезков: расстояние между отрезками не больше gap."""
-    geoms = np.array([LineString([(s[0], s[1]), (s[2], s[3])]) for s in seg], dtype=object)
-    parent = list(range(len(seg)))
-
-    def find(a: int) -> int:
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
-
-    tree = STRtree(geoms)
-    pairs = tree.query(geoms, predicate="dwithin", distance=gap)
-    for i, j in zip(pairs[0].tolist(), pairs[1].tolist(), strict=True):
-        a, b = find(i), find(j)
-        if a != b:
-            parent[max(a, b)] = min(a, b)
-    out: dict[int, list[int]] = {}
-    for i in range(len(seg)):
-        out.setdefault(find(i), []).append(i)
-    return list(out.values())
-
-
-def _classify(
-    pl: Planner, long_mm: float, short_mm: float, allowed: list[str]
-) -> tuple[str, float] | None:
-    """Класс с наименьшим нормированным отклонением габарита от середины диапазона (<= 1)."""
-    best: tuple[str, float] | None = None
-    for cls in allowed:
-        lo_l, hi_l, lo_s, hi_s = pl.p.nums(f"fix_dims_{cls}")
-        if not (lo_l <= long_mm <= hi_l and lo_s <= short_mm <= hi_s):
-            continue
-        score = max(
-            abs(long_mm - (lo_l + hi_l) / 2) / ((hi_l - lo_l) / 2 or 1.0),
-            abs(short_mm - (lo_s + hi_s) / 2) / ((hi_s - lo_s) / 2 or 1.0),
-        )
-        if best is None or score < best[1]:
-            best = (cls, score)
-    return best
-
-
-def _vector_fixtures(
-    pl: Planner, seg: SegArr, comp: NDArray[np.int64], cid: int, wets: list[WetRoom]
-) -> list[tuple[str, Pt, WetRoom]]:
-    """Приборы одного помещения: группы штрихов -> класс; (класс, центр, помещение)."""
-    p = pl.p
-    rooms_of = kv(p.texts("fix_rooms"))
-    kinds = {w.kind: w for w in wets}
-    allowed = [
-        c for c, ks in rooms_of.items() if c in VECTOR_CLASSES and any(k in kinds for k in ks)
-    ]
-    mine = seg[comp == cid]
-    if len(mine) == 0 or not allowed:
-        return []
-    found: list[tuple[str, Pt, WetRoom]] = []
-    for grp in _groups(mine, p.num("fix_cluster_gap_mm")):
-        if len(grp) < p.count("fix_min_segments"):
-            continue
-        pts = [(float(mine[i][a]), float(mine[i][a + 1])) for i in grp for a in (0, 2)]
-        rect = MultiPoint(pts).minimum_rotated_rectangle
-        if not isinstance(rect, Polygon):
-            continue
-        xs = list(rect.exterior.coords)
-        sides = sorted(
-            (math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in pairwise(xs[:3])), reverse=True
-        )
-        hit = _classify(pl, sides[0], sides[1], allowed)
-        if hit is None:
-            continue
-        room = next(kinds[k] for k in rooms_of[hit[0]] if k in kinds)
-        found.append((hit[0], (float(rect.centroid.x), float(rect.centroid.y)), room))
-    return found
+    comp_of = np.zeros(len(rects), dtype=np.int64)
+    comp_of[inside] = m.lab[mid_iy[inside], mid_ix[inside]]
+    return fixvec.find_groups(pl.p, rects, comp_of, allowed_of)
 
 
 def simplify_collinear(pts: list[Pt3]) -> list[Pt3]:
@@ -323,11 +229,11 @@ def place(pl: Planner) -> None:
     st = _state(pl)
     p, m = pl.p, pl.m
     wet_of = {ap.idx: wet_rooms(pl, ap) for ap in m.apts.values()}
-    comps = {w.comp for ws in wet_of.values() for w in ws}
-    seg: SegArr = np.zeros((0, 4))
-    comp: NDArray[np.int64] = np.zeros(0, dtype=np.int64)
-    if st.source is not None and comps:
-        seg, comp = _segments(pl, st.source, comps)
+    groups: dict[int, list[Group]] = {}
+    if st.source is not None and any(wet_of.values()):
+        groups = _find(pl, st.source, wet_of)
+    st.unmatched = {c: [g for g in gs if g.cls is None] for c, gs in groups.items()}
+    rooms_of = kv(p.texts("fix_rooms"))
     defaults = kv(p.texts("fix_default_set"))
     water = kv(p.texts("fix_water"))
     for ap in sorted(m.apts.values(), key=lambda a: a.idx):
@@ -335,13 +241,31 @@ def place(pl: Planner) -> None:
         if not wets:
             continue
         out: list[Fixture] = []
-
+        hobs: list[Fixture] = []
         by_comp: dict[int, list[WetRoom]] = {}
         for w in wets:
             by_comp.setdefault(w.comp, []).append(w)
         for cid, ws in by_comp.items():
-            for cls, xy, room in _vector_fixtures(pl, seg, comp, cid, ws):
-                _add(pl, out, ap, cls, xy, room, "vector")
+            kinds = {w.kind: w for w in ws}
+            for g in groups.get(cid, []):
+                if g.cls is None:
+                    continue
+                room = next(kinds[k] for k in rooms_of[g.cls] if k in kinds)
+                if g.cls == HOB:
+                    hobs.append(
+                        Fixture(
+                            ap.idx,
+                            room.name,
+                            room.room_id,
+                            g.cls,
+                            (g.cx, g.cy),
+                            "vector",
+                            cid,
+                            None,
+                        )
+                    )
+                else:
+                    _add(pl, out, ap, g.cls, (g.cx, g.cy), room, "vector")
         anchor_of = {w.comp: _anchor(pl, ap, w.comp) for w in wets}
         for w in wets:
             if any(f.room_id == w.room_id and f.comp == w.comp for f in out):
@@ -363,6 +287,7 @@ def place(pl: Planner) -> None:
                     ap,
                 )
         st.fixtures[ap.idx] = out
+        st.hobs[ap.idx] = hobs
         pl.apt_info(ap)["fixtures"] = [
             {"cls": f.cls, "room": f.room, "source": f.source} for f in out
         ]
@@ -373,4 +298,8 @@ def place(pl: Planner) -> None:
                 )
             pl.res.nodes.append(
                 NodeMark("M-NODE", "fixture", f.xy, pl.zf, ap.idx, "sewer", f.room, f.cls)
+            )
+        for f in hobs:
+            pl.res.nodes.append(
+                NodeMark("M-NODE", "fixture", f.xy, pl.zf, ap.idx, None, f.room, f.cls)
             )

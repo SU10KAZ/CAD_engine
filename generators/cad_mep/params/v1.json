@@ -877,114 +877,176 @@
    "shower_tray=bath",
    "basin=bath",
    "kitchen_sink=kitchen",
+   "hob=kitchen",
    "washer=bath,laundry",
    "mop_sink=mop"
   ],
   "unit": "класс=типы помещений",
   "source": "assumed",
-  "note": "А4: в помещениях каких типов ищется класс прибора по векторам (ТЗ: мойка только в кухне, стиральная машина — санузел и постирочная); допущение исполнителя"
+  "note": "А4: в помещениях каких типов ищется класс по векторам (мойка и варочная панель — только в кухне, стиральная машина — санузел и постирочная; ТЗ исполнителю); hob — лишь узел, в воду и К1 не подключается"
  },
  "fix_dims_bath": {
   "value": [
    1400,
-   1900,
-   650,
-   850
+   2050,
+   520,
+   850,
+   1,
+   1000
   ],
-  "unit": "мм: длинная min, max, короткая min, max",
-  "source": "assumed",
-  "note": "А4: габарит УГО ванны на плане; типовые габариты УГО (ТЗ исполнителю)"
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит рамки УГО ванны и число серых путей; engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules bath (long 1400–2050, short 520–850, paths 1–1000)"
  },
  "fix_dims_shower_tray": {
   "value": [
+   780,
+   1300,
    700,
    1000,
-   700,
+   1,
    1000
   ],
-  "unit": "мм: длинная min, max, короткая min, max",
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
   "source": "assumed",
-  "note": "А4: габарит УГО душевого поддона; типовые габариты УГО (ТЗ исполнителю)"
+  "note": "А4: габарит УГО душевого поддона: на этаже 14 измерено 802×802, п=44 и 1202×792, п=40 (прямоугольник со сливом, смеситель у стены отдельной группой); в equipment_rules движка класса нет — диапазон по типовым поддонам (допущение)"
  },
  "fix_dims_wc": {
   "value": [
-   500,
-   750,
-   330,
-   420
+   410,
+   520,
+   315,
+   405,
+   30,
+   1000
   ],
-  "unit": "мм: длинная min, max, короткая min, max",
-  "source": "assumed",
-  "note": "А4: габарит УГО унитаза (500–750 вдоль, 330–420 поперёк); типовые габариты УГО (ТЗ исполнителю)"
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит УГО унитаза; engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules wc (long 410–520, short 315–405, paths 30–1000)"
  },
  "fix_dims_basin": {
   "value": [
-   400,
-   650,
-   300,
-   550
+   550,
+   680,
+   370,
+   450,
+   25,
+   1000
   ],
-  "unit": "мм: длинная min, max, короткая min, max",
-  "source": "assumed",
-  "note": "А4: габарит УГО умывальника; типовые габариты УГО (ТЗ исполнителю)"
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит УГО умывальника; engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules basin (long 550–680, short 370–450, paths 25–1000)"
  },
  "fix_dims_kitchen_sink": {
   "value": [
-   400,
-   900,
-   400,
-   600
+   460,
+   540,
+   445,
+   510,
+   40,
+   1000
   ],
-  "unit": "мм: длинная min, max, короткая min, max",
-  "source": "assumed",
-  "note": "А4: габарит УГО кухонной мойки; типовые габариты УГО (ТЗ исполнителю)"
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит УГО кухонной мойки; engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules kitchen_sink (long 460–540, short 445–510, paths 40–1000)"
+ },
+ "fix_dims_hob": {
+  "value": [
+   460,
+   550,
+   450,
+   530,
+   10,
+   30
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит УГО варочной панели (только узел); engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules hob (long 460–550, short 450–530, paths 10–30)"
  },
  "fix_dims_washer": {
   "value": [
    550,
    650,
    550,
-   650
+   650,
+   1,
+   1000
   ],
-  "unit": "мм: длинная min, max, короткая min, max",
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
   "source": "assumed",
-  "note": "А4: габарит УГО стиральной машины; типовые габариты УГО (ТЗ исполнителю)"
+  "note": "А4: габарит УГО стиральной машины; в правилах движка (equipment_rules) класса нет — типовые габариты УГО (ТЗ исполнителю)"
  },
- "fix_wall_exclude_mm": {
-  "value": 60,
-  "unit": "мм",
-  "source": "assumed",
-  "note": "А4: штрихи, у которых оба конца ближе этого расстояния к стене, — контур стены, не прибор; допущение исполнителя"
+ "fix_dims_wc_install": {
+  "value": [
+   780,
+   830,
+   700,
+   760,
+   30,
+   1000
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: УГО унитаза вместе с рамкой инсталляции у стены (две части в 15 мм): 802×736, п=30–42 на санузлах этажа 14 (замер по PDF листа АР1.1); в equipment_rules движка только чаша 410–520×315–405 — вариант класса wc"
  },
- "fix_cluster_gap_mm": {
-  "value": 40,
-  "unit": "мм",
-  "source": "algorithm",
-  "note": "А4: штрихи ближе этого зазора — одна группа (один прибор)"
- },
- "fix_min_segments": {
-  "value": 3,
-  "unit": "шт.",
-  "source": "algorithm",
-  "note": "А4: в группе штрихов меньше отрезков — не прибор"
- },
- "fix_max_seg_mm": {
-  "value": 2000,
-  "unit": "мм",
-  "source": "algorithm",
-  "note": "А4: штрих длиннее — не часть УГО прибора (размерная линия, стена)"
- },
- "fix_door_tol_mm": {
-  "value": 60,
-  "unit": "мм",
-  "source": "algorithm",
-  "note": "А4: допуск на дугу и полотно двери: штрихи на радиусе створки от петли — дверь, не прибор"
- },
- "fix_stroke_dark_max": {
-  "value": 0.35,
+ "fix_stroke_gray": {
+  "value": [
+   0.667,
+   0.824
+  ],
   "unit": "канал цвета",
+  "source": "observed",
+  "note": "А4: стиль листа АР: серые штрихи оборудования; то же в engine pipeline.category / element_catalog equipment_gray (project_style_binding.equipment_gray). Тёмные штрихи — стены, мебель, размеры — не берутся"
+ },
+ "fix_stroke_gray_tol": {
+  "value": 0.018,
+  "unit": "канал цвета",
+  "source": "observed",
+  "note": "А4: допуск цвета серого штриха по всем каналам; engine pipeline.isgray (tolerance=.018)"
+ },
+ "fix_join_symbol_mm": {
+  "value": 85,
+  "unit": "мм",
+  "source": "observed",
+  "note": "А4: рамки серых путей ближе этого — один целый символ прибора (первая ступень); element-reference-v1.json project_style_binding.equipment_complete_symbol_join_mm, element_catalog.py"
+ },
+ "fix_join_part_mm": {
+  "value": 15,
+  "unit": "мм",
+  "source": "observed",
+  "note": "А4: вторая ступень для путей вне распознанных символов — только тесно связанные части; project_style_binding.equipment_component_join_mm, element_catalog.py"
+ },
+ "fix_min_size_mm": {
+  "value": 250,
+  "unit": "мм",
+  "source": "observed",
+  "note": "А4: группа с наибольшей стороной рамки меньше — не прибор; element_catalog.py (max(w,h)<250: continue)"
+ },
+ "fix_symbol_classes": {
+  "value": [
+   "bath",
+   "wc",
+   "basin",
+   "kitchen_sink",
+   "hob"
+  ],
+  "unit": "классы",
+  "source": "observed",
+  "note": "А4: классы, которые принимаются как целый символ на первой ступени (группировка fix_join_symbol_mm) — только имеющие правило в engine element-reference-v1.json equipment_rules; shower_tray и washer (правил в движке нет) — только по частям (fix_join_part_mm): иначе унитаз с инсталляцией принимается за поддон"
+ },
+ "fix_dims_tol_mm": {
+  "value": 10,
+  "unit": "мм",
   "source": "algorithm",
-  "note": "А4: штрих считается тёмным (УГО прибора), если наибольший канал цвета не выше; совпадает с DARK_MAX_CHANNEL зон"
+  "note": "А4: допуск на габариты fix_dims_* (ширина линии УГО и масштаб листа): умывальник на этаже 14 измеряется 601×451 мм против short 370–450 в equipment_rules движка"
+ },
+ "fix_dims_variants": {
+  "value": [
+   "wc=fix_dims_wc_install"
+  ],
+  "unit": "класс=ключи параметров габаритов",
+  "source": "algorithm",
+  "note": "А4: дополнительные диапазоны габаритов для класса (другое УГО того же прибора): унитаз с рамкой инсталляции"
  },
  "fix_node_radius_mm": {
   "value": 600,
