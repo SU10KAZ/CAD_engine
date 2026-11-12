@@ -123,6 +123,8 @@ INFO_ISSUES = {
     "heat_ov_shafts_unused",
     "risers_registry_missing",
     "riser_shaft_overfill",  # справка: стояки не помещаются в контур шахты по габаритам
+    "route_vertical_clash",  # справка: зазоры по высоте между системами (checks.vertical_clearance)
+    "vent_duct_crossing",  # воздуховоды разных сетей на одной отметке: на синтетике допускаются
     "slab_thickness_assumed",
     *A4_ISSUES,
     "ac_source_not_found",  # на плане нет технической ниши: фреон не строится

@@ -203,7 +203,9 @@ def test_k1_falls_to_riser(vector_run: Run) -> None:
     lines = _lines(res, "M-VK-K1", apt)
     assert lines
     zs = [p[2] for ln in lines for p in ln.pts]
-    assert min(zs) == z_in
+    # вход в стояк по уклону ветки: не выше обычного, труба остаётся в пироге пола (Ø110: D/2 = 55)
+    assert min(zs) <= z_in
+    assert min(zs) >= pl.zf - (pl.p.num("floor_finish_mm") - 55)
     # z растёт при удалении от стояка: на цепочках дерева (kind route, горизонтальные)
     trunk = [ln for ln in lines if ln.kind == "route" and len({p[2] for p in ln.pts}) > 1]
     assert trunk

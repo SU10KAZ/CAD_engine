@@ -10,6 +10,7 @@ from pathlib import Path
 from cad_mep import (
     candidate,
     checks,
+    clearance,
     dxfin,
     dxfout,
     elevations,
@@ -199,6 +200,8 @@ def generate(args: Args) -> dict[str, object]:
         )
     topo = topology.route_topology(res, params, (fx0, fy0))
     _topology_issues(res, topo)
+    vertical = clearance.vertical_clearance(res, params, (fx0, fy0))
+    res.issues.extend(clearance.issues(vertical))
     folder = args.out / "views" / args.view_folder
     folder.mkdir(parents=True, exist_ok=True)
     dxf_path = folder / "mep_routes.dxf"
@@ -249,6 +252,7 @@ def generate(args: Args) -> dict[str, object]:
         beams,
         topo,
         risers.registry_json(registry) if registry else None,
+        vertical,
     )
     _dump(folder / "preview.json", preview)
     routes3d.write(

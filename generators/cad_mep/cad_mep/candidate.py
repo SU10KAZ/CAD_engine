@@ -70,6 +70,7 @@ def build_candidate(
     beams: JsonObj,
     topology: JsonObj,
     risers_registry: JsonObj | None = None,
+    vertical_clearance: JsonObj | None = None,
 ) -> JsonObj:
     dx, dy = frame.x0, frame.y0
 
@@ -296,6 +297,8 @@ def build_candidate(
         },
         "dxf": dict(dxf_info),
     }
+    if vertical_clearance is not None:
+        checks["vertical_clearance"] = vertical_clearance
     provenance: JsonObj = {
         "generator_version": prov.generator_version,
         "pdf_sha256": prov.pdf_sha256,

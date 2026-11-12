@@ -36,6 +36,10 @@ class Levels:
     tier1_mm: float
     tier2_mm: float
     pipe_half_mm: float
+    # низ габарита воздуховода и короба фреона (абсолютные отметки) и запас до потолка
+    vent_low_mm: float
+    ac_low_mm: float
+    ceiling_clear_mm: float
 
     @property
     def clear_height_mm(self) -> float:
@@ -73,7 +77,19 @@ class Levels:
                     f"(отметки от чистого пола, полугабарит трубы {self.pipe_half_mm:.0f} мм)",
                 )
             )
+        if self.vent_low_mm < self.ceiling_mm + self.ceiling_clear_mm:
+            out.append(self._below_ceiling("воздуховода", self.vent_low_mm))
+        if self.ac_low_mm < self.ceiling_mm + self.ceiling_clear_mm:
+            out.append(self._below_ceiling("короба фреона", self.ac_low_mm))
         return out
+
+    def _below_ceiling(self, what: str, low_mm: float) -> Issue:
+        return Issue(
+            "duct_below_ceiling",
+            f"Низ габарита {what} {low_mm - self.floor_mm:.0f} мм от чистого пола — ниже потолка "
+            f"коридора {self.ceiling_mm - self.floor_mm:.0f} мм плюс запас "
+            f"{self.ceiling_clear_mm:.0f} мм",
+        )
 
 
 def validate_slab(slab_thickness_mm: int | None) -> None:
@@ -129,4 +145,11 @@ def compute(
         tier1_mm=bottom - params.num("tier1_below_slab_mm"),
         tier2_mm=bottom - params.num("tier2_below_slab_mm"),
         pipe_half_mm=params.num("tier_pipe_half_mm"),
+        vent_low_mm=bottom
+        - params.num("vent_axis_below_slab_mm")
+        - params.num("vent_duct_h_mm") / 2,
+        ac_low_mm=bottom
+        - params.num("ac_axis_below_slab_mm")
+        - params.num_map("layer_envelope_mm")["M-KV-FR"] / 2,
+        ceiling_clear_mm=params.num("ceiling_clear_above_mm"),
     )
