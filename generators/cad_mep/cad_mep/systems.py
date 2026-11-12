@@ -36,6 +36,7 @@ from cad_mep.rooms import Apartment, Model, Shaft
 from cad_mep.route import RouteGrid, Tree, node_path, spt, tree_chains
 from cad_mep.treeoff import offset_tree
 
+WAPT_PLACES = ("screed", "wall")
 METER_PLACES = ("corridor_ceiling", "apartment_wall")
 METER_LABEL = {"M-VK-V1": "В1", "M-VK-T3": "Т3"}
 
@@ -87,6 +88,16 @@ class Planner:
                 "params_invalid",
                 f"параметр meter_place: ожидалось одно из {', '.join(METER_PLACES)}",
             )
+        self.wapt_place = params.text("wapt_place")
+        if self.wapt_place not in WAPT_PLACES:
+            raise MepError(
+                "params_invalid",
+                f"параметр wapt_place: ожидалось одно из {', '.join(WAPT_PLACES)}",
+            )
+        # ось горизонталей воды в квартире: в стяжке или по стенам над полом
+        self.z_wapt = floor_mm + params.num(
+            "wapt_z_screed_mm" if self.wapt_place == "screed" else "wapt_z_above_floor_mm"
+        )
         # отметка вертикали у ввода в квартиру: начало спуска к квартирной разводке
         self.z_entry = self.z_meter if self.meter_place == "apartment_wall" else self.z_tier2
         self.offsets = params.num_map("layer_offset_mm")

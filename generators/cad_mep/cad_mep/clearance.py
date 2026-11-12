@@ -30,6 +30,8 @@ JsonObj = dict[str, object]
 DUCT_LAYERS = ("M-OV-VZH", "M-OV-MO", "M-OV-VMOP", "M-OV-PMOP", "M-OV-TR")
 # вытяжка квартир и МОП: пересечение воздуховодов друг с другом не допускается
 VENT_NET_LAYERS = ("M-OV-VZH", "M-OV-MO", "M-OV-VMOP")
+# слои, которые могут лежать в стяжке пола: вода и отопление (К1 считается по габаритам)
+SCREED_LAYERS = ("M-VK-V1", "M-VK-T3", "M-VK-T4", "M-OV-T1", "M-OV-T2")
 WORST_LIMIT = 10
 SAMPLE_LIMIT = 5
 _RECT = re.compile(r"^\s*(\d+)\s*[xXхХ×]\s*(\d+)\s*$")
@@ -46,6 +48,8 @@ class Crossing:
     net_a: str | None
     net_b: str | None
     gap_mm: float
+    z_a: float
+    z_b: float
 
 
 def height_of_size(size: str) -> float | None:
@@ -118,8 +122,9 @@ def crossings(res: Result, params: Params) -> list[Crossing]:
         found.add(key)
         if la.layer == lb.layer and (la.net is None or lb.net is None or la.net == lb.net):
             continue  # одна сеть слоя: самопересечение считает topology
-        gap = abs(_z_at(a3, b3, p) - _z_at(c3, d3, p)) - (height[i] + height[j]) / 2
-        out.append(Crossing(p, la.layer, lb.layer, la.net, lb.net, gap))
+        za, zb = _z_at(a3, b3, p), _z_at(c3, d3, p)
+        gap = abs(za - zb) - (height[i] + height[j]) / 2
+        out.append(Crossing(p, la.layer, lb.layer, la.net, lb.net, gap, za, zb))
     return out
 
 
@@ -127,13 +132,35 @@ def _pair(c: Crossing) -> str:
     return "×".join(sorted((c.layer_a, c.layer_b)))
 
 
-def vertical_clearance(res: Result, params: Params, shift: Pt = (0.0, 0.0)) -> JsonObj:
-    """Блок checks.vertical_clearance: пересечения в плане, столкновения, «впритык», худшие."""
+def in_screed(c: Crossing, floor_mm: float) -> bool:
+    """Обе линии — вода или отопление с осью ниже чистого пола (в стяжке)."""
+    return (
+        c.layer_a in SCREED_LAYERS
+        and c.layer_b in SCREED_LAYERS
+        and c.z_a < floor_mm
+        and c.z_b < floor_mm
+    )
+
+
+def vertical_clearance(
+    res: Result, params: Params, shift: Pt = (0.0, 0.0), floor_mm: float = 0.0
+) -> JsonObj:
+    """Блок checks.vertical_clearance: пересечения в плане, столкновения, «впритык», худшие.
+
+    Пересечения, где обе линии лежат в стяжке (вода и отопление ниже чистого пола floor_mm),
+    не столкновения: трубы расходятся друг над другом в толщине стяжки; они считаются отдельно
+    (screed_crossings), в crossings_in_plan, clashes и tight не входят.
+    """
     gap_min = params.num("gap_vertical_mm")
     cross = crossings(res, params)
-    layers_differ = [c for c in cross if c.layer_a != c.layer_b]
+    screed = [c for c in cross if in_screed(c, floor_mm)]
+    screed_ids = {id(c) for c in screed}
+    layers_differ = [c for c in cross if c.layer_a != c.layer_b and id(c) not in screed_ids]
     clashes = [c for c in layers_differ if c.gap_mm < 0]
     tight = [c for c in layers_differ if 0 <= c.gap_mm < gap_min]
+    screed_pairs: dict[str, int] = {}
+    for c in screed:
+        screed_pairs[_pair(c)] = screed_pairs.get(_pair(c), 0) + 1
     by_pair: dict[str, int] = {}
     for c in (*clashes, *tight):
         by_pair[_pair(c)] = by_pair.get(_pair(c), 0) + 1
@@ -157,6 +184,7 @@ def vertical_clearance(res: Result, params: Params, shift: Pt = (0.0, 0.0)) -> J
         "clashes": len(clashes),
         "tight": len(tight),
         "by_pair": dict(sorted(by_pair.items())),
+        "screed_crossings": {"count": len(screed), "by_pair": dict(sorted(screed_pairs.items()))},
         "worst": [
             {
                 "x": round(c.p[0] + shift[0]),

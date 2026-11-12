@@ -100,7 +100,7 @@ def route(pl: Planner) -> None:
     rg, p, res = pl.rg, pl.p, pl.res
     water = fixtures.kv(p.texts("fix_water"))
     conn = p.num_map("fix_conn_z_mm")
-    z_apt = pl.zf + p.num("wapt_z_above_floor_mm")
+    z_apt = pl.z_wapt
     step = p.num("wapt_lane_step_mm")
     dn_main, dn_branch = p.count("wapt_dn_main_mm"), p.count("wapt_dn_branch_mm")
     for ap in sorted(pl.m.apts.values(), key=lambda a: a.idx):

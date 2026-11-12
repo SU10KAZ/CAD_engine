@@ -12,7 +12,7 @@ from shapely.geometry import Point, Polygon, box
 
 from cad_mep import clearance, levels, shaftlayout
 from cad_mep.params import load_params
-from cad_mep.result import Line3D, NodeMark, Result
+from cad_mep.result import Line3D, NodeMark, Result, len3, plan_len
 from tests.test_generator import ELEVATION, SLAB_BOTTOM, TIER2
 from tests.test_vent_smoke import REGISTRY, Built, _build
 
@@ -47,7 +47,7 @@ def test_meter_in_corridor_ceiling_per_layer(
         round(p[2]) for ln in b.res.lines if ln.layer in ("M-VK-V1", "M-VK-T3") for p in ln.pts
     }
     assert ELEVATION + 1000 not in z_all
-    z_apt = b.pl.zf + b.pl.p.num("wapt_z_above_floor_mm")
+    z_apt = b.pl.z_wapt
     for layer in ("M-VK-V1", "M-VK-T3"):
         assert any(
             ln.layer == layer
@@ -357,3 +357,77 @@ def test_duct_below_ceiling_issue() -> None:
     thick = levels.compute(p, 47600.0, 3300.0, 240.0)  # низ воздуховода 2710 при потолке 2700
     below = [i for i in thick.issues() if i.code == "duct_below_ceiling"]
     assert len(below) == 1 and "воздуховода" in below[0].message
+
+
+# ---------- 9. вода в квартире — в стяжке пола
+def _apt_water(b: Built) -> list[Line3D]:
+    return [ln for ln in b.res.lines if ln.layer in ("M-VK-V1", "M-VK-T3") and ln.apt is not None]
+
+
+def test_apartment_water_in_screed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = _build(tmp_path, monkeypatch)
+    z_screed = ELEVATION - 55
+    assert b.pl.z_wapt == z_screed
+    lines = _apt_water(b)
+    horizontals = [ln for ln in lines if len({p[2] for p in ln.pts}) == 1 and len(ln.pts) >= 2]
+    assert horizontals and {ln.pts[0][2] for ln in horizontals} == {z_screed}
+    conn = b.pl.p.num_map("fix_conn_z_mm")
+    z_conn = {round(ELEVATION + v) for v in conn.values()}
+    tops = {
+        round(p[2]) for ln in lines for p in ln.pts if p[2] > z_screed and p[2] < ELEVATION + 2000
+    }
+    assert tops and tops <= z_conn  # подъёмы из стяжки — только до fix_conn_z приборов
+    # вертикаль у ввода: одним отрезком с яруса 2 вниз до стяжки
+    for layer in ("M-VK-V1", "M-VK-T3"):
+        assert any(
+            ln.layer == layer
+            and len(ln.pts) == 2
+            and ln.pts[0][2] == b.pl.z_tier2
+            and ln.pts[1][2] == z_screed
+            for ln in lines
+        )
+    # 3D-длина включает вертикали: больше плановой
+    assert sum(len3(ln.pts) for ln in lines) > sum(plan_len(ln.pts) for ln in lines)
+
+
+def test_apartment_water_wall_mode_keeps_old_heights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch, overrides={"wapt_place": "wall"})
+    assert b.pl.z_wapt == ELEVATION + 300
+    horizontals = [
+        ln for ln in _apt_water(b) if len({p[2] for p in ln.pts}) == 1 and len(ln.pts) >= 2
+    ]
+    assert horizontals and {ln.pts[0][2] for ln in horizontals} == {ELEVATION + 300}
+
+
+def test_screed_crossings_are_not_clashes() -> None:
+    p = load_params(None)
+    floor = 47600.0
+    res = Result(
+        lines=[
+            _y("M-VK-V1", floor - 55),
+            _x("M-VK-T3", 0, floor - 55),
+            _x("M-OV-T1", 500, floor - 55),
+        ]
+    )
+    block = clearance.vertical_clearance(res, p, floor_mm=floor)
+    assert (block["clashes"], block["tight"], block["crossings_in_plan"]) == (0, 0, 0)
+    assert block["screed_crossings"] == {
+        "count": 2,
+        "by_pair": {"M-OV-T1×M-VK-V1": 1, "M-VK-T3×M-VK-V1": 1},
+    }
+    assert block["status"] == "PASS"
+    # К1 — не в списке стяжки: с водой считается по габаритам
+    k1 = Line3D(
+        "M-VK-K1", [(0.0, -2000.0, floor - 30), (0.0, 2000.0, floor - 30)], None, "route", 110
+    )
+    mixed = clearance.vertical_clearance(
+        Result(lines=[_y("M-VK-V1", floor - 55), k1]), p, floor_mm=floor
+    )
+    assert mixed["clashes"] == 1 and mixed["screed_crossings"] == {"count": 0, "by_pair": {}}
+    # вода над полом (режим wall) в стяжечную статистику не попадает
+    up = clearance.vertical_clearance(
+        Result(lines=[_y("M-VK-V1", floor + 300), _x("M-VK-T3", 0, floor + 300)]), p, floor_mm=floor
+    )
+    assert up["screed_crossings"] == {"count": 0, "by_pair": {}} and up["clashes"] == 1

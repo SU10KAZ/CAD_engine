@@ -171,7 +171,7 @@ def test_water_reaches_every_fixture(vector_run: Run) -> None:
 def test_water_runs_above_floor_from_meter(vector_run: Run) -> None:
     """У ввода — одна вертикаль от отметки ввода (ярус 2 или узел) до горизонтали квартиры."""
     res, fx, pl = vector_run
-    z_apt = pl.zf + pl.p.num("wapt_z_above_floor_mm")
+    z_apt = pl.z_wapt
     for apt in fx:
         for layer in ("M-VK-V1", "M-VK-T3"):
             lines = _lines(res, layer, apt)
