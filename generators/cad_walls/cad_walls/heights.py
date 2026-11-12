@@ -2,6 +2,11 @@
 
 Отметка и высота разбираются теми же правилами, что у генератора трасс (cad_mep.elevations),
 без значений человека. Объём считает API: скрипт отдаёт исходные величины, не итог.
+
+Отметка листа АР — чистый пол, а не верх плиты: `floor_finish_mm` (допущение) — конструкция пола,
+`slab_top_elevation_mm` = отметка − `floor_finish_mm`. Z стен и плит считает потребитель: низ стен
+и верх плиты этажа — `slab_top_elevation_mm`, низ плиты перекрытия над этажом — отметка + высота
+этажа − `floor_finish_mm` − толщина плиты (как `slab_bottom_mm` генератора трасс).
 """
 
 from __future__ import annotations
@@ -28,6 +33,11 @@ def _base(p: Params) -> dict[str, object]:
         "message": None,
         "slab_thickness_mm": p.count("slab_thickness_mm"),
         "slab_status": "assumption",
+        # Отметка листа АР — чистый пол; верх плиты ниже на конструкцию пола (пирог).
+        "floor_elevation_basis": "clean_floor",
+        "floor_finish_mm": p.count("floor_finish_mm"),
+        "floor_finish_status": "assumption",
+        "slab_top_elevation_mm": None,
         "door_height_mm": p.count("door_height_mm"),
         "door_height_status": "assumption",
         "title": None,
@@ -92,6 +102,7 @@ def resolve_heights(pdf: Path | None, page: int | None, p: Params) -> dict[str, 
         out["message"] = exc.message
         return out
     out["floor_elevation_mm"] = resolved.elevation.value_mm
+    out["slab_top_elevation_mm"] = resolved.elevation.value_mm - p.count("floor_finish_mm")
     out["floor_height_mm"] = resolved.height.value_mm
     out["elevation_status"] = resolved.elevation.source
     out["height_status"] = resolved.height.source
