@@ -2,8 +2,10 @@
 
 For plans where masonry is printed as black faces and black diagonal strokes without a white
 underlay of the wall shape and without ink at the ends (tilted parts of a plan). A strip is the
-band between two parallel faces whose length is bounded by the extreme hatch strokes; every
-counted stroke runs from one face to the other. Quantities are never released here.
+band between two parallel faces over their whole overlap; every counted stroke runs from one face to
+the other. Short pairs (door ends) accept fewer strokes and a looser face touch. A second proof is
+dense small black marks (dots, triangles: concrete-like stipple without grey fill) between the faces,
+which is block masonry here. Quantities are never released here.
 """
 from __future__ import annotations
 import json
@@ -22,22 +24,33 @@ def is_black(row):
     return row.get('color')is None or max(abs(v)for v in row['color'])<.018
 
 
+def mark_of(row,limit):
+    """Centre of a small black part (a dot, a triangle side), or None when the part is larger."""
+    xs=[q[0]for q in row['points']];ys=[q[1]for q in row['points']]
+    if math.hypot(max(xs)-min(xs),max(ys)-min(ys))>=limit:return None
+    return Point((max(xs)+min(xs))/2,(max(ys)+min(ys))/2)
+
+
 def detect(strokes,scale,excluded,skip_ids=(),rules=None):
     """strokes: rows with points (pdf pt, y as stored) and color; returns (rows, variant)."""
     R=rules or RULES;skip=set(skip_ids)
     ratio=1/math.tan(math.radians(R['hatch_angle_deg']))
-    texture=[];faces=[]
+    texture=[];faces=[];marks=[];dot_limit=R['dot_mark_max_size_mm']/scale
     for row in strokes:
         if not is_black(row)or row.get('dashes')not in SOLID or row['source_path']in skip:continue
+        centre=mark_of(row,dot_limit)
+        if centre is not None:marks.append((row,centre))
         for a,b in zip(row['points'],row['points'][1:]):
             dx,dy=abs(b[0]-a[0]),abs(b[1]-a[1]);length=math.hypot(dx,dy)*scale
             if min(dx,dy)>0 and abs(dx/dy-ratio)<R['hatch_ratio_tolerance']and R['hatch_min_length_mm']<length<R['hatch_max_length_mm']:
                 texture.append((row,LineString([a,b])))
-            elif length>=R['face_min_length_mm']:faces.append((row,a,b))
-    if not texture or not faces:return [],{'status':'no_source_face_strips','candidates':0}
+            elif length>=R['face_min_length_short_mm']:faces.append((row,a,b))
+    if not faces or not(texture or marks):return [],{'status':'no_source_face_strips','candidates':0}
     tlines=[t[1]for t in texture];ttree=STRtree(tlines)
+    mtree=STRtree([m[1]for m in marks])if marks else None
     flines=[LineString([a,b])for _,a,b in faces];ftree=STRtree(flines)
-    tol=R['face_touch_tolerance_mm']/scale;smin=R['width_min_mm']/scale;smax=R['width_max_mm']/scale
+    tol_normal=R['face_touch_tolerance_mm']/scale;tol_short=R['face_touch_tolerance_short_mm']/scale
+    distinct=R['hatch_distinct_spacing_short_mm']/scale;smin=R['width_min_mm']/scale;smax=R['width_max_mm']/scale
     excluded_empty=excluded is None or excluded.is_empty
     result=[];seen=set()
     for i,(_,a,b)in enumerate(faces):
@@ -45,44 +58,100 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
         for j in sorted(int(k)for k in ftree.query(flines[i].buffer(smax))):
             if j<=i:continue
             c,d=faces[j][1],faces[j][2];vx,vy=d[0]-c[0],d[1]-c[1];other=math.hypot(vx,vy)
-            if abs(ux*vy-uy*vx)/other>R['parallel_sin_tolerance']:continue
+            # Coordinates are quantised, so a short face (door end) is parallel only within a looser angle.
+            little=min(length,other)*scale<R['face_min_length_mm']
+            if abs(ux*vy-uy*vx)/other>R['parallel_sin_tolerance_short' if little else'parallel_sin_tolerance']:continue
             s=(c[0]-a[0])*nx+(c[1]-a[1])*ny
             if not smin<=abs(s)<=smax:continue
             def proj(q):return(q[0]-a[0])*ux+(q[1]-a[1])*uy
             lo=max(0,min(proj(c),proj(d)));hi=min(length,max(proj(c),proj(d)))
-            if(hi-lo)*scale<R['overlap_min_mm']:continue
+            # A short face or a short overlap is only the door-end case: it needs the stroke proof and never the dot proof.
+            stub=little or(hi-lo)*scale<R['overlap_min_mm']
+            if(hi-lo)*scale<R['overlap_min_short_mm']:continue
             def band(start,end):
                 return Polygon([(a[0]+ux*start,a[1]+uy*start),(a[0]+ux*end,a[1]+uy*end),
                                 (a[0]+ux*end+nx*s,a[1]+uy*end+ny*s),(a[0]+ux*start+nx*s,a[1]+uy*start+ny*s)])
-            quad=band(lo,hi);zone=quad.buffer(tol);fa=flines[i];fc=flines[j];hits=[]
+            quad=band(lo,hi);fa=flines[i];fc=flines[j]
+            # Short pairs (door ends) take fewer strokes and a looser face touch; the stroke step is checked on lo2..hi2.
+            short=stub or(hi-lo)*scale<R['short_strip_max_overlap_mm']
+            tol=tol_short if short else tol_normal;need=R['min_hatch_strokes_short'] if short else R['min_hatch_strokes']
+            zone=quad.buffer(tol);hits=[]
             for k in sorted(int(q)for q in ttree.query(quad)):
                 t=tlines[k]
                 if t.intersection(zone).length<.9*t.length:continue
                 e0,e1=Point(t.coords[0]),Point(t.coords[-1])
                 if(e0.distance(fa)<tol and e1.distance(fc)<tol)or(e0.distance(fc)<tol and e1.distance(fa)<tol):hits.append(k)
-            if len(hits)<R['min_hatch_strokes']:continue
-            along=[proj(q)for k in hits for q in tlines[k].coords]
-            lo2,hi2=max(lo,min(along)),min(hi,max(along))
-            if(hi2-lo2)*scale<R['overlap_min_mm']:continue
-            spacing=(hi2-lo2)*scale/max(len(hits)-1,1)
-            if spacing>R['max_hatch_spacing_mm']:continue
-            body=band(lo2,hi2);key=tuple(round(v,1)for v in body.bounds)
+            counted=len(hits)
+            if short:
+                counted=0;last=None
+                for at in sorted(proj(tlines[k].interpolate(.5,normalized=True).coords[0])for k in hits):
+                    if last is None or at-last>=distinct:counted+=1;last=at
+            diagonal=None
+            if counted>=need:
+                along=[proj(q)for k in hits for q in tlines[k].coords]
+                lo2,hi2=max(lo,min(along)),min(hi,max(along))
+                spacing=(hi2-lo2)*scale/max(counted-1,1)
+                if(short or(hi2-lo2)*scale>=R['overlap_min_mm'])and spacing<=R['max_hatch_spacing_mm']:diagonal=spacing
+            inside=[]
+            if diagonal is None and mtree is not None and not stub:
+                # Dots and triangles of a block fill: small black marks whose centres lie between the faces, not on them.
+                core=quad.buffer(-tol)
+                inside=[m for m in sorted(int(q)for q in mtree.query(core))if core.contains(marks[m][1])
+                        and not(Point(marks[m][0]['points'][0]).distance(fa)<tol and Point(marks[m][0]['points'][-1]).distance(fc)<tol)
+                        and not(Point(marks[m][0]['points'][0]).distance(fc)<tol and Point(marks[m][0]['points'][-1]).distance(fa)<tol)]
+                per_metre=len(inside)/max((hi-lo)*scale/1000,1e-9)
+                if len(inside)<R['dot_marks_min']or per_metre<R['dot_marks_min_per_m']:inside=[]
+                else:
+                    # The marks must run along the whole overlap: no gap (also at the ends) wider than the template allows.
+                    at=[lo]+sorted(proj(marks[m][1].coords[0])for m in inside)+[hi]
+                    if max(y-x for x,y in zip(at,at[1:]))*scale>R['dot_marks_max_gap_mm']:inside=[]
+                    # The marks must also fill the width: a cluster hugging one face means the pair is wrong.
+                    across=[(marks[m][1].x-a[0])*nx+(marks[m][1].y-a[1])*ny for m in inside]
+                    if inside and(max(across)-min(across))<R['dot_marks_min_spread']*abs(s):inside=[]
+                    # A stipple field that goes on past the faces is a different object, not a strip between them.
+                    sign=1 if s>0 else-1
+                    for o0,o1 in((-sign*tol,-s),(s+sign*tol,2*s)):
+                        outer=Polygon([(a[0]+ux*x+nx*o,a[1]+uy*x+ny*o)for x,o in((lo,o0),(hi,o0),(hi,o1),(lo,o1))])
+                        around=sum(1 for m in mtree.query(outer)if outer.contains(marks[int(m)][1]))
+                        if inside and around>R['dot_marks_outer_ratio_max']*len(inside):inside=[]
+            if diagonal is None and not inside:continue
+            blo,bhi=lo,hi
+            if diagonal is not None:
+                # The faces may run on past the last stroke (the body takes that tail), but only a few strokes' steps:
+                # farther on the faces more likely bound an open door than a wall.
+                cap=R['tail_max_spacings']*diagonal/scale
+                blo,bhi=max(lo,lo2-cap),min(hi,hi2+cap)
+            body=band(blo,bhi)
+            key=tuple(round(v,1)for v in body.bounds)
             if key in seen:continue
             seen.add(key)
             region=body if excluded_empty else body.difference(excluded)
             if region.is_empty or region.area*scale*scale<R['min_strip_area_mm2']:continue
-            lines=[{**texture[k][0],'points':list(cut.coords)}for k in hits
-                   for cut in get_parts(tlines[k].intersection(region))if cut.geom_type=='LineString'and cut.length*scale>.5]
+            if diagonal is not None:
+                lines=[{**texture[k][0],'points':list(cut.coords)}for k in hits
+                       for cut in get_parts(tlines[k].intersection(region))if cut.geom_type=='LineString'and cut.length*scale>.5]
+            else:
+                lines=[{**marks[m][0],'points':[list(q)for q in marks[m][0]['points']]}for m in inside
+                       if region.buffer(1e-9).contains(marks[m][1])and LineString(marks[m][0]['points']).length*scale>.5]
             if not lines:continue
             sources={(faces[i][0]['source_path'],faces[i][0]['part']),(faces[j][0]['source_path'],faces[j][0]['part'])}
-            result.append({'source_path':min(sources)[0],'source_boundary_parts':[list(q)for q in sorted(sources)],
+            row={'source_path':min(sources)[0],'source_boundary_parts':[list(q)for q in sorted(sources)],
                 'geometry':mapping(region),'fill':None,'hatch_lines':lines,'boundary_support_fraction':1,
-                'geometry_source':'source_black_parallel_faces_with_diagonal_strokes_between_faces',
                 'nominal_width_mm':None,'measured_short_side_mm':abs(s)*scale,
-                'strip_length_mm':(hi2-lo2)*scale,'strip_angle_deg':math.degrees(math.atan2(uy,ux))%180,
-                'hatch_strokes':len(hits),'hatch_spacing_mm':spacing,
-                'material':'masonry_or_partition_candidate; project material not independently confirmed',
-                'template_id':R['id'],'quantity_release_allowed':False})
+                'strip_length_mm':(bhi-blo)*scale,'strip_angle_deg':math.degrees(math.atan2(uy,ux))%180,
+                'template_id':R['id'],'quantity_release_allowed':False}
+            # Short-mode and dot strips lean on weaker proof: the caller keeps them only when they add a real area,
+            # not a sliver beside material that is already claimed.
+            if short or diagonal is None:row['added_area_floor_mm2']=R['new_evidence_min_added_area_mm2']
+            if diagonal is not None:
+                row.update(geometry_source='source_black_parallel_faces_with_diagonal_strokes_between_faces',
+                    hatch_strokes=len(hits),hatch_spacing_mm=diagonal,
+                    material='masonry_or_partition_candidate; project material not independently confirmed')
+            else:
+                row.update(geometry_source='source_black_parallel_faces_with_dot_marks_between_faces',
+                    hatch_strokes=0,hatch_spacing_mm=None,dot_marks=len(inside),dot_marks_per_m=per_metre,
+                    material='masonry_block_candidate; project material not independently confirmed')
+            result.append(row)
     return result,{'status':'source_black_face_pair_strips','candidates':len(result),'texture_parts':len(texture),
-                   'face_parts':len(faces),'hatch_angle_deg':R['hatch_angle_deg'],'white_underlay_required':False,
+                   'face_parts':len(faces),'dot_mark_parts':len(marks),'dot_strips':sum('dot_marks'in r for r in result),'hatch_angle_deg':R['hatch_angle_deg'],'white_underlay_required':False,
                    'material_assignment_verified':False}

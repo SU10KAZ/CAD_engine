@@ -23,6 +23,34 @@ def tilted_wall(angle,width=250,length=3000,step=150,count=None,reach=True):
     return rows
 
 
+def frame(angle,width,length):
+    """Unit vectors and the two faces (source ids 1 and 2) of a wall at the given angle, faces from 0 to length."""
+    a=math.radians(angle);u=(math.cos(a),math.sin(a));n=(-u[1],u[0])
+    at=lambda p,o:(p*u[0]+o*n[0],p*u[1]+o*n[1])
+    return u,n,at,[stroke([at(0,0),at(length,0)],1),stroke([at(0,width),at(length,width)],2)]
+
+
+def strokes_between(angle,width,length,positions,gap=0.0):
+    """45-degree strokes starting on face 1 at the given positions; each ends gap short of both faces."""
+    u,n,at,rows=frame(angle,width,length)
+    d=max([(math.sqrt(.5),math.sqrt(.5)),(-math.sqrt(.5),math.sqrt(.5))],key=lambda q:q[0]*n[0]+q[1]*n[1]);t=width/(d[0]*n[0]+d[1]*n[1]);cut=gap/(d[0]*n[0]+d[1]*n[1])
+    for i,p in enumerate(positions):
+        s=at(p,0);rows.append(stroke([(s[0]+d[0]*cut,s[1]+d[1]*cut),(s[0]+d[0]*(t-cut),s[1]+d[1]*(t-cut))],10+i))
+    return rows
+
+
+def marks_between(angle,width,length,count,offsets=(.1,.9),size=30,start=100,end=None,triangles=False):
+    """Small black marks (dots, or triangles when asked) spread along the wall and across its width."""
+    u,n,at,rows=frame(angle,width,length);end=length-100 if end is None else end
+    for k in range(count):
+        p=start+(end-start)*k/max(count-1,1);o=offsets[k%len(offsets)]*width;c=at(p,o)
+        if triangles and k%2:
+            pts=[(c[0],c[1]),(c[0]+size*u[0],c[1]+size*u[1]),(c[0]+size*n[0]/2,c[1]+size*n[1]/2),(c[0],c[1])]
+        else:pts=[c,(c[0]+size*u[0],c[1]+size*u[1])]
+        rows.append(stroke(pts,100+k))
+    return rows
+
+
 class HatchedFaceStripsTests(unittest.TestCase):
     def test_tilted_wall_with_open_ends_is_one_strip(self):
         for angle in(18,63,153):
@@ -30,9 +58,12 @@ class HatchedFaceStripsTests(unittest.TestCase):
             self.assertEqual(len(result),1,angle)
             row=result[0];self.assertAlmostEqual(row['measured_short_side_mm'],250,delta=.5)
             self.assertAlmostEqual(row['strip_angle_deg'],angle,delta=.1)
+            # The body reaches past the first and last stroke (a tail of two strokes' steps on each side).
             along=[x*math.cos(math.radians(angle))+y*math.sin(math.radians(angle))for r in rows[2:]for x,y in r['points']]
-            self.assertAlmostEqual(row['strip_length_mm'],max(along)-min(along),delta=1)
-            self.assertAlmostEqual(shape(row['geometry']).area,250*row['strip_length_mm'],delta=1)
+            span=max(along)-min(along);step=span/(len(rows)-3)
+            self.assertAlmostEqual(row['strip_length_mm'],min(3000,max(along)+2*step)-max(0,min(along)-2*step),delta=1)
+            self.assertGreater(row['strip_length_mm'],span)
+            self.assertAlmostEqual(shape(row['geometry']).area,250*row['strip_length_mm'],delta=5)
             self.assertEqual(len(row['hatch_lines']),len(rows)-2)
             self.assertFalse(row['quantity_release_allowed']);self.assertEqual(variant['candidates'],1)
 
@@ -70,6 +101,96 @@ class HatchedFaceStripsTests(unittest.TestCase):
         rows=[{**r,'points':[(x/2,y/2)for x,y in r['points']]}for r in tilted_wall(18)]
         result,_=detect(rows,2,box(0,0,0,0));self.assertEqual(len(result),1)
         self.assertAlmostEqual(result[0]['measured_short_side_mm'],250,delta=.5)
+
+    def test_strip_includes_the_tail_of_the_faces_past_the_last_stroke_but_not_an_open_door(self):
+        def span_of(rows):
+            u=(math.cos(math.radians(18)),math.sin(math.radians(18)))
+            along=[x*u[0]+y*u[1]for r in rows[2:]for x,y in r['points']];return min(along),max(along)
+        rows=strokes_between(18,250,1000,[300,450,600],gap=0);lo2,hi2=span_of(rows);step=(hi2-lo2)/2
+        row=detect(rows,1,box(0,0,0,0))[0][0]
+        # The tail up to two steps is part of the strip: it ends exactly where the faces do on the far side.
+        self.assertAlmostEqual(row['strip_length_mm'],min(1000,hi2+2*step)-max(0,lo2-2*step),delta=1)
+        self.assertGreater(row['strip_length_mm'],hi2-lo2)
+        # Faces that run far past the strokes (an open door) are not taken: only the capped tail is.
+        rows=strokes_between(18,250,3000,[300,450,600],gap=0);lo2,hi2=span_of(rows);step=(hi2-lo2)/2
+        row=detect(rows,1,box(0,0,0,0))[0][0]
+        self.assertAlmostEqual(row['strip_length_mm'],min(3000,hi2+2*step)-max(0,lo2-2*step),delta=1)
+        self.assertLess(row['strip_length_mm'],hi2-lo2+4*step+1)
+        # The step of the strokes is still judged on the strokes themselves.
+        self.assertEqual(detect(tilted_wall(18,step=1500,length=9000),1,box(0,0,0,0))[0],[])
+
+    def test_short_end_with_two_strokes_and_looser_touch_is_a_strip(self):
+        rows=strokes_between(18,250,400,[100,200],gap=25);result=detect(rows,1,box(0,0,0,0))[0]
+        self.assertEqual(len(result),1);self.assertAlmostEqual(result[0]['strip_length_mm'],400,delta=1)
+        self.assertEqual(result[0]['hatch_strokes'],2)
+        self.assertEqual(detect(strokes_between(18,250,400,[100,200],gap=45),1,box(0,0,0,0))[0],[])
+
+    def test_two_strokes_on_a_pair_longer_than_the_short_limit_are_not_a_strip(self):
+        self.assertEqual(detect(strokes_between(18,250,800,[200,350],gap=0),1,box(0,0,0,0))[0],[])
+        self.assertEqual(detect(strokes_between(18,250,3000,[900,1050],gap=0),1,box(0,0,0,0))[0],[])
+        self.assertEqual(detect(strokes_between(18,250,3000,[900,1050],gap=25),1,box(0,0,0,0))[0],[])
+
+    def test_short_end_needs_two_distinct_strokes_and_the_looser_touch_is_short_only(self):
+        self.assertEqual(detect(strokes_between(18,250,400,[100,100],gap=0),1,box(0,0,0,0))[0],[])
+        self.assertEqual(detect(strokes_between(18,250,400,[100],gap=0),1,box(0,0,0,0))[0],[])
+        long_pair=strokes_between(18,250,3000,list(range(300,2700,150)),gap=25)
+        self.assertEqual(detect(long_pair,1,box(0,0,0,0))[0],[])
+
+    def test_very_short_faces_give_a_strip_only_with_strokes_from_face_to_face(self):
+        rows=strokes_between(63,250,260,[40,160],gap=0);result=detect(rows,1,box(0,0,0,0))[0]
+        self.assertEqual(len(result),1);self.assertAlmostEqual(result[0]['strip_length_mm'],260,delta=1)
+        self.assertEqual(detect(strokes_between(63,250,260,[],gap=0),1,box(0,0,0,0))[0],[])
+        self.assertEqual(detect(strokes_between(63,250,100,[10,50],gap=0),1,box(0,0,0,0))[0],[])
+
+    def test_quantised_short_faces_may_be_slightly_off_parallel(self):
+        rows=strokes_between(63,250,260,[40,160],gap=0);a=rows[1]['points'][0];b=rows[1]['points'][1]
+        t=math.radians(1.1);c,s=math.cos(t),math.sin(t);v=(b[0]-a[0],b[1]-a[1])
+        rows[1]=stroke([a,(a[0]+v[0]*c-v[1]*s,a[1]+v[0]*s+v[1]*c)],2)
+        self.assertEqual(len(detect(rows,1,box(0,0,0,0))[0]),1)
+        long_rows=strokes_between(63,250,3000,list(range(300,2700,150)),gap=0);a=long_rows[1]['points'][0];b=long_rows[1]['points'][1]
+        v=(b[0]-a[0],b[1]-a[1]);long_rows[1]=stroke([a,(a[0]+v[0]*c-v[1]*s,a[1]+v[0]*s+v[1]*c)],2)
+        self.assertEqual(detect(long_rows,1,box(0,0,0,0))[0],[])
+
+    def test_weaker_proofs_carry_an_added_area_floor_and_the_normal_proof_does_not(self):
+        floor=RULES['new_evidence_min_added_area_mm2']
+        self.assertEqual(detect(strokes_between(18,250,400,[100,200],gap=25),1,box(0,0,0,0))[0][0]['added_area_floor_mm2'],floor)
+        self.assertEqual(detect(marks_between(18,250,2000,40),1,box(0,0,0,0))[0][0]['added_area_floor_mm2'],floor)
+        self.assertNotIn('added_area_floor_mm2',detect(tilted_wall(18),1,box(0,0,0,0))[0][0])
+
+    def test_dots_and_triangles_between_two_faces_are_block_masonry(self):
+        for angle in(18,153):
+            for triangles in(False,True):
+                rows=marks_between(angle,250,2000,40,triangles=triangles);result,variant=detect(rows,1,box(0,0,0,0))
+                self.assertEqual(len(result),1,(angle,triangles));row=result[0]
+                self.assertEqual(row['geometry_source'],'source_black_parallel_faces_with_dot_marks_between_faces')
+                self.assertEqual(row['material'],'masonry_block_candidate; project material not independently confirmed')
+                self.assertEqual(row['template_id'],RULES['id']);self.assertFalse(row['quantity_release_allowed'])
+                self.assertEqual(row['hatch_strokes'],0);self.assertEqual(row['dot_marks'],40)
+                self.assertAlmostEqual(row['strip_length_mm'],2000,delta=1);self.assertAlmostEqual(shape(row['geometry']).area,250*2000,delta=5)
+                self.assertTrue(row['hatch_lines']);self.assertEqual(variant['dot_strips'],1)
+
+    def test_few_or_sparse_dots_are_not_a_wall(self):
+        self.assertEqual(detect(marks_between(18,250,2000,5),1,box(0,0,0,0))[0],[])
+        # A short run of marks, even a dense one (a wall piece at a door), is not enough evidence.
+        self.assertEqual(detect(marks_between(18,250,600,12),1,box(0,0,0,0))[0],[])
+        self.assertEqual(detect(marks_between(18,250,9000,20),1,box(0,0,0,0))[0],[])
+
+    def test_dots_not_between_the_faces_or_not_spread_along_and_across_give_nothing(self):
+        outside=marks_between(18,250,2000,40,offsets=(-.5,-.6))
+        self.assertEqual(detect(outside,1,box(0,0,0,0))[0],[])
+        one_end=marks_between(18,250,6000,40,start=100,end=900)
+        self.assertEqual(detect(one_end,1,box(0,0,0,0))[0],[])
+        hugging=marks_between(18,250,2000,40,offsets=(.2,.3))
+        self.assertEqual(detect(hugging,1,box(0,0,0,0))[0],[])
+
+    def test_stipple_that_goes_on_past_the_faces_is_not_a_strip(self):
+        rows=marks_between(18,250,2000,40,offsets=(-.5,.1,.9,1.5))
+        self.assertEqual(detect(rows,1,box(0,0,0,0))[0],[])
+
+    def test_large_marks_are_not_dots_and_marks_inside_excluded_are_removed(self):
+        self.assertEqual(detect(marks_between(18,250,2000,40,size=200),1,box(0,0,0,0))[0],[])
+        rows=marks_between(18,250,2000,40);full=shape(detect(rows,1,box(0,0,0,0))[0][0]['geometry'])
+        self.assertEqual(detect(rows,1,full.buffer(10))[0],[])
 
 
 if __name__=='__main__':unittest.main()

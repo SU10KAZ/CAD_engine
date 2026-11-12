@@ -17,14 +17,14 @@ T = 200.0
 
 
 def _walls_with_wide_gap(msp: Modelspace) -> None:
-    """Этаж 10 x 8 м; в южной стене разрыв 5 м (лоджия), который замыкание 1,5 м не берёт."""
+    """Этаж 20 x 8 м; в южной стене разрыв 13 м (лоджия), шире любого радиуса замыкания плиты."""
     add = synth.add_rect
     layer = synth.MASONRY
-    add(msp, layer, 0, 8000 - T, 10000, 8000)
+    add(msp, layer, 0, 8000 - T, 20000, 8000)
     add(msp, layer, 0, 0, T, 8000)
-    add(msp, layer, 10000 - T, 0, 10000, 8000)
+    add(msp, layer, 20000 - T, 0, 20000, 8000)
     add(msp, layer, 0, 0, 3000, T)
-    add(msp, layer, 8000, 0, 10000, T)
+    add(msp, layer, 16000, 0, 20000, T)
 
 
 def _zones_file(tmp_path: Path, items: list[dict[str, object]]) -> Path:
@@ -47,10 +47,10 @@ def _build(tmp_path: Path, zones: Path | None) -> dict[str, object]:
 
 
 def test_zone_closes_loggia_that_closing_cannot(tmp_path: Path) -> None:
-    probe = Point(5500, 1000)
+    probe = Point(9500, 1000)
     assert not _slab(_build(tmp_path, None)).contains(probe)
-    room = [[200, 200], [9800, 200], [9800, 7800], [200, 7800]]
-    loggia = [[3000, -1000], [8000, -1000], [8000, 200], [3000, 200]]
+    room = [[200, 200], [19800, 200], [19800, 7800], [200, 7800]]
+    loggia = [[3000, -1000], [16000, -1000], [16000, 200], [3000, 200]]
     zones = _zones_file(
         tmp_path,
         [
@@ -64,9 +64,9 @@ def test_zone_closes_loggia_that_closing_cannot(tmp_path: Path) -> None:
 
 
 def test_door_zones_are_ignored(tmp_path: Path) -> None:
-    room = [[200, 200], [9800, 200], [9800, 7800], [200, 7800]]
+    room = [[200, 200], [19800, 200], [19800, 7800], [200, 7800]]
     zones = _zones_file(tmp_path, [{"kind": "door", "shell": room}])
-    assert not _slab(_build(tmp_path, zones)).contains(Point(5500, 1000))
+    assert not _slab(_build(tmp_path, zones)).contains(Point(9500, 1000))
 
 
 def test_zones_without_input_keep_previous_slab(tmp_path: Path) -> None:

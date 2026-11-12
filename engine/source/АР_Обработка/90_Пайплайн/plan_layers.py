@@ -350,7 +350,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     claimed=unary_union([shape(row['geometry'])for row in masonry]);strips_added=0
     for row in face_strips:
         missing=shape(row['geometry']).difference(claimed)
-        if missing.area*scale*scale>=3000:
+        if missing.area*scale*scale>=row.get('added_area_floor_mm2',3000):
             masonry.append({**row,'geometry':mapping(missing),'retained_existing_source_wall_geometry':True})
             claimed=claimed.union(missing);strips_added+=1
     source_cells_variant['hatched_face_strips']={**face_strip_variant,'added_after_claimed_difference':strips_added}

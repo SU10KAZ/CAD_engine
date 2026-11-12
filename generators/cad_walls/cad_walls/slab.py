@@ -98,10 +98,52 @@ def build_slab(polygons: list[Polygon], p: Params, zones: Sequence[Polygon] = ()
     union = _union(polygons)
     buffer = p.num("slab_zone_buffer_mm")
     grown = [z.buffer(buffer, join_style=MITRE) for z in zones if not z.is_empty]
-    shell = _slab_shell(_union([union, *grown]) if grown else union, radius)
+    contour_src = _union([union, *grown]) if grown else union
+    shell, radius, issues = _contour(contour_src, radius, p)
     if shell is None:
         return SlabData(None, [], radius, [Issue("slab_missing", "контур плиты не построен")])
-    return SlabData(shell, _holes(union, shell, p), radius, [])
+    return SlabData(shell, _holes(union, shell, p), radius, issues)
+
+
+def _compactness(shell: Polygon | None, hull_area: float) -> float:
+    if shell is None or hull_area <= 0:
+        return 0.0
+    return shell.area / hull_area
+
+
+def _contour(
+    src: BaseGeometry, radius: float, p: Params
+) -> tuple[Polygon | None, float, list[Issue]]:
+    """Контур плиты: радиус по умолчанию, а при рваном периметре — ступенчатое замыкание.
+
+    Компактность — площадь контура к площади выпуклой оболочки объединения. Ниже
+    `slab_compact_ratio_min` периметр порван широкими разрывами (проезды, въезды): радиусы из
+    `slab_close_steps_mm` пробуются по порядку, берётся первый с достаточной компактностью, иначе —
+    радиус с наибольшей компактностью (радиус по умолчанию участвует в сравнении).
+    """
+    shell = _slab_shell(src, radius)
+    hull_area = src.convex_hull.area
+    ratio = _compactness(shell, hull_area)
+    threshold = p.num("slab_compact_ratio_min")
+    if shell is None or ratio >= threshold:
+        return shell, radius, []
+    best = (ratio, shell, radius)
+    for step in p.nums("slab_close_steps_mm"):
+        cand = _slab_shell(src, step)
+        cand_ratio = _compactness(cand, hull_area)
+        if cand is not None and cand_ratio > best[0]:
+            best = (cand_ratio, cand, step)
+        if cand is not None and cand_ratio >= threshold:
+            break
+    best_ratio, best_shell, best_radius = best
+    if best_radius == radius:
+        return shell, radius, []
+    issue = Issue(
+        "slab_close_radius_stepped",
+        f"периметр рвут широкие разрывы: радиус замыкания контура плиты {best_radius:g} мм "
+        f"вместо {radius:g} мм, компактность {ratio:.2f} -> {best_ratio:.2f}",
+    )
+    return best_shell, best_radius, [issue]
 
 
 def lintel_shell(

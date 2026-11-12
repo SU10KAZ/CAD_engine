@@ -192,3 +192,33 @@ def test_slab_output_is_deterministic(tmp_path: Path) -> None:
     ]
     assert texts[0] == texts[1]
     assert '"slab_holes":[{"id":"h1"' in texts[0].replace(" ", "")
+
+
+def _warning_codes(doc: Doc) -> list[str]:
+    checks = cast(Obj, doc["checks"])
+    return [str(w["code"]) for w in cast(list[Obj], checks["warnings"])]
+
+
+def test_slab_steps_radius_for_wide_perimeter_gaps(tmp_path: Path) -> None:
+    # Здание 40 x 30 м, в южной стене два проезда по 5 м: радиус 1500 даёт рваный контур.
+    doc, msp = synth.new_doc()
+    add, layer = synth.add_rect, synth.MASONRY
+    add(msp, layer, 0, 30000 - T, 40000, 30000)  # север
+    add(msp, layer, 0, 0, T, 30000)  # запад
+    add(msp, layer, 40000 - T, 0, 40000, 30000)  # восток
+    add(msp, layer, 0, 0, 8000, T)
+    add(msp, layer, 13000, 0, 25000, T)
+    add(msp, layer, 30000, 0, 40000, T)
+    out = synth.run(tmp_path, doc)
+    slab = _slab(out)
+    assert 2500 <= _f(slab["close_radius_mm"]) <= 3000  # разрыв 5 м смыкается при радиусе >= 2500
+    assert _f(slab["area_mm2"]) == pytest.approx(40000 * 30000, rel=0.02)
+    assert "slab_close_radius_stepped" in _warning_codes(out)
+
+
+def test_slab_compact_building_keeps_default_radius(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    _outer_walls(msp, gap=(4000, 5200))
+    out = synth.run(tmp_path, doc)
+    assert _f(_slab(out)["close_radius_mm"]) == 1500
+    assert "slab_close_radius_stepped" not in _warning_codes(out)
