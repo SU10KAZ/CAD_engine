@@ -100,8 +100,12 @@ def place_water(pl: Planner, reg: list[RiserEntry]) -> None:
             "водоснабжение квартир не проложено: в реестре нет собственных стояков В1, Т3, Т4",
         )
     elif home:
+        by_shaft: dict[str, tuple[Shaft, list[str]]] = {}
         for section, sh in sorted(src.items()):
-            _horizontal(pl, section, sh, first_own)
+            by_shaft.setdefault(sh.id, (sh, []))[1].append(section)
+        for sid in sorted(by_shaft):
+            sh, sections = by_shaft[sid]
+            _horizontal(pl, tuple(sections), sh, first_own)
     used = {sid for (sid, _key), tag in pl.slot_tag.items() if tag.system in WATER_LAYER}
     for s in sorted(pl.vk_mop, key=lambda s: s.id):
         if s.id not in used and src:
@@ -140,13 +144,16 @@ def _trunk_tree(pl: Planner, n0: int, apts: list[int]) -> tuple[dict[int, list[i
 
 def _horizontal(
     pl: Planner,
-    section: str,
+    sections: tuple[str, ...],
     sh: Shaft,
     first_own: dict[str, tuple[int, RiserEntry] | None],
 ) -> None:
-    """Магистраль воды секции от шахты sh: В1/Т3 с вводами в квартиры, Т4 — по коридору."""
+    """Магистраль воды секций от шахты sh: В1/Т3 с вводами в квартиры, Т4 — по коридору.
+
+    Одна шахта питает все свои секции одним деревом: ввод и магистраль строятся один раз.
+    """
     m, rg, entry = pl.m, pl.rg, pl.entry
-    apts = sorted(a for a in entry if m.apts[a].section == section)
+    apts = sorted(a for a in entry if m.apts[a].section in sections)
     n0 = pl.shaft_node(sh)
     paths, near = _trunk_tree(pl, n0, apts) if n0 is not None else ({}, None)
     for a in apts:

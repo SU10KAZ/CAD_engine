@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from ezdxf.entities.circle import Circle
+from ezdxf.entities.polyline import Polyline
 from ezdxf.entities.text import Text
 from ezdxf.filemanagement import readfile
 
@@ -135,7 +136,7 @@ def two_vk(tmp_path_factory: pytest.TempPathFactory) -> Built:
 def test_provenance_and_registry_in_candidate(full: Built) -> None:
     prov = _dict(full.data["provenance"])
     assert full.reg_path is not None
-    assert prov["generator_version"] == "cad_mep.v13"
+    assert prov["generator_version"] == "cad_mep.v13.1"
     assert prov["risers_sha256"] == hashlib.sha256(full.reg_path.read_bytes()).hexdigest()
     assert full.data["risers_registry"] == {"schema": "cad_risers.v1", "risers": FULL}
     assert full.issues("risers_registry_missing") == []
@@ -472,3 +473,37 @@ def test_explicit_shaft_takes_all_risers_of_record(tmp_path: Path) -> None:
     assert _shaft_of(built, "ВЗ-1") == [ov[1]]
     assert built.marks(ov[1]).count("ВЗ-1") == 2
     assert built.issues("riser_shaft_missing") == []
+
+
+def _relabel_section(floor: synth.Floor, old: str, new: str) -> None:
+    """Марки квартиры old («1-3/») переводит в другую секцию: подписи плана и экспликацию."""
+    floor.labels = [(t.replace(old, new), x, y) for t, x, y in floor.labels]
+    floor.expl = [(t.replace(old, new), n, a) for t, n, a in floor.expl]
+
+
+def _water_polylines(built: Built, layer: str) -> list[tuple[tuple[int, int, int], ...]]:
+    doc = readfile(str(built.dir / "mep_routes.dxf"))
+    return [
+        tuple((round(x), round(y), round(z)) for x, y, z in e.points())
+        for e in doc.modelspace()
+        if isinstance(e, Polyline) and e.dxf.layer == layer
+    ]
+
+
+def test_two_sections_on_one_shaft_have_no_duplicate_trunks(tmp_path: Path) -> None:
+    """Одна шахта ВК питает две секции: магистраль и ввод воды строятся один раз, без дублей."""
+    floor = synth.build_floor(shaft_labels=("ОВ", "ПК", "ВК", "ВК", "ПК", "ВК"))
+    _relabel_section(floor, "1-3/", "2-1/")
+    _relabel_section(floor, "1-4/", "2-2/")
+    probe = _build(tmp_path / "probe", FULL, floor)
+    shaft = sorted(probe.vk_mop_ids())[0]
+    rows = [_row("V1", "В1.1.1", shaft_id=shaft), _row("T3", "Т3.1.1", shaft_id=shaft)]
+    built = _build(tmp_path / "run", rows, floor)
+    assert len(built.apts()) == 4
+    assert built.water_shafts() == {shaft}
+    for layer in ("M-VK-V1", "M-VK-T3"):
+        lines = _water_polylines(built, layer)
+        assert lines, layer
+        assert len(lines) == len(set(lines)), f"{layer}: дублирующиеся отрезки"
+        leadins = [p for p in lines if len(p) == 2]
+        assert len(leadins) == len(set(leadins))
