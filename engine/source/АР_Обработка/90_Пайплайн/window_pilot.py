@@ -31,6 +31,24 @@ def merged(intervals):
     return result
 
 
+HOST_THICKNESS_TOL_MM=2.0
+EDGE_TOL_PT=.05
+
+
+def host_thickness_mm(solids,side,plane,lo,hi,scale):
+    """Thickness of the wall that hosts a bay: depth (normal to the facade plane) of the monolith supports that end exactly at the bay edges.
+
+    The supports touching the facade plane whose along-interval ends at `lo` (before) or starts at `hi` (after) must agree within
+    HOST_THICKNESS_TOL_MM; any disagreement, or no support at either edge, leaves the host undetermined (None): nothing is guessed."""
+    vertical=side in('left','right')
+    touching={'left':lambda r:r.x0<=plane+.03,'right':lambda r:r.x1>=plane-.03,'top':lambda r:r.y0<=plane+.03,'bottom':lambda r:r.y1>=plane-.03}[side]
+    along=(lambda r:(r.y0,r.y1))if vertical else(lambda r:(r.x0,r.x1))
+    depth=(lambda r:r.x1-r.x0)if vertical else(lambda r:r.y1-r.y0)
+    values=[depth(r)*scale for r in solids if touching(r)and(abs(along(r)[1]-lo)<=EDGE_TOL_PT or abs(along(r)[0]-hi)<=EDGE_TOL_PT)]
+    if not values or max(values)-min(values)>HOST_THICKNESS_TOL_MM:return None
+    return sum(values)/len(values)
+
+
 def find_bays(drawings,core,scale,solid_grays=(.753,)):
     # Facade supports are the monolith fills; their gray comes from the sheet's material profile (default: the first project's .753).
     solids=[p.fitz.Rect(d['rect']) for d in drawings if d['type'] in ('f','fs') and any(p.isgray(d.get('fill'),gray) for gray in solid_grays) and core.contains(d['rect'])]
@@ -58,7 +76,8 @@ def find_bays(drawings,core,scale,solid_grays=(.753,)):
                 region=[lo,plane+depth0,hi,plane+depth1]
             bays.append({'id':f'GLAZING_BAY_{len(bays)+1:03}','side':side,'axis':axis,'host_plane_pdf_pt':plane,
                          'length_mm':(hi-lo)*scale,'region_pdf_pt':region,'parts':[],
-                         'support_before_pdf_pt':previous,'support_after_pdf_pt':following})
+                         'support_before_pdf_pt':previous,'support_after_pdf_pt':following,
+                         'host_thickness_mm':host_thickness_mm(solids,side,plane,lo,hi,scale)})
     return bays
 
 

@@ -238,6 +238,46 @@ def add_shaft_layer(doc,data,model,pdf_page):
     return count
 
 
+# Facade glazing bays found by window_pilot.find_bays (data['window_bays']): one closed rectangle per bay, bay length x thickness of the
+# host wall, in the same mm frame as the walls. Bay id / length go to XDATA. A bay whose host thickness is unknown is not written.
+WINDOW_LAYER='04_ОКНА'
+WINDOW_STYLE=('Окна: пролёты остекления плана',(30,110,220),WINDOW_LAYER,5)
+WINDOW_ROLE='window_bay'
+
+
+def window_bay_rows(bays):
+    """Serializable rows (pdf display pt) of the bays that can be written to the window layer, plus a warning per skipped bay."""
+    rows=[];warnings=[]
+    for bay in bays:
+        thickness=bay.get('host_thickness_mm')
+        if not thickness:
+            warnings.append(f"Пролёт остекления {bay['id']}: толщина стены-хозяина не определена, окно в DXF не записано.")
+            continue
+        rows.append({'id':bay['id'],'side':bay['side'],'host_plane_pdf_pt':bay['host_plane_pdf_pt'],'length_mm':bay['length_mm'],
+                     'host_thickness_mm':thickness,'interval_pdf_pt':[bay['support_before_pdf_pt'][1],bay['support_after_pdf_pt'][0]]})
+    return rows,warnings
+
+
+def window_rect_pdf_pt(row,scale):
+    """Rectangle [x0,y0,x1,y1] (pdf display pt): along the facade between the supports, from the facade plane inward by the host thickness."""
+    lo,hi=row['interval_pdf_pt'];plane=row['host_plane_pdf_pt'];depth=row['host_thickness_mm']/scale
+    return {'left':[plane,lo,plane+depth,hi],'right':[plane-depth,lo,plane,hi],'top':[lo,plane,hi,plane+depth],'bottom':[lo,plane-depth,hi,plane]}[row['side']]
+
+
+def add_window_layer(doc,data,model,pdf_page):
+    """Closed LWPOLYLINE per glazing bay on WINDOW_LAYER; returns the number written. The layer is created only when there is one."""
+    rows=data.get('window_bays')or[]
+    if not rows:return 0
+    scale=data['summary']['mm_per_pdf_point']
+    _,color,layer,aci=WINDOW_STYLE
+    doc.layers.new(layer,dxfattribs={'color':aci,'true_color':(color[0]<<16)|(color[1]<<8)|color[2]})
+    for row in rows:
+        x0,y0,x1,y1=window_rect_pdf_pt(row,scale)
+        entity=doc.modelspace().add_lwpolyline(model([(x0,y0),(x1,y0),(x1,y1),(x0,y1)]),close=True,dxfattribs={'layer':layer})
+        entity.set_xdata('AR_PLAN_PASS',[(1000,WINDOW_ROLE),(1071,pdf_page),(1000,'bay_id='+row['id']),(1000,f"length_mm={round(row['length_mm'])}")])
+    return len(rows)
+
+
 def cad_export(data,scene,folder,*,require_geometry=False):
     """A fresh semantic DXF; no native-CAD underlay is read."""
     doc=p.ezdxf.new('R2018');doc.units=4;doc.appids.new('AR_PLAN_PASS')
@@ -285,6 +325,8 @@ def cad_export(data,scene,folder,*,require_geometry=False):
         counts[key]=count
     shafts=add_shaft_layer(doc,data,model,summary['pdf_page'])
     if shafts:counts['shafts']=shafts
+    windows=add_window_layer(doc,data,model,summary['pdf_page'])
+    if windows:counts['window_bays']=windows
     if require_geometry and not len(doc.modelspace()):
         raise EmptyCadGeometry('Не найдена геометрия для DXF')
     doc.ezdxf_metadata()['SOURCE_SHA256']=summary['source_sha256']
@@ -566,6 +608,7 @@ def run_view(page,drawings,record,region,view,run,root):
                 enrich_upload_review(data,fills,strokes,spans,job['initial_review'])
                 checks['upload_source_review']=data['summary']['upload_source_review']
         with stage('export'):
+            data['window_bays'],window_warnings=window_bay_rows(bays);job['issues']+=window_warnings
             data['summary'].update(geometry_region_approved=False,transfer_validation=True,
                 engine_manifest_sha256=run['engine_manifest_sha256'],source_view=view,
                 scale_basis=basis,quantity_release_allowed=False,baseline_version=run['baseline_version'])

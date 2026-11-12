@@ -69,6 +69,86 @@ class ShaftLayerTests(unittest.TestCase):
             self.assertNotIn(at.SHAFT_LAYER,params[key]['value'])
 
 
+class WindowBayLayerTests(unittest.TestCase):
+    """Glazing bays go to layer 04_ОКНА as closed rectangles (bay length x host wall thickness) with the bay id in XDATA."""
+    def export(self,rows):
+        data={'summary':summary(),'door_assemblies':[],'window_bays':rows}
+        scene=empty_scene();scene.layers['qa']['polygons']=[box(1,1,2,2)]
+        with tempfile.TemporaryDirectory(dir=p.PROJECT/'_work')as temporary:
+            folder=Path(temporary);result=at.cad_export(data,scene,folder)
+            return result,p.ezdxf.readfile(folder/result['file'])
+
+    @staticmethod
+    def row(bay_id,side,plane,lo,hi,thickness):
+        return {'id':bay_id,'side':side,'host_plane_pdf_pt':plane,'length_mm':(hi-lo)*SCALE,'host_thickness_mm':thickness,'interval_pdf_pt':[lo,hi]}
+
+    def test_bay_is_closed_rectangle_with_xdata_in_wall_frame(self):
+        # left facade at x=10, bay along y 50..80 (30 pt = 1050 mm), host wall 210 mm = 6 pt inward.
+        result,doc=self.export([self.row('GLAZING_BAY_001','left',10,50,80,210)])
+        self.assertEqual(at.WINDOW_LAYER,'04_ОКНА')
+        self.assertEqual(result['layers']['window_bays'],1)
+        self.assertEqual(result['audit_errors'],0)
+        (entity,)=[e for e in doc.modelspace()if e.dxf.layer==at.WINDOW_LAYER]
+        self.assertTrue(entity.dxftype()=='LWPOLYLINE'and entity.closed)
+        points=[(round(x,3),round(y,3))for x,y,*_ in entity.get_points()]
+        xs=[x for x,_ in points];ys=[y for _,y in points]
+        # model frame: x=(x-origin_x)*scale, y=(origin_y-y)*scale with origin (0,100)
+        self.assertEqual((min(xs),max(xs)),(10*SCALE,16*SCALE))
+        self.assertEqual((min(ys),max(ys)),((100-80)*SCALE,(100-50)*SCALE))
+        self.assertEqual(round(max(ys)-min(ys)),1050)
+        self.assertEqual(round(max(xs)-min(xs)),210)
+        self.assertEqual(list(entity.get_xdata('AR_PLAN_PASS')),
+                         [(1000,'window_bay'),(1071,9),(1000,'bay_id=GLAZING_BAY_001'),(1000,'length_mm=1050')])
+
+    def test_every_side_goes_inward_from_the_facade_plane(self):
+        scale=SCALE;depth=6
+        cases={'left':(10,10+depth,50,80),'right':(10-depth,10,50,80)}
+        for side,(x0,x1,y0,y1) in cases.items():
+            self.assertEqual(at.window_rect_pdf_pt(self.row('B',side,10,50,80,depth*scale),scale),[x0,y0,x1,y1])
+        self.assertEqual(at.window_rect_pdf_pt(self.row('B','top',10,50,80,depth*scale),scale),[50,10,80,10+depth])
+        self.assertEqual(at.window_rect_pdf_pt(self.row('B','bottom',10,50,80,depth*scale),scale),[50,10-depth,80,10])
+
+    def test_no_bays_no_layer(self):
+        result,doc=self.export([])
+        self.assertNotIn('window_bays',result['layers'])
+        self.assertNotIn(at.WINDOW_LAYER,[layer.dxf.name for layer in doc.layers])
+
+    def test_bay_without_host_thickness_is_skipped_with_warning(self):
+        bays=[{'id':'GLAZING_BAY_001','side':'left','host_plane_pdf_pt':10,'length_mm':1050,'host_thickness_mm':210,
+               'support_before_pdf_pt':[0,50],'support_after_pdf_pt':[80,100]},
+              {'id':'GLAZING_BAY_002','side':'left','host_plane_pdf_pt':10,'length_mm':1050,'host_thickness_mm':None,
+               'support_before_pdf_pt':[0,50],'support_after_pdf_pt':[80,100]}]
+        rows,warnings=at.window_bay_rows(bays)
+        self.assertEqual([row['id']for row in rows],['GLAZING_BAY_001'])
+        self.assertEqual(rows[0]['interval_pdf_pt'],[50,80])
+        self.assertEqual(len(warnings),1)
+        self.assertIn('GLAZING_BAY_002',warnings[0])
+
+    def test_find_bays_reports_host_thickness_from_the_supports_at_the_bay_edges(self):
+        def pier(x0,y0,x1,y1):return {'type':'f','fill':(.753,.753,.753),'rect':fitz.Rect(x0,y0,x1,y1)}
+        core=fitz.Rect(0,0,200,200)
+        # left facade x=10: supports 6 pt deep (210 mm) on both sides of the bay y 50..80
+        equal=[pier(10,10,16,50),pier(10,80,16,120),pier(10,10,190,12),pier(10,118,190,120),pier(188,10,190,120)]
+        bays=wp.find_bays(equal,core,SCALE)
+        left=[b for b in bays if b['side']=='left']
+        self.assertEqual(len(left),1)
+        self.assertAlmostEqual(left[0]['host_thickness_mm'],210.0)
+        # different depth on the two sides of the bay: the host is not guessed
+        unequal=[pier(10,10,16,50),pier(10,80,20,120),pier(10,10,190,12),pier(10,118,190,120),pier(188,10,190,120)]
+        left=[b for b in wp.find_bays(unequal,core,SCALE)if b['side']=='left']
+        self.assertEqual(len(left),1)
+        self.assertIsNone(left[0]['host_thickness_mm'])
+
+    def test_cad_consumers_do_not_pick_the_window_layer_as_walls(self):
+        import json
+        params=json.loads((Path(__file__).resolve().parents[5]/'generators/cad_walls/params/v1.json').read_text(encoding='utf-8'))
+        for key in('layers_masonry','layers_monolith','layers_doors'):
+            self.assertNotIn(at.WINDOW_LAYER,params[key]['value'])
+        mep=json.loads((Path(__file__).resolve().parents[5]/'generators/cad_mep/params/v1.json').read_text(encoding='utf-8'))
+        self.assertIn(at.WINDOW_LAYER,mep['dxf_tie_exclude_layers']['value'])
+        self.assertNotIn(at.WINDOW_LAYER,mep['dxf_wall_layers']['value'])
+
+
 class DarkProfileWindowsTests(unittest.TestCase):
     """Facade supports (window bays) are the monolith fills of the sheet's profile, not a fixed gray."""
     def setUp(self):
