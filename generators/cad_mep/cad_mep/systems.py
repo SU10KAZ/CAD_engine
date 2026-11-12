@@ -8,7 +8,18 @@ from __future__ import annotations
 import numpy as np
 from shapely.geometry import LineString
 
-from cad_mep import facade, fire, heating, heatsrc, levels, riserplan, riserplan_air
+from cad_mep import (
+    aptsewer,
+    aptwater,
+    facade,
+    fire,
+    fixtures,
+    heating,
+    heatsrc,
+    levels,
+    riserplan,
+    riserplan_air,
+)
 from cad_mep.dxfin import Door
 from cad_mep.issues import Issue
 from cad_mep.labels import Labels
@@ -382,8 +393,11 @@ class Planner:
             riserplan.place_fire(self, self.registry)
             riserplan_air.place_extra(self, self.registry)
         # v12: разводки по квартирам и помещениям (А4, этап Б) — вызовы модулей ниже
+        fixtures.place(self)
+        aptwater.route(self)
         # канализация К1 из реестра заменяет автоматическую по подписям ВК
         if self.registry is None or not any(e.system == "K1" for e in self.registry):
             self.sewer()
         self.finalize_risers()
+        aptsewer.route(self)  # К1 в квартирах: позиции стояков известны после finalize_risers
         return self.res

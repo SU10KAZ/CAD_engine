@@ -56,6 +56,8 @@ class Floor:
     lines: list[Rect] = field(default_factory=list)
     # прямоугольники-обводки без заливки (тонкий чёрный штрих): граней стен в DXF у них нет
     outlines: list[Rect] = field(default_factory=list)
+    # УГО сантехприборов: прямоугольники тонким чёрным штрихом (x0, y0, x1, y1) и их класс
+    fixture_rects: list[tuple[str, Rect]] = field(default_factory=list)
 
 
 def _hwall(floor: Floor, y: float, x0: float, x1: float, gaps: list[tuple[float, float]]) -> None:
@@ -154,12 +156,14 @@ def build_floor(
     closed_bedroom: int | None = None,
     wet: bool = True,
     shaft_labels: tuple[str, ...] = ("ОВ", "ПК", "ОВ", "ВК", "ПК", "ВК"),
+    fixtures: bool = False,
 ) -> Floor:
     """Этаж; варианты: hall — лифтовой холл в западном торце коридора за дверью;
     open_kitchen — квартира без стены между прихожей и кухней; closed_bedroom — квартира, у
     спальни которой нет двери; wet=False — без санузлов (коллектор у входной двери);
     shaft_labels — подписи шахт по порядку: три на северной стене коридора, две на южной, затем
-    канализационная в квартире."""
+    канализационная в квартире; fixtures — в санузлах (унитаз, умывальник, ванна) и кухнях (мойка)
+    всех квартир нарисованы УГО приборов."""
     f = Floor()
     # наружные стены: продольные (юг, север) и глухие торцы
     _facade(f, 0, 500, glazing)
@@ -203,6 +207,12 @@ def build_floor(
                     [(min(gy), max(gy))],
                 )
                 f.doors.append(Door((fx(WET_X), gy[0]), (fx(WET_X), gy[1])))
+            if fixtures:
+                for cls, (a0, b0, a1, b1), in_wet in FIXTURE_RECTS:
+                    if in_wet and not wet:
+                        continue
+                    xs, ys = sorted((fx(a0), fx(a1))), sorted((fy(b0), fy(b1)))
+                    f.fixture_rects.append((cls, (xs[0], ys[0], xs[1], ys[1])))
     if with_shafts:
         # ОВ и ПК — на северной стене коридора, ВК и ПК рядом с ним — на южной; короб выступает
         # в коридор на 0,4 м, боковые стены толще (300 мм), чтобы выход шахты был строго в коридор
@@ -242,6 +252,16 @@ def build_floor(
     else:
         f.expl.append(("1-0.1", "Коридор", 41.3))
     return f
+
+
+# УГО приборов квартиры 1 (юго-запад): класс, прямоугольник в мм здания, лежит в санузле ли;
+# остальные квартиры — зеркально. Габариты — внутри диапазонов fix_dims_* параметров
+FIXTURE_RECTS: list[tuple[str, Rect, bool]] = [
+    ("bath", (10150.0, 3150.0, 11850.0, 3900.0), True),
+    ("wc", (11450.0, 4100.0, 11820.0, 4750.0), True),
+    ("basin", (10500.0, 4350.0, 10950.0, 4730.0), True),
+    ("kitchen_sink", (7000.0, 700.0, 7600.0, 1200.0), False),
+]
 
 
 def drop_labels(floor: Floor, ids: set[str]) -> None:
@@ -303,6 +323,9 @@ def write_pdf(
             pymupdf.Point(*_pt(x0, y0)), pymupdf.Point(*_pt(x1, y1)), color=(0, 0, 0), width=0.24
         )
     for x0, y0, x1, y1 in floor.outlines:
+        a, b = _pt(x0, y1), _pt(x1, y0)
+        page.draw_rect(pymupdf.Rect(a[0], a[1], b[0], b[1]), color=(0, 0, 0), fill=None, width=0.24)
+    for _cls, (x0, y0, x1, y1) in floor.fixture_rects:
         a, b = _pt(x0, y1), _pt(x1, y0)
         page.draw_rect(pymupdf.Rect(a[0], a[1], b[0], b[1]), color=(0, 0, 0), fill=None, width=0.24)
     tw = pymupdf.TextWriter(page.rect)
