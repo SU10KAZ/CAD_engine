@@ -169,11 +169,13 @@ def test_single_link_has_no_clear_height(tmp_path: Path) -> None:
     assert _codes(data) == ["section_no_slab_split"]
 
 
-def test_suspicious_intervals_give_no_level(tmp_path: Path) -> None:
+def test_suspicious_and_complex_intervals_give_no_level(tmp_path: Path) -> None:
     equal = extract_sections(_pdf(tmp_path / "a.pdf", [6600, 3300], [1650, 1650]), None, None)
     assert _codes(equal) == ["section_structure_suspicious", "section_levels_not_found"]
     thick = extract_sections(_pdf(tmp_path / "b.pdf", [6600, 3300], [2000, 1300]), None, None)
     assert "section_structure_suspicious" in _codes(thick)  # плита 1300 мм при чистой 2000 мм
+    three = extract_sections(_pdf(tmp_path / "c.pdf", [6600, 3300], [1000, 1000, 1300]), None, None)
+    assert _codes(three)[0] == "section_chain_complex" and _levels(three) == []
 
 
 def test_clear_height_out_of_range_gives_no_level(tmp_path: Path) -> None:
@@ -405,14 +407,13 @@ def test_window_chain_with_slab(tmp_path: Path, links: list[int]) -> None:
     ]
 
 
-def test_window_chain_of_three_links_without_slab(tmp_path: Path) -> None:
-    data = _window_data(tmp_path, [600, 1500, 1200])
-    (level,) = _levels(data)
-    assert (level["clear_height_mm"], level["structure_mm"]) == (None, None)
-    assert [d["role"] for d in _dims(level)] == ["above_window", "window", "sill"]
-    (window,) = _windows(level)
-    assert (window["sill_mm"], window["height_mm"], window["head_mm"]) == (1200, 1500, 2700)
-    assert _codes(data) == ["section_no_slab_split"]
+@pytest.mark.parametrize("links", [[600, 1500, 1200], [100, 2900, 300]])
+def test_chain_of_three_links_has_no_windows(tmp_path: Path, links: list[int]) -> None:
+    """Три звена окном не считаются (в т. ч. пирог пола + чистая + плита): поведение v2."""
+    data = _window_data(tmp_path, links)
+    assert _levels(data) == []
+    assert _codes(data)[0] == "section_chain_complex"
+    assert "section_window_chain_unclear" not in _codes(data)
 
 
 def test_window_chain_sum_mismatch_is_unclear(tmp_path: Path) -> None:

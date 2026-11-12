@@ -10,11 +10,11 @@
 Звенья цепочки раскладываются по интервалам между соседними отметками по сумме: интервал
 сходится, когда сумма звеньев равна разности отметок точно. Векторная геометрия не читается.
 
-Высоты окон (v3): интервал из 3–4 звеньев — подоконник, окно, надоконная часть (и плита, если она
-выделена). Раскладка только по тому, что видно на листе: плита — единственное наименьшее звено
-(не больше section_structure_max_mm) из четырёх, остальные три снизу вверх — подоконник, окно,
-остаток; три звена без плиты — те же роли. Иначе роли other и замечание
-section_window_chain_unclear. Окно меряется от чистого пола (нижняя отметка интервала).
+Высоты окон (v3): интервал ровно из 4 звеньев — плита, подоконник, окно, надоконная часть.
+Раскладка только по тому, что видно на листе: плита — единственное наименьшее звено (не больше
+section_structure_max_mm), остальные три снизу вверх — подоконник, окно, остаток. Иначе роли other
+и замечание section_window_chain_unclear. Цепочка из 3 звеньев окном не считается (поведение v2:
+section_chain_complex). Окно меряется от чистого пола (нижняя отметка интервала).
 """
 
 from __future__ import annotations
@@ -81,10 +81,10 @@ class _Fit:
 
 @dataclass(frozen=True)
 class _WindowSplit:
-    """Раскладка 3–4 звеньев интервала: плита (если выделена), подоконник, окно, остаток."""
+    """Раскладка 4 звеньев интервала: плита, подоконник, окно, остаток."""
 
-    structure: int | None
-    clear: int | None
+    structure: int
+    clear: int
     sill: int
     window: int
     above: int
@@ -410,32 +410,24 @@ def _role(mm: int, clear: int | None, structure: int | None) -> str:
 
 
 def _window_split(links: Sequence[_Item], rules: _Rules) -> _WindowSplit | None:
-    """Звенья сверху вниз (3 или 4) → плита/подоконник/окно/остаток; неоднозначно — None.
+    """Четыре звена сверху вниз → плита/подоконник/окно/остаток; неоднозначно — None.
 
-    Четыре звена: плита — единственное наименьшее (не больше section_structure_max_mm); три
-    остальных по положению на листе снизу вверх — подоконник, окно, остаток. Три звена: плиты
-    нет, снизу вверх — подоконник, окно, остаток.
+    Плита — единственное наименьшее звено (не больше section_structure_max_mm); три остальных по
+    положению на листе снизу вверх — подоконник, окно, остаток.
     """
-    plate: int | None = None
-    if len(links) == 4:
-        low = min(ln.mm for ln in links)
-        found = [i for i, ln in enumerate(links) if ln.mm == low]
-        if len(found) != 1 or low > rules.structure_max:
-            return None
-        plate = found[0]
+    low = min(ln.mm for ln in links)
+    found = [i for i, ln in enumerate(links) if ln.mm == low]
+    if len(links) != 4 or len(found) != 1 or low > rules.structure_max:
+        return None
+    plate = found[0]
     rest = [i for i in range(len(links)) if i != plate]
     above, window, sill = rest  # сверху вниз: остаток, окно, подоконник
     roles = ["other"] * len(links)
     roles[above], roles[window], roles[sill] = "above_window", "window", "sill"
-    structure: int | None = None
-    clear: int | None = None
-    if plate is not None:
-        roles[plate] = "structure"
-        structure = links[plate].mm
-        clear = sum(links[i].mm for i in rest)
+    roles[plate] = "structure"
     return _WindowSplit(
-        structure,
-        clear,
+        links[plate].mm,
+        sum(links[i].mm for i in rest),
         links[sill].mm,
         links[window].mm,
         links[above].mm,
@@ -508,7 +500,7 @@ def _interval_level(
         structure, clear = sorted(ln.mm for ln in links)
         if not _slab_ok(page, where, structure, clear, rules, issues, mark):
             return None
-    elif len(links) in (3, 4) and up.mm - low.mm <= rules.clear_max + rules.structure_max:
+    elif len(links) == 4 and up.mm - low.mm <= rules.clear_max + rules.structure_max:
         # интервал выше этажа (подземная часть, шахта, пакет этажей) окном не раскладывается
         split = _window_split(links, rules)
         if split is None:
@@ -525,17 +517,7 @@ def _interval_level(
             roles = ("other",) * len(links)
         else:
             structure, clear = split.structure, split.clear
-            if clear is None or structure is None:
-                issues.append(
-                    _Issue(
-                        "section_no_slab_split",
-                        f"стр. {page + 1}, {where}: {len(links)} звена без плиты, плита от "
-                        "чистой высоты не отделена",
-                        page,
-                        mark.band,
-                    )
-                )
-            elif not _slab_ok(page, where, structure, clear, rules, issues, mark):
+            if not _slab_ok(page, where, structure, clear, rules, issues, mark):
                 return None
             roles = split.roles
     else:
@@ -644,8 +626,8 @@ def _chain_levels(
         )
         if level is not None:
             out.append(level)
-    if len(sizes) in (3, 4) and not any(f.count for f in fits):
-        # короткая цепочка (одно окно на этаже) не даёт суммы ни одного интервала: порядок не ясен
+    if len(sizes) == 4 and not any(f.count for f in fits):
+        # цепочка из 4 звеньев (одно окно на этаже) не даёт суммы ни одного интервала
         issues.append(
             _Issue(
                 "section_window_chain_unclear",
@@ -720,7 +702,7 @@ def _section_page(
         for level in _chain_levels(
             page, headings, chain, _Column(_mean_x(marks), tuple(marks)), floors, rules, issues
         ):
-            if _dim_count(level) >= 3:
+            if _dim_count(level) == 4:
                 window_levels.append(level)  # оконная цепочка: сводится с уровнями основной после
             else:
                 # дубль — та же отметка того же разреза; соседний разрез размечается отдельно
