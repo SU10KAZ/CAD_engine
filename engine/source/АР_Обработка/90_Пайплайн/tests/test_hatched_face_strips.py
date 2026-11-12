@@ -2,7 +2,7 @@ import sys,math,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from shapely.geometry import box,shape
-from hatched_face_strips import detect,RULES
+from hatched_face_strips import detect,is_thick_enough,RULES
 
 BLACK=(0,0,0)
 
@@ -133,7 +133,7 @@ class HatchedFaceStripsTests(unittest.TestCase):
     def test_short_end_needs_two_distinct_strokes_and_the_looser_touch_is_short_only(self):
         self.assertEqual(detect(strokes_between(18,250,400,[100,100],gap=0),1,box(0,0,0,0))[0],[])
         self.assertEqual(detect(strokes_between(18,250,400,[100],gap=0),1,box(0,0,0,0))[0],[])
-        long_pair=strokes_between(18,250,3000,list(range(300,2700,150)),gap=25)
+        long_pair=strokes_between(18,250,3000,list(range(300,2700,150)),gap=45)
         self.assertEqual(detect(long_pair,1,box(0,0,0,0))[0],[])
 
     def test_very_short_faces_give_a_strip_only_with_strokes_from_face_to_face(self):
@@ -150,6 +150,25 @@ class HatchedFaceStripsTests(unittest.TestCase):
         long_rows=strokes_between(63,250,3000,list(range(300,2700,150)),gap=0);a=long_rows[1]['points'][0];b=long_rows[1]['points'][1]
         v=(b[0]-a[0],b[1]-a[1]);long_rows[1]=stroke([a,(a[0]+v[0]*c-v[1]*s,a[1]+v[0]*s+v[1]*c)],2)
         self.assertEqual(detect(long_rows,1,box(0,0,0,0))[0],[])
+
+    def test_strokes_stopping_short_of_the_faces_by_up_to_forty_mm_still_form_a_strip(self):
+        self.assertEqual(RULES['face_touch_tolerance_mm'],40)
+        positions=list(range(300,2700,150))
+        for gap in(30,38):
+            rows=strokes_between(18,250,3000,positions,gap=gap);result=detect(rows,1,box(0,0,0,0))[0]
+            self.assertEqual(len(result),1,gap);self.assertEqual(result[0]['hatch_strokes'],len(positions))
+            self.assertNotIn('added_area_floor_mm2',result[0])
+        self.assertEqual(detect(strokes_between(18,250,3000,positions,gap=45),1,box(0,0,0,0))[0],[])
+
+    def test_a_thin_leftover_beside_claimed_material_is_not_added_but_a_wide_one_is(self):
+        # The caller adds strip.difference(claimed) only when some part of it is at least added_min_width_mm wide.
+        self.assertEqual(RULES['added_min_width_mm'],60);strip=box(0,0,3000,250)
+        self.assertFalse(is_thick_enough(strip.difference(box(0,0,3000,210)),1))
+        self.assertTrue(is_thick_enough(strip.difference(box(0,0,3000,150)),1))
+        # Wide on one side, a sliver on the other: the leftover is one piece and it is kept.
+        self.assertTrue(is_thick_enough(strip.difference(box(1000,0,3000,210)),1))
+        # The width is metric: at 2 mm per point a 25 pt wide piece is 50 mm, a 35 pt wide piece is 70 mm.
+        self.assertFalse(is_thick_enough(box(0,0,500,25),2));self.assertTrue(is_thick_enough(box(0,0,500,35),2))
 
     def test_weaker_proofs_carry_an_added_area_floor_and_the_normal_proof_does_not(self):
         floor=RULES['new_evidence_min_added_area_mm2']

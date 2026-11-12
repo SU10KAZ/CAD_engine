@@ -31,6 +31,12 @@ def mark_of(row,limit):
     return Point((max(xs)+min(xs))/2,(max(ys)+min(ys))/2)
 
 
+def is_thick_enough(geometry,scale,rules=None):
+    """True when some part of the geometry is at least added_min_width_mm wide (not just a sliver beside claimed material)."""
+    R=rules or RULES
+    return not geometry.buffer(-R['added_min_width_mm']/2/scale).is_empty
+
+
 def detect(strokes,scale,excluded,skip_ids=(),rules=None):
     """strokes: rows with points (pdf pt, y as stored) and color; returns (rows, variant)."""
     R=rules or RULES;skip=set(skip_ids)
@@ -49,7 +55,7 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
     tlines=[t[1]for t in texture];ttree=STRtree(tlines)
     mtree=STRtree([m[1]for m in marks])if marks else None
     flines=[LineString([a,b])for _,a,b in faces];ftree=STRtree(flines)
-    tol_normal=R['face_touch_tolerance_mm']/scale;tol_short=R['face_touch_tolerance_short_mm']/scale
+    tol_normal=R['face_touch_tolerance_mm']/scale;dot_tolerance=R['dot_face_tolerance_mm']/scale;tol_short=R['face_touch_tolerance_short_mm']/scale
     distinct=R['hatch_distinct_spacing_short_mm']/scale;smin=R['width_min_mm']/scale;smax=R['width_max_mm']/scale
     excluded_empty=excluded is None or excluded.is_empty
     result=[];seen=set()
@@ -95,10 +101,12 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
             inside=[]
             if diagonal is None and mtree is not None and not stub:
                 # Dots and triangles of a block fill: small black marks whose centres lie between the faces, not on them.
-                core=quad.buffer(-tol)
+                # The dot proof keeps its own clearance: raising the stroke touch must not shrink the area the marks are counted in.
+                dtol=tol_short if short else dot_tolerance
+                core=quad.buffer(-dtol)
                 inside=[m for m in sorted(int(q)for q in mtree.query(core))if core.contains(marks[m][1])
-                        and not(Point(marks[m][0]['points'][0]).distance(fa)<tol and Point(marks[m][0]['points'][-1]).distance(fc)<tol)
-                        and not(Point(marks[m][0]['points'][0]).distance(fc)<tol and Point(marks[m][0]['points'][-1]).distance(fa)<tol)]
+                        and not(Point(marks[m][0]['points'][0]).distance(fa)<dtol and Point(marks[m][0]['points'][-1]).distance(fc)<dtol)
+                        and not(Point(marks[m][0]['points'][0]).distance(fc)<dtol and Point(marks[m][0]['points'][-1]).distance(fa)<dtol)]
                 per_metre=len(inside)/max((hi-lo)*scale/1000,1e-9)
                 if len(inside)<R['dot_marks_min']or per_metre<R['dot_marks_min_per_m']:inside=[]
                 else:
@@ -110,7 +118,7 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
                     if inside and(max(across)-min(across))<R['dot_marks_min_spread']*abs(s):inside=[]
                     # A stipple field that goes on past the faces is a different object, not a strip between them.
                     sign=1 if s>0 else-1
-                    for o0,o1 in((-sign*tol,-s),(s+sign*tol,2*s)):
+                    for o0,o1 in((-sign*dtol,-s),(s+sign*dtol,2*s)):
                         outer=Polygon([(a[0]+ux*x+nx*o,a[1]+uy*x+ny*o)for x,o in((lo,o0),(hi,o0),(hi,o1),(lo,o1))])
                         around=sum(1 for m in mtree.query(outer)if outer.contains(marks[int(m)][1]))
                         if inside and around>R['dot_marks_outer_ratio_max']*len(inside):inside=[]

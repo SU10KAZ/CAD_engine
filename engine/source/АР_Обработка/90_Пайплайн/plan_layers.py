@@ -343,14 +343,14 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         masonry.extend(additional)
     # Tilted masonry printed as black parallel faces with black diagonal hatching has no white underlay of its
     # shape, so the branches above never see it. Runs on every sheet and adds only what is not already claimed.
-    from hatched_face_strips import detect as detect_hatched_face_strips
+    from hatched_face_strips import detect as detect_hatched_face_strips,is_thick_enough
     face_strips,face_strip_variant=detect_hatched_face_strips(
         [{**row,'color':drawings[row['source_path']].get('color'),'dashes':drawings[row['source_path']].get('dashes')}for row in black_strokes],
         scale,unary_union([concrete_union,insulation_union]),stack_fill_ids)
     claimed=unary_union([shape(row['geometry'])for row in masonry]);strips_added=0
     for row in face_strips:
         missing=shape(row['geometry']).difference(claimed)
-        if missing.area*scale*scale>=row.get('added_area_floor_mm2',3000):
+        if missing.area*scale*scale>=row.get('added_area_floor_mm2',3000)and is_thick_enough(missing,scale):
             masonry.append({**row,'geometry':mapping(missing),'retained_existing_source_wall_geometry':True})
             claimed=claimed.union(missing);strips_added+=1
     source_cells_variant['hatched_face_strips']={**face_strip_variant,'added_after_claimed_difference':strips_added}
