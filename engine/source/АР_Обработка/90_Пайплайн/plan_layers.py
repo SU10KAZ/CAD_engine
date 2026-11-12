@@ -89,6 +89,49 @@ class StrokeIndex:
         return unary_union([LineString(item['points'])for item in pieces]).length if pieces else 0
 
 
+class WallCore:
+    """Wall region shrunk by .0001 once, with an index over its polygons: length of a line inside it without scanning the whole region."""
+    def __init__(self,wall_region):
+        self.parts=[part for part in get_parts(wall_region.buffer(-.0001))if part.geom_type=='Polygon']
+        self.tree=STRtree(self.parts)
+
+    def inside_length(self,line):
+        return sum(line.intersection(self.parts[int(i)]).length for i in self.tree.query(line))
+
+
+def thin_contour_candidates(wall_region,contour_tree,scale):
+    """Source contours 4..40 mm outside a long axis-parallel face of the wall region: uncertain candidates, never plaster."""
+    thin_candidates=[];seen=set();material_edges=[];core=None
+    from verify_dwg import canonical_line
+    for region in polygon_parts(wall_region):
+        for ring in [region.exterior,*region.interiors]:
+            pts=list(ring.coords)
+            for a,b in zip(pts,pts[1:]):
+                if math.dist(a,b)*scale<400:continue
+                if abs(a[0]-b[0])*scale<.2 or abs(a[1]-b[1])*scale<.2:material_edges.append((a,b))
+    for a,b in material_edges:
+        axis=0 if abs(a[0]-b[0])>=abs(a[1]-b[1])else 1;normal=1-axis
+        lo,hi=sorted((a[axis],b[axis]));face=(a[normal]+b[normal])/2
+        band=LineString([a,b]).buffer(41/scale)
+        for index in contour_tree.tree.query(band):
+            item=contour_tree.items[int(index)]
+            for first,second in zip(item['points'],item['points'][1:]):
+                if abs(first[normal]-second[normal])*scale>.2:continue
+                value=(first[normal]+second[normal])/2;gap=abs(value-face)*scale
+                start,end=max(lo,min(first[axis],second[axis])),min(hi,max(first[axis],second[axis]))
+                if not 4<=gap<=40 or(end-start)*scale<400:continue
+                points=([(start,value),(end,value)]if axis==0 else[(value,start),(value,end)])
+                line=LineString(points)
+                if core is None:core=WallCore(wall_region)
+                if core.inside_length(line)>line.length*.1:continue
+                # Keep the uncertainty; a parallel contour does not identify plaster.
+                key=canonical_line([(x*scale,y*scale)for x,y in points])
+                if key in seen:continue
+                seen.add(key);thin_candidates.append({'points':points,'gap_mm':gap,'source_path':item['source_path'],
+                    'part':item['part'],'material':'unidentified','assign_as_plaster':False})
+    return thin_candidates
+
+
 def cross_hatch(lines,scale):
     positive=negative=0
     for item in lines:
@@ -450,35 +493,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     wall_contours=[item for item in wall_contours if(item['source_path'],item['part'])not in door_keys]
     # Source contour candidates 4..40 mm outside a recognized wall face.
     print('full plan: ambiguous thin contours and coverage',flush=True)
-    thin_candidates=[];seen=set();wall_boundary=wall_region.boundary
     contour_tree=StrokeIndex([item for item in black_strokes if(item['source_path'],item['part'])not in door_keys and
                              drawings[item['source_path']].get('dashes')in(None,'[] 0','[ ] 0')])
-    material_edges=[]
-    for region in polygon_parts(wall_region):
-        for ring in [region.exterior,*region.interiors]:
-            pts=list(ring.coords)
-            for a,b in zip(pts,pts[1:]):
-                if math.dist(a,b)*scale<400:continue
-                if abs(a[0]-b[0])*scale<.2 or abs(a[1]-b[1])*scale<.2:material_edges.append((a,b))
-    for a,b in material_edges:
-        axis=0 if abs(a[0]-b[0])>=abs(a[1]-b[1])else 1;normal=1-axis
-        lo,hi=sorted((a[axis],b[axis]));face=(a[normal]+b[normal])/2
-        band=LineString([a,b]).buffer(41/scale)
-        for index in contour_tree.tree.query(band):
-            item=contour_tree.items[int(index)]
-            for first,second in zip(item['points'],item['points'][1:]):
-                if abs(first[normal]-second[normal])*scale>.2:continue
-                value=(first[normal]+second[normal])/2;gap=abs(value-face)*scale
-                start,end=max(lo,min(first[axis],second[axis])),min(hi,max(first[axis],second[axis]))
-                if not 4<=gap<=40 or(end-start)*scale<400:continue
-                points=([(start,value),(end,value)]if axis==0 else[(value,start),(value,end)])
-                line=LineString(points)
-                if line.intersection(wall_region.buffer(-.0001)).length>line.length*.1:continue
-                # Keep the uncertainty; a parallel contour does not identify plaster.
-                key=canonical_line([(x*scale,y*scale)for x,y in points])
-                if key in seen:continue
-                seen.add(key);thin_candidates.append({'points':points,'gap_mm':gap,'source_path':item['source_path'],
-                    'part':item['part'],'material':'unidentified','assign_as_plaster':False})
+    thin_candidates=thin_contour_candidates(wall_region,contour_tree,scale)
     if include_finishes:
         print('full plan: PDF layer stacks and existing finishes',flush=True)
         finishes=recognize(white,hatch_index,black_strokes,wall_region,thin_candidates,spans,scale,
