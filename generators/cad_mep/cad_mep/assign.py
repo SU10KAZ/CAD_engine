@@ -14,7 +14,7 @@ import re
 import numpy as np
 
 from cad_mep.issues import Issue
-from cad_mep.labels import ExplRow, Labels, RoomLabel, Word
+from cad_mep.labels import ExplRow, Labels, RoomLabel, Word, is_apartment_word_mark
 from cad_mep.params import Params
 from cad_mep.raster import nearest_true
 from cad_mep.rooms import Apartment, Comp, Model
@@ -192,3 +192,45 @@ def by_area(m: Model, labels: Labels, params: Params, shift: tuple[float, float]
             )
         )
     return issues
+
+
+def _comp_near(m: Model, xy: Pt, snap_mm: float) -> Comp | None:
+    """Помещение под точкой или ближайшее не дальше snap_mm."""
+    step = m.gr.step
+    iy, ix = m.gr.ij(*xy)
+    if not m.gr.inside(iy, ix):
+        return None
+    r = int(snap_mm // step)
+    y0, x0 = max(iy - r, 0), max(ix - r, 0)
+    win = m.lab[y0 : iy + r + 1, x0 : ix + r + 1]
+    ys, xs = np.nonzero(win)
+    if not len(ys):
+        return None
+    k = int(np.argmin(np.hypot(ys + y0 - iy, xs + x0 - ix)))
+    return m.comps.get(int(win[ys[k], xs[k]]))
+
+
+def attach_circle_marks(m: Model, labels: Labels, params: Params) -> None:
+    """Резервный режим: номер в кружке «3» в помещении квартиры «Кв 14» -> марка комнаты «14/3».
+
+    Номер вне квартиры (МОП, помещение без двери) игнорируется с заметкой. Метки «Кв NN»
+    после этого из помещений убираются: нужны были только для сборки квартир.
+    """
+    snap = params.num("room_label_snap_mm")
+    for c in labels.circles:
+        comp = _comp_near(m, c.word.c, snap)
+        if comp is None or comp.apt is None:
+            m.notes.append(
+                f"номер комнаты {c.n} (площадь {_fmt(c.area_m2)}) вне квартиры — игнорируется"
+            )
+            continue
+        ap = m.apts[comp.apt]
+        rid = f"{ap.number.removeprefix('Кв ')}/{c.n}"
+        rl = RoomLabel(c.word, rid, "", ap.k, False)
+        comp.room_labels.append(rl)
+        labels.rooms.append(rl)
+        labels.plan_areas[rid] = c.area_m2
+        if comp.kind == "unlabeled":
+            comp.kind = "room"
+    for comp in m.comps.values():
+        comp.room_labels = [rl for rl in comp.room_labels if not is_apartment_word_mark(rl)]

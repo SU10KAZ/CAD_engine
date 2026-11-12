@@ -19,7 +19,7 @@ from shapely.geometry import Polygon
 from cad_mep import pdfsrc
 from cad_mep import zones_const as zc
 from cad_mep.errors import EXIT_NO_ROUTES, MepError
-from cad_mep.labels import ExplRow, RoomLabel
+from cad_mep.labels import ExplRow, RoomLabel, is_apartment_word_mark
 from cad_mep.params import Params
 from cad_mep.parking import find_parking
 from cad_mep.plan import PlanInput, PlanModel, build_plan_model, open_plan, read_scale
@@ -115,6 +115,8 @@ def _validate(args: ZoneArgs) -> None:
 
 def _expl_marks(pm: PlanModel, params: Params, mop: bool) -> list[_Mark]:
     """Марки экспликации одного вида: квартиры (разделитель «/») или МОП («.»)."""
+    if pm.lab.fallback:
+        return _expl_marks_fallback(pm, mop)
     room_re = re.compile(params.text("room_id_regex"))
     marks: list[_Mark] = []
     for rid, row in pm.lab.expl.items():
@@ -127,6 +129,33 @@ def _expl_marks(pm: PlanModel, params: Params, mop: bool) -> list[_Mark]:
     return marks
 
 
+def _expl_marks_fallback(pm: PlanModel, mop: bool) -> list[_Mark]:
+    """Резервный режим: комнаты квартир — ключи «14/3», помещения МОП — ключи «2501»."""
+    marks: list[_Mark] = []
+    for rid, row in pm.lab.expl.items():
+        if mop and rid.isdigit():
+            marks.append(_Mark(rid, "", int(rid), (0, int(rid), 0), row, True))
+        elif not mop and re.fullmatch(r"\d+/\d+", rid):
+            apt, room = rid.split("/")
+            marks.append(_Mark(rid, "", int(apt), (0, int(apt), int(room)), row, False))
+    marks.sort(key=lambda mk: mk.order)
+    return marks
+
+
+def _plan_area_notes(pm: PlanModel, members: list[str], params: Params) -> list[str]:
+    """Резервный режим: площадь в кружке плана и в строке экспликации разошлись."""
+    tol = params.num("room_area_check_tol_m2")
+    out: list[str] = []
+    for rid in members:
+        on_plan, row = pm.lab.plan_areas.get(rid), pm.lab.expl.get(rid)
+        if on_plan is not None and row is not None and abs(on_plan - row.area_m2) > tol:
+            out.append(
+                f"площадь на плане {on_plan:.2f} м² не совпадает с экспликацией "
+                f"{row.area_m2:.2f} м² ({rid})".replace(".", ",")
+            )
+    return out
+
+
 def _apartment_marks(pm: PlanModel, params: Params) -> tuple[list[_Mark], list[str]]:
     """Марки квартир (разделитель «/») из экспликации и марки плана, которых в ней нет."""
     marks = _expl_marks(pm, params, mop=False)
@@ -137,7 +166,11 @@ def _marks_not_in_expl(pm: PlanModel, marks: list[_Mark], mop: bool) -> list[str
     """Марки плана нужного вида (квартира или МОП), которых нет в экспликации."""
     known = {mk.room_id for mk in marks}
     return sorted(
-        {rl.room_id for rl in pm.lab.rooms if rl.mop == mop and rl.room_id not in known},
+        {
+            rl.room_id
+            for rl in pm.lab.rooms
+            if rl.mop == mop and rl.room_id not in known and not is_apartment_word_mark(rl)
+        },
         key=lambda r: [int(x) for x in re.findall(r"\d+", r)],
     )
 
@@ -301,6 +334,8 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
         area = round(norm_area_m2(norm, width_pt, height_pt, scale), 3)
         expl_area = round(sum(by_id[g].row.area_m2 for g in members), 2)
         notes = _zone_notes(sp, sid, mk, group, shapes)
+        if pm.lab.fallback:
+            notes += _plan_area_notes(pm, members, plan.params)
         if mk.mop:
             notes += gaps.get(sid, [])
         if fixed:

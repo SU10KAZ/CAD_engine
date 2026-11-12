@@ -17,6 +17,7 @@ from cad_mep.labels import (
     split_shaft_text,
 )
 from cad_mep.params import load_params
+from cad_mep.zones import ZoneArgs, extract_zones
 from tests import synth
 
 CODES = tuple(sorted(load_params(None).texts("shaft_codes"), key=lambda c: (-len(c), c)))
@@ -184,8 +185,10 @@ def test_fallback_apartment_label_beats_mop_number(tmp_path: Path) -> None:
     floor.labels.append(("2501", 3000.0, 2000.0))  # номер МОП в комнате квартиры
     floor.expl.append(("2501", "Коридор", 5.0))
     m = _model(tmp_path, floor).model
-    comp = next(c for c in m.comps.values() if any(r.apt_index == 1 for r in c.room_labels))
-    assert comp.kind == "room" and comp.apt is not None
+    inside = [c for c in m.comps.values() if c.apt is not None and c.room_labels]
+    assert [c.kind for c in inside] == ["room"]  # метки «Кв» после сборки убраны, номер — остался
+    assert [r.room_id for r in inside[0].room_labels] == ["2501"]
+    assert m.apts[inside[0].apt or 0].number == "Кв 1"
 
 
 def test_regular_marks_keep_old_behaviour(tmp_path: Path) -> None:
@@ -197,3 +200,76 @@ def test_regular_marks_keep_old_behaviour(tmp_path: Path) -> None:
     floor = _floor_328(with_mark=True)
     pm = _model(tmp_path / "mixed", floor)
     assert [r.room_id for r in pm.lab.rooms] == ["1-9/1"]
+
+
+# --- резервный режим: номера в кружках, экспликация квартир, зоны
+
+ROOM_POINTS = {  # первые комнаты синтетических квартир: спальня, прихожая, кухня, санузел
+    1: [(3000.0, 2700.0), (9000.0, 4000.0), (9000.0, 1700.0), (11000.0, 4000.0)],
+}
+PLAN_AREAS = {1: "24,15", 2: "7,29", 3: "14,35", 4: "3,36"}
+NAMES = {1: "Спальня", 2: "Прихожая", 3: "Кухня", 4: "Санузел"}
+
+
+def _room_points(k: int) -> list[tuple[float, float]]:
+    flip_x, flip_y = k in (2, 4), k in (3, 4)
+    return [(synth.mx(x) if flip_x else x, synth.my(y) if flip_y else y) for x, y in ROOM_POINTS[1]]
+
+
+def _floor_328_circles() -> synth.Floor:
+    """К этажу 328: номер комнаты в кружке и площадь под ним (площадь комнаты 2 квартиры №11 — с
+    расхождением)."""
+    f = _floor_328()
+    for k, number in FLOOR_NUMBERS.items():
+        for n, (x, y) in enumerate(_room_points(k), start=1):
+            area = "7,69" if (number, n) == ("11", 2) else PLAN_AREAS[n]
+            f.labels += [(str(n), x, y), (area, x, y - 7 * synth.SCALE)]
+    return f
+
+
+def _add_apartment_explication(pdf: Path) -> None:
+    """Таблицы «Квартира №NN» / «<n> <название> <площадь>» / «Итого» в двух столбцах листа."""
+    items: list[tuple[str, float, float]] = []
+    for i, number in enumerate(FLOOR_NUMBERS.values()):
+        col, y = (450.0 if i % 2 == 0 else 650.0), 120.0 + 70.0 * (i // 2)
+        items += [("Квартира", col, y), (f"№{number}", col + synth.text_width("Квартира") + 2, y)]
+        for n in range(1, 5):
+            y += 10.0
+            items += [(str(n), col, y), (NAMES[n], col + 33, y), (PLAN_AREAS[n], col + 168, y)]
+        items += [("Итого:", col, y + 10.0), ("49,15", col + 168, y + 10.0)]
+    synth.append_texts(pdf, items)
+
+
+def _inputs_328(tmp: Path) -> dict[str, Path]:
+    files = synth.write_inputs(_floor_328_circles(), tmp)
+    _add_apartment_explication(files["pdf"])
+    return files
+
+
+def test_apartment_explication_and_circles(tmp_path: Path) -> None:
+    files = _inputs_328(tmp_path)
+    pl = plan.open_plan(files["pdf"], 0, files["dxf"], files["scale"], files["preview"], None)
+    pm = plan.build_plan_model(pl)
+    ids = {f"{n}/{i}" for n in FLOOR_NUMBERS.values() for i in range(1, 5)}
+    assert pm.lab.fallback and ids <= set(pm.lab.expl) and {"2501", "2502"} <= set(pm.lab.expl)
+    assert pm.lab.expl["14/3"].name == "Кухня" and pm.lab.expl["14/3"].area_m2 == 14.35
+    assert len(pm.lab.circles) == 16
+    placed = {rl.room_id for c in pm.model.comps.values() for rl in c.room_labels}
+    assert ids <= placed and not any(r.startswith("Кв ") for r in placed)
+    assert pm.lab.plan_areas["11/2"] == 7.69
+
+
+def test_fallback_zones(tmp_path: Path) -> None:
+    files = _inputs_328(tmp_path)
+    out = tmp_path / "zones.json"
+    data = extract_zones(
+        ZoneArgs(files["pdf"], 0, files["dxf"], files["scale"], files["preview"], None, out)
+    )
+    zones = {str(z["room_mark"]): z for z in data["zones"]}  # type: ignore[attr-defined]
+    ids = {f"{n}/{i}" for n in FLOOR_NUMBERS.values() for i in range(1, 5)}
+    assert ids | {"2501", "2502"} == set(zones), sorted(set(zones) ^ (ids | {"2501", "2502"}))
+    assert zones["14/3"]["apartment_no"] == "14" and zones["2501"]["apartment_no"] is None
+    assert zones["2501"]["kind"] == "room_mop" and zones["55/1"]["kind"] == "room_apartment"
+    assert data["unmatched_marks"] == []
+    assert any("не совпадает с экспликацией" in n for n in zones["11/2"]["notes"])
+    assert not any("не совпадает с экспликацией" in n for n in zones["14/2"]["notes"])

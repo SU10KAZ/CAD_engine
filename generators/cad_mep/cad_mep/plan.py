@@ -168,8 +168,12 @@ def build_plan_model(plan: PlanInput) -> PlanModel:
     lab = labels_mod.parse_plan(plan_words, params)
     if not lab.rooms:  # марок по room_id_regex нет: «Квартира №14» и номера МОП из экспликации
         lab.rooms.extend(labels_mod.fallback_room_labels(plan_words, expl_words, params))
+        lab.fallback = True
+        lab.circles = labels_mod.parse_room_circles(plan_words, params)
     lab.expl = labels_mod.parse_explication(expl_words, params)
     lab.ac_sources = aircond.source_words(plan_words, params)
+    if lab.fallback:
+        lab.expl.update(labels_mod.fallback_explication(expl_words, params))
     lab.apt_numbers = labels_mod.parse_apt_numbers(page.words, params)
     lab.elevation_marks_mm = labels_mod.parse_elevations(page.words, params)
 
@@ -181,5 +185,7 @@ def build_plan_model(plan: PlanInput) -> PlanModel:
         raise MepError(
             "no_apartments", "квартиры на плане не найдены (нет марок помещений)", EXIT_NO_ROUTES
         )
+    if lab.fallback:
+        assign.attach_circle_marks(model, lab, params)
     assigned = assign.by_area(model, lab, params, (plan.fx0, plan.fy0))
     return PlanModel(walls, lab, doors, model, assigned)

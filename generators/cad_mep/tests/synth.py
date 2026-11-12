@@ -527,3 +527,20 @@ def build_zones_floor(mop: bool = False) -> tuple[Floor, ZoneTruth]:
         f.labels.append((mark, x, y))
         f.expl.append((mark, names[mark], round(shapes[mark].area / 1e6, 2)))
     return f, ZoneTruth(shapes)
+
+
+def text_width(text: str) -> float:
+    """Ширина строки шрифтом листа, пт."""
+    return float(FONT.text_length(text, fontsize=6))
+
+
+def append_texts(pdf: Path, items: list[tuple[str, float, float]]) -> None:
+    """Дописывает на первую страницу готового PDF строки (текст, x левого края, y базовой линии)."""
+    doc = pymupdf.open(str(pdf))
+    page = doc[0]
+    tw = pymupdf.TextWriter(page.rect)
+    for text, x, y in items:
+        _text(tw, text, x, y)
+    tw.write_text(page)
+    doc.saveIncr()
+    doc.close()

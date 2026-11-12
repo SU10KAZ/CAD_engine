@@ -53,6 +53,15 @@ class ExplRow:
     area_m2: float
 
 
+@dataclass(frozen=True)
+class RoomCircle:
+    """Резервный режим: номер комнаты в кружке («3») с площадью под ним («2,1»)."""
+
+    word: Word  # рамка номера вместе с площадью, центр — между ними
+    n: int
+    area_m2: float
+
+
 @dataclass
 class Labels:
     shafts: list[ShaftLabel] = field(default_factory=list)
@@ -62,6 +71,9 @@ class Labels:
     apt_numbers: list[str] = field(default_factory=list)
     elevation_marks_mm: list[int] = field(default_factory=list)
     ac_sources: list[Word] = field(default_factory=list)  # подписи источника фреона на плане
+    fallback: bool = False  # резервный режим: марок по room_id_regex на плане нет
+    circles: list[RoomCircle] = field(default_factory=list)  # только резервный режим
+    plan_areas: dict[str, float] = field(default_factory=dict)  # «14/3» -> площадь с плана, м²
 
 
 WHOLE_PART_CODES = ("ПД",)  # шифр только целым токеном: «ПД», «ПД/ОВ»; не «ПД-3», «ПДx», «ОВПД»
@@ -163,7 +175,7 @@ def parse_apt_numbers(words: list[WordPt], params: Params) -> list[str]:
 
 def is_apartment_word_mark(rl: RoomLabel) -> bool:
     """Метка квартиры резервного режима: секции нет (у марок «1-1/1» секция всегда непустая)."""
-    return rl.section == "" and rl.apt_index is not None
+    return rl.section == "" and rl.apt_index is not None and "/" not in rl.room_id
 
 
 def _yc(w: Word) -> float:
@@ -220,8 +232,8 @@ def parse_apartment_words(words: list[Word], params: Params) -> list[RoomLabel]:
     return out
 
 
-def parse_mop_explication(words: list[Word], params: Params) -> dict[str, str]:
-    """Строки экспликации МОП «2501 Лифтовый холл / ПБЗ 19,8»: номер -> название.
+def parse_mop_expl_rows(words: list[Word], params: Params) -> dict[str, ExplRow]:
+    """Строки экспликации МОП «2501 Лифтовый холл / ПБЗ 19,8»: номер -> строка экспликации.
 
     Берутся только строки, где название содержит одно из mop_room_names (без учёта регистра).
     """
@@ -230,7 +242,7 @@ def parse_mop_explication(words: list[Word], params: Params) -> dict[str, str]:
     names = tuple(n.lower() for n in params.texts("mop_room_names"))
     y_tol = params.num("expl_row_y_tol_pt")
     max_dx = params.num("mop_expl_row_max_dx_pt")
-    rows: dict[str, str] = {}
+    rows: dict[str, ExplRow] = {}
     for idw in words:
         if not num_re.match(idw.text):
             continue
@@ -247,8 +259,15 @@ def parse_mop_explication(words: list[Word], params: Params) -> dict[str, str]:
         cut = next((i for i, w in enumerate(line) if area_re.match(w.text)), 0)
         name = " ".join(w.text for w in line[:cut])
         if cut and any(n in name.lower() for n in names):
-            rows.setdefault(idw.text, name)
+            rows.setdefault(
+                idw.text, ExplRow(idw.text, name, float(line[cut].text.replace(",", ".")))
+            )
     return rows
+
+
+def parse_mop_explication(words: list[Word], params: Params) -> dict[str, str]:
+    """Строки экспликации МОП: номер -> название."""
+    return {k: r.name for k, r in parse_mop_expl_rows(words, params).items()}
 
 
 def fallback_room_labels(
@@ -265,3 +284,81 @@ def fallback_room_labels(
         if num_re.match(w.text) and w.text in rows:
             out.append(RoomLabel(w, w.text, "", None, True))
     return out
+
+
+def parse_room_circles(words: list[Word], params: Params) -> list[RoomCircle]:
+    """Номера комнат в кружках: число `room_number_regex` с площадью строго под ним на плане."""
+    num_re = re.compile(params.text("room_number_regex"))
+    area_re = re.compile(params.text("room_area_regex"))
+    max_dx = params.num("room_mark_area_dx_pt")
+    max_dy = params.num("room_mark_area_dy_pt")
+    out: list[RoomCircle] = []
+    for n in words:
+        if not num_re.match(n.text):
+            continue
+        cand = [
+            (a, (a.pt[0] + a.pt[2]) / 2 - (n.pt[0] + n.pt[2]) / 2, _yc(a) - _yc(n))
+            for a in words
+            if area_re.match(a.text)
+        ]
+        below = [(dy, a) for a, dx, dy in cand if abs(dx) <= max_dx and 0 < dy <= max_dy]
+        if not below:
+            continue  # число без площади под ним — не марка
+        a = min(below, key=lambda t: t[0])[1]
+        box = _apt_word_label(n, a, "0").word
+        out.append(RoomCircle(box, int(n.text), float(a.text.replace(",", "."))))
+    return out
+
+
+def parse_apartment_explication(words: list[Word], params: Params) -> dict[str, ExplRow]:
+    """Таблица «Квартира №14» + строки «1 Кухня 19,1»: ключ «14/1».
+
+    Строка принадлежит ближайшему заголовку выше в том же столбце; «Итого» и общие площади
+    (без номера в начале строки) пропускаются.
+    """
+    num_re = re.compile(params.text("room_number_regex"))
+    area_re = re.compile(params.text("room_area_regex"))
+    y_tol = params.num("expl_row_y_tol_pt")
+    col_tol = params.num("expl_col_tol_pt")
+    max_dx = params.num("apt_expl_row_max_dx_pt")
+    heads = parse_apartment_words(words, params)
+    rows: dict[str, ExplRow] = {}
+    for nw in words:
+        if not num_re.match(nw.text):
+            continue
+        above = [
+            h
+            for h in heads
+            if abs(h.word.pt[0] - nw.pt[0]) <= col_tol and h.word.pt[3] <= nw.pt[1] + y_tol
+        ]
+        if not above:
+            continue
+        head = max(above, key=lambda h: h.word.pt[1])
+        line = sorted(
+            (
+                w
+                for w in words
+                if w is not nw
+                and abs(_yc(w) - _yc(nw)) < y_tol
+                and nw.pt[0] < w.pt[0] < nw.pt[0] + max_dx
+            ),
+            key=lambda w: w.pt[0],
+        )
+        cut = next((i for i, w in enumerate(line) if area_re.match(w.text)), 0)
+        if not cut:
+            continue
+        rid = f"{head.room_id.removeprefix('Кв ')}/{int(nw.text)}"
+        rows.setdefault(
+            rid,
+            ExplRow(
+                rid,
+                " ".join(w.text for w in line[:cut]),
+                float(line[cut].text.replace(",", ".")),
+            ),
+        )
+    return rows
+
+
+def fallback_explication(words: list[Word], params: Params) -> dict[str, ExplRow]:
+    """Экспликация резервного режима: комнаты квартир «14/1» и помещения МОП «2501»."""
+    return {**parse_apartment_explication(words, params), **parse_mop_expl_rows(words, params)}
