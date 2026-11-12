@@ -1,0 +1,641 @@
+"""Кондиционирование: фреон от технической ниши до ввода над дверью квартиры и дренаж конденсата.
+
+Наружные блоки ставит собственник в технической нише фасада; застройщик ведёт пару труб R32 от
+места блока до ввода в квартиру над дверью (в МОП — глухой короб EI) и дренажный стояк с
+электроподогревом. Одна трасса на квартиру. Кабели питания блоков и дренаж техбалкона (К4) здесь
+не строятся.
+
+Источник — подпись на плане («Техническая ниша»): помещение, в которое она попала, должно быть
+отдельным (не МОП и не квартира) и иметь дверь в МОП. Помещение без марки в сетку трасс не входит,
+поэтому для этого модуля строится вторая сетка, где ниша проходима как МОП (основная сетка не
+меняется). Размеры труб в ПД не указаны — линии идут без Ø с замечанием ac_size_unknown.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, replace
+from itertools import pairwise
+from typing import TYPE_CHECKING
+
+import numpy as np
+from numpy.typing import NDArray
+from shapely.geometry import LineString, Point
+
+from cad_mep.bundle import Bundle, far_to_near
+from cad_mep.dxfin import Door
+from cad_mep.labels import Word
+from cad_mep.lanes import Layout, fan
+from cad_mep.params import Params
+from cad_mep.result import Line3D, NodeMark, Pt, Pt3
+from cad_mep.rooms import Apartment, DoorLink, Shaft
+from cad_mep.route import RouteGrid, build_grid, node_path, spt, tree_chains
+
+if TYPE_CHECKING:
+    from cad_mep.systems import Planner
+
+FR = "M-KV-FR"
+DR = "M-KV-DR"
+INF = math.inf
+IntArr = NDArray[np.int64]
+
+
+@dataclass
+class Run:
+    """Участок вдоль фасадной стены ниши, где ставятся блоки (линия на отступе от стены)."""
+
+    axis: str  # x | y — по какой оси идёт участок
+    fixed: float  # координата линии блоков по другой оси
+    lo: float
+    hi: float
+
+    def pt(self, t: float) -> Pt:
+        return (t, self.fixed) if self.axis == "x" else (self.fixed, t)
+
+
+@dataclass
+class Niche:
+    comp: int
+    label: str
+    root: int  # узел второй сетки у двери ниши, со стороны ниши
+    door: Door
+    run: Run | None = None
+
+
+# ---------- подписи
+def source_words(words: list[Word], p: Params) -> list[Word]:
+    """Подписи источника фреона на плане; подпись из нескольких слов собирается по строке."""
+    rx = re.compile(p.text("ac_source_label_regex"), re.IGNORECASE)
+    n_max = p.count("ac_phrase_max_words")
+    gap = p.num("ac_phrase_gap_pt")
+    tol = p.num("expl_row_y_tol_pt")
+
+    def same_line(a: Word, b: Word) -> bool:
+        ya, yb = (a.pt[1] + a.pt[3]) / 2, (b.pt[1] + b.pt[3]) / 2
+        return abs(ya - yb) < tol and 0 <= b.pt[0] - a.pt[2] < gap
+
+    out: list[Word] = []
+    i = 0
+    while i < len(words):
+        for n in range(1, n_max + 1):
+            seq = words[i : i + n]
+            if len(seq) < n or not all(same_line(a, b) for a, b in pairwise(seq)):
+                break
+            text = " ".join(w.text for w in seq)
+            if rx.search(text):
+                out.append(
+                    Word(
+                        text,
+                        min(w.x0 for w in seq),
+                        min(w.y0 for w in seq),
+                        max(w.x1 for w in seq),
+                        max(w.y1 for w in seq),
+                        (
+                            min(w.pt[0] for w in seq),
+                            min(w.pt[1] for w in seq),
+                            max(w.pt[2] for w in seq),
+                            max(w.pt[3] for w in seq),
+                        ),
+                    )
+                )
+                i += n - 1
+                break
+        i += 1
+    return out
+
+
+# ---------- ниши
+def _comp_at(pl: Planner, w: Word) -> int | None:
+    """Помещение под центром подписи, иначе ближайшее в радиусе привязки марок."""
+    m = pl.m
+    gr = m.gr
+    iy, ix = gr.ij(*w.c)
+    r = int(pl.p.num("room_label_snap_mm") // gr.step)
+    best: tuple[float, int] | None = None
+    for y in range(max(iy - r, 0), min(iy + r + 1, gr.ny)):
+        for x in range(max(ix - r, 0), min(ix + r + 1, gr.nx)):
+            c = int(m.lab[y, x])
+            if c:
+                d = math.hypot(y - iy, x - ix)
+                if d <= r and (best is None or d < best[0]):
+                    best = (d, c)
+    return best[1] if best else None
+
+
+def _door_to_mop(pl: Planner, comp: int) -> DoorLink | None:
+    m = pl.m
+    for lk in sorted(m.door_links, key=lambda k: k.door.id):
+        other = lk.b if lk.a == comp else lk.a if lk.b == comp else None
+        if other is not None and other in m.comps and m.comps[other].kind == "mop":
+            return lk
+    return None
+
+
+def _find_niches(pl: Planner) -> list[tuple[int, str, Door, int]]:
+    """(помещение, подпись, дверь в МОП, знак нормали двери в сторону ниши) по подписям плана."""
+    m = pl.m
+    found: dict[int, tuple[int, str, Door, int]] = {}
+    for w in pl.L.ac_sources:
+        comp = _comp_at(pl, w)
+        c = m.comps.get(comp) if comp is not None else None
+        if comp is None or c is None:
+            pl.issue("ac_source_not_found", f"фреон: помещение под подписью «{w.text}» не найдено")
+            continue
+        if c.kind in ("mop", "shaft") or c.apt is not None:
+            pl.issue(
+                "ac_source_not_found",
+                f"фреон: подпись «{w.text}» попала в {'МОП' if c.kind == 'mop' else 'квартиру'} "
+                "или шахту, а не в отдельное помещение — источник не определён",
+            )
+            continue
+        if comp in found:
+            continue
+        link = _door_to_mop(pl, comp)
+        if link is None:
+            pl.issue(
+                "ac_source_not_found",
+                f"фреон: у помещения под подписью «{w.text}» нет двери в МОП — "
+                "источник не определён",
+            )
+            continue
+        found[comp] = (comp, w.text, link.door, 1 if link.a == comp else -1)
+    return list(found.values())
+
+
+def _second_grid(pl: Planner, comps: set[int]) -> RouteGrid:
+    """Сетка трасс, где помещения-ниши проходимы как МОП; модель и основная сетка не меняются."""
+    new = {k: (replace(c, kind="mop") if k in comps else c) for k, c in pl.m.comps.items()}
+    return build_grid(replace(pl.m, comps=new), pl.doors, pl.p)
+
+
+def _run(pl: Planner, comp: int, door: Door) -> Run | None:
+    """Фасадная стена ниши — сторона ближе всего к контуру здания (при равенстве — дальше от двери).
+
+    Блоки стоят на отступе от неё; участок — клетки ниши на этой линии.
+    """
+    m = pl.m
+    gr = m.gr
+    ys, xs = np.nonzero(m.lab == comp)
+    x0, x1 = float(xs.min()) * gr.step, float(xs.max() + 1) * gr.step
+    y0, y1 = float(ys.min()) * gr.step, float(ys.max() + 1) * gr.step
+    dx, dy = door.mid
+    inset = pl.p.num("ac_unit_wall_inset_mm")
+    sides = [
+        (abs(dx - x0), "y", x0 + inset, y0, y1),
+        (abs(dx - x1), "y", x1 - inset, y0, y1),
+        (abs(dy - y0), "x", y0 + inset, x0, x1),
+        (abs(dy - y1), "x", y1 - inset, x0, x1),
+    ]
+    found: list[tuple[float, float, Run]] = []  # (расстояние до контура здания, от двери, участок)
+    for far, axis, fixed, lo_all, hi_all in sides:
+        ts: list[float] = []
+        edist: list[float] = []
+        t = lo_all
+        while t <= hi_all:
+            x, y = (fixed, t) if axis == "y" else (t, fixed)
+            iy, ix = gr.ij(x, y)
+            if gr.inside(iy, ix) and int(m.lab[iy, ix]) == comp:
+                ts.append(t)
+                edist.append(float(m.edist[iy, ix]))
+            t += gr.step
+        if ts:
+            found.append((sum(edist) / len(edist), far, Run(axis, fixed, min(ts), max(ts))))
+    if not found:
+        return None
+    tol = pl.p.num("ac_facade_tol_mm")
+    nearest = min(f[0] for f in found)
+    return max((f for f in found if f[0] <= nearest + tol), key=lambda f: f[1])[2]
+
+
+def _unit_points(pl: Planner, niche: Niche, count: int, label: str) -> list[Pt]:
+    run = niche.run
+    if run is None:
+        return []
+    spacing = pl.p.num("ac_unit_spacing_mm")
+    length = run.hi - run.lo
+    mid = (run.lo + run.hi) / 2
+    if count * spacing > length:
+        pl.issue(
+            "ac_niche_crowded",
+            f"фреон: в «{label}» блоков {count}, длина фасадной стены {length / 1000:.1f} м "
+            f"при шаге {spacing / 1000:.1f} м — блоки не помещаются, шаг уменьшен",
+        )
+        spacing = max(length, 0.0) / count if count else spacing
+        first = run.lo + spacing / 2
+    else:
+        first = mid - (count - 1) * spacing / 2
+    return [run.pt(first + i * spacing) for i in range(count)]
+
+
+# ---------- сетка: помощники
+class Grid2:
+    """Вторая сетка и массивы по её узлам."""
+
+    def __init__(self, pl: Planner, niches: set[int]) -> None:
+        self.rg = _second_grid(pl, niches)
+        ys, xs = np.nonzero(self.rg.pas)
+        comp = self.rg.comp_of[ys, xs]
+        self.comp = comp
+        niche_n = np.isin(comp, list(niches))
+        self.real_mop: NDArray[np.bool_] = self.rg.mop[ys, xs] & ~niche_n
+        apt_comps = list(pl.apt_of_comp)
+        bad = np.isin(comp, apt_comps)
+        self.block: dict[int, float] = dict.fromkeys(np.nonzero(bad)[0].tolist(), INF)
+
+    def xy(self, node: int) -> Pt:
+        return (float(self.rg.xy[node][0]), float(self.rg.xy[node][1]))
+
+    def node_at(self, xy: Pt, r_mm: float, **kw: object) -> int | None:
+        only_mop = bool(kw.get("only_mop", False))
+        comp = kw.get("comp")
+        return self.rg.node(
+            xy[0], xy[1], r_mm=r_mm, only_mop=only_mop, comp=comp if isinstance(comp, int) else None
+        )
+
+
+def _niche_root(pl: Planner, g: Grid2, comp: int, door: Door, sign: int) -> int | None:
+    nx, ny = door.normal()
+    off = pl.p.num("water_entry_mm")
+    x, y = door.mid[0] + sign * nx * off, door.mid[1] + sign * ny * off
+    return g.node_at((x, y), pl.p.num("door_side_radius_mm"), comp=comp)
+
+
+# ---------- фреон
+def _free_side(g: Grid2, a: int, b: int, shift: float, span: float) -> bool:
+    """Полоса со смещением слева от ребра a→b (с шириной пучка) проходима, а не в стене."""
+    rg = g.rg
+    (xa, ya), (xb, yb) = g.xy(a), g.xy(b)
+    n = math.hypot(xb - xa, yb - ya) or 1.0
+    nx, ny = -(yb - ya) / n, (xb - xa) / n
+    for k in (0.5, 1.0):
+        d = (shift + span) * k
+        for t in (0.0, 0.5, 1.0):
+            x, y = xa + (xb - xa) * t + nx * d, ya + (yb - ya) * t + ny * d
+            iy, ix = int(y // rg.step), int(x // rg.step)
+            if not (0 <= iy < rg.pas.shape[0] and 0 <= ix < rg.pas.shape[1]) or not rg.pas[iy, ix]:
+                return False
+    return True
+
+
+def _unit_lane(lay: Layout, i: int) -> list[Pt]:
+    """Полоса пути до блока: веер у двери ниши, конец — на самой полосе (без отрезка на узел)."""
+    cells = lay.paths[i]
+    pts, idx = lay.polyline(cells, lay.offs[i][0])
+    a, b = lay.xy(cells[0]), lay.xy(cells[-1])
+    offs = lay.offs[i][0]
+    out, _ = fan(pts, idx, a, lay.start_fan, b, False, bool(offs) and abs(offs[0]) > lay.snap)
+    return out
+
+
+def _fr_lines(
+    pl: Planner, g: Grid2, niche: Niche, apts: list[tuple[Apartment, int]], units: list[int]
+) -> list[Line3D]:
+    """Линии фреона; пары (блок, квартира) — по порядку полос поперёк двери ниши."""
+    p = pl.p
+    rg = g.rg
+    bundle = Bundle(rg, niche.root, p)
+    unit_paths: dict[int, list[int]] = {}  # номер блока -> путь от двери ниши
+    for k, u in enumerate(units):
+        path = bundle.reach(u, (), g.block)
+        if len(path) >= 2:
+            unit_paths[k] = path
+    reached: dict[int, list[int]] = {}
+    for t in far_to_near(rg, niche.root, sorted({tg for _, tg in apts})):
+        path = bundle.reach(t, (), g.block)
+        if len(path) >= 2:
+            reached[t] = path
+    items = [(ap, tg) for ap, tg in apts if tg in reached]
+    for ap, tg in apts:
+        if tg not in reached:
+            pl.issue(
+                "ac_no_path", f"{ap.number}: фреон — путь от «{niche.label}» до ввода не найден", ap
+            )
+    free = sorted(unit_paths)
+    n = min(len(items), len(free))
+    if n == 0:
+        return []
+    free, items = free[:n], items[:n]
+    paths = [unit_paths[u] for u in free] + [reached[tg] for _, tg in items]
+    lay = Layout(
+        rg, paths, [1] * len(paths), p.num("ac_lane_step_mm"), p.num("topo_terminal_radius_mm") - 5
+    )
+    shift = pl.offsets.get(FR, 0.0)
+    span = n * p.num("ac_lane_step_mm") / 2
+    guard = max(round(p.num("ac_shift_guard_mm") / rg.step), 0)
+    approach = p.num("ac_approach_max_mm")
+    for j in range(n, 2 * n):
+        cells = lay.paths[j]
+        dirs = lay.dirs[j]
+        edges = len(cells) - 1
+        # последний прямой участок после поворота (подход к двери) идёт без смещения
+        last = edges
+        s = edges - 1
+        while s > 0 and dirs[s - 1] == dirs[s]:
+            s -= 1
+        if s > 0 and (edges - s) * rg.step <= approach:
+            last = s
+        bad = [
+            e < last
+            and not (
+                g.real_mop[cells[e]]
+                and g.real_mop[cells[e + 1]]
+                and _free_side(g, cells[e], cells[e + 1], shift, span)
+            )
+            for e in range(edges)
+        ]
+        for e in range(last):
+            if not any(bad[max(e - guard, 0) : e + guard + 1]):
+                lay.offs[j][0][e] += shift
+    # блок стоит там, где кончается его полоса: без перегиба на центр узла (иначе тесная ниша)
+    lanes = [_unit_lane(lay, j) for j in range(n)] + [lay.lane(j, 0)[0] for j in range(n, 2 * n)]
+    # блок -> квартира: перебор нескольких разумных порядков и обмен пар — меньше пересечений полос
+    root = g.xy(niche.root)
+    units_ids, apts_ids = list(range(n)), list(range(n, 2 * n))
+
+    def joined(ju: int, ja: int) -> list[Pt]:
+        xy = lanes[ju][::-1] + lanes[ja]
+        return [q for i, q in enumerate(xy) if i == 0 or math.dist(q, xy[i - 1]) > 1e-6]
+
+    def lateral(lane: list[Pt]) -> float:
+        q = lane[1] if len(lane) > 1 else lane[0]
+        return (q[0] - root[0]) * (niche.door.b[0] - niche.door.a[0]) + (q[1] - root[1]) * (
+            niche.door.b[1] - niche.door.a[1]
+        )
+
+    def far_first(ids: list[int]) -> list[int]:
+        return sorted(ids, key=lambda j: (-len(lay.paths[j]), j))
+
+    by_lat_u = sorted(units_ids, key=lambda j: (lateral(lanes[j]), j))
+    by_lat_a = sorted(apts_ids, key=lambda j: (lateral(lanes[j]), j))
+    starts = [
+        list(zip(by_lat_u, by_lat_a, strict=True)),
+        list(zip(by_lat_u, by_lat_a[::-1], strict=True)),
+        list(zip(far_first(units_ids), apts_ids, strict=True)),
+        list(zip(far_first(units_ids)[::-1], apts_ids, strict=True)),
+    ]
+
+    def cost(pairing: list[tuple[int, int]]) -> int:
+        return _crossings([joined(ju, ja) for ju, ja in pairing], root)
+
+    best = min(starts, key=cost)
+    best_cost = cost(best)
+    improved = best_cost > 0
+    while improved:
+        improved = False
+        for i in range(n):
+            for k in range(i + 1, n):
+                trial = list(best)
+                trial[i] = (best[i][0], best[k][1])
+                trial[k] = (best[k][0], best[i][1])
+                c = cost(trial)
+                if c < best_cost:
+                    best, best_cost, improved = trial, c, True
+    z_axis = pl.levels.slab_bottom_mm - p.num("ac_axis_below_slab_mm")
+    z_over = pl.zf + p.num("ac_door_top_mm") + p.num("ac_over_door_gap_mm")
+    z_door = z_over
+    if z_axis <= z_over:
+        z_door = z_axis
+        pl.issue(
+            "ac_door_clearance",
+            "справка: ось фреона не выше верха двери с зазором — ввод над дверью идёт на отметке "
+            f"оси ({z_axis - pl.zf:.0f} мм от пола) вместо {z_over - pl.zf:.0f} мм",
+        )
+    z_conn = pl.zf + p.num("ac_unit_conn_mm")
+    stub = p.num("ac_apt_stub_mm")
+    out: list[Line3D] = []
+    for ju, ja in best:
+        ap = items[ja - n][0]
+        xy = joined(ju, ja)
+        ux, uy = xy[0]
+        pts: list[Pt3] = [(ux, uy, z_conn)] + [(x, y, z_axis) for x, y in xy]
+        door = ap.entry_door
+        if door is not None:
+            lx, ly = xy[-1]
+            nx, ny = door.normal()
+            ax, ay = pl.entry[ap.idx][1]
+            sgn = 1.0 if (ax - lx) * nx + (ay - ly) * ny >= 0 else -1.0
+            end = (door.mid[0] + sgn * nx * stub, door.mid[1] + sgn * ny * stub)
+            if z_door < z_axis:
+                pts.append((lx, ly, z_door))
+            pts.append((end[0], end[1], z_door))
+            pl.res.nodes.append(
+                NodeMark("M-NODE", "fixture", end, z_door, ap.idx, "cooling", label="ввод фреона")
+            )
+        out.append(Line3D(FR, pts, ap.idx, "route"))
+        pl.res.nodes.append(
+            NodeMark("M-NODE", "unit", (ux, uy), z_conn, ap.idx, "cooling", niche.label)
+        )
+    return out
+
+
+def _crossings(lines: list[list[Pt]], root: Pt) -> int:
+    """Число пар линий, пересекающихся не в узле двери ниши (там все полосы сходятся)."""
+    geoms = [LineString(q) for q in lines]
+    count = 0
+    for i, a in enumerate(geoms):
+        for b in geoms[i + 1 :]:
+            inter = a.intersection(b)
+            pts = [inter] if isinstance(inter, Point) else list(getattr(inter, "geoms", []))
+            count += any(isinstance(q, Point) and q.distance(Point(root)) > 1.0 for q in pts)
+    return count
+
+
+def _mop_length_mm(pl: Planner, lines: list[Line3D]) -> float:
+    """Длина линий в плане, прошедшая по МОП (участок в коробе EI)."""
+    m = pl.m
+    gr = m.gr
+    total = 0.0
+    for ln in lines:
+        for a, b in pairwise(ln.pts):
+            seg = math.hypot(b[0] - a[0], b[1] - a[1])
+            if seg < 1e-6:
+                continue
+            n = max(1, math.ceil(seg / gr.step))
+            for i in range(n):
+                t = (i + 0.5) / n
+                iy, ix = gr.ij(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                if gr.inside(iy, ix):
+                    c = m.comps.get(int(m.lab[iy, ix]))
+                    if c is not None and c.kind == "mop":
+                        total += seg / n
+    return total
+
+
+# ---------- дренаж
+def _registry_stack(pl: Planner, g: Grid2, niche: Niche) -> tuple[int, Shaft, str, int] | None:
+    """Ближайший по пути стояк дренажа реестра: (узел второй сетки, шахта, место, узел основной)."""
+    by_id = {s.id: s for s in pl.m.shafts}
+    cands: dict[int, tuple[Shaft, str, int]] = {}
+    for (sid, key), lay in sorted(pl.slot_layer.items()):
+        if lay != DR or sid not in by_id:
+            continue
+        n_pl = pl.shaft_node(by_id[sid])
+        if n_pl is None:
+            continue
+        n2 = g.node_at(pl.node_xy(n_pl), pl.rg.step, only_mop=True)
+        if n2 is not None:
+            cands.setdefault(n2, (by_id[sid], key, n_pl))
+    if not cands:
+        return None
+    tree = spt(g.rg, [niche.root], list(cands), False, None, g.block)
+    reach = [n for n in cands if math.isfinite(tree[n])]
+    if not reach:
+        return None
+    best = min(reach, key=lambda n: (tree[n], n))
+    sh, key, n_pl = cands[best]
+    return best, sh, key, n_pl
+
+
+def _drain(pl: Planner, g: Grid2, niche: Niche, unit_nodes: list[int]) -> list[Line3D]:
+    p, rg, res = pl.p, g.rg, pl.res
+    slope = p.num("ac_drain_slope")
+    dn = p.count("ac_drain_dn_mm")
+    reg = _registry_stack(pl, g, niche)
+    own_xy: Pt | None = None
+    if reg is not None:
+        stack_node = reg[0]
+    else:
+        run = niche.run
+        own = g.node_at(run.pt(run.hi), p.num("ac_unit_snap_mm"), comp=niche.comp) if run else None
+        if own is None:
+            pl.issue("ac_no_path", f"дренаж: в «{niche.label}» не найден узел под стояк")
+            return []
+        stack_node = own
+        own_xy = (float(rg.xy[own][0]), float(rg.xy[own][1]))
+        pl.issue(
+            "ac_drain_riser_assumed",
+            f"справка: дренажного стояка (DRK) в реестре нет — принят стояк «ДК (допущ.)» "
+            f"в «{niche.label}» у фасадной стены, уточнить по ИОС",
+        )
+    tree = spt(rg, [stack_node], unit_nodes, False, None, g.block)
+    paths = [node_path(tree, u) for u in unit_nodes]
+    paths = [q for q in paths if len(q) >= 1]
+    if not paths:
+        pl.issue("ac_no_path", f"дренаж: путь от блоков «{niche.label}» до стояка не найден")
+        return []
+    dist: dict[tuple[int, int], float] = {}
+    for q in paths:
+        for i, c in enumerate(q):
+            dist[(round(float(rg.xy[c][0])), round(float(rg.xy[c][1])))] = i * rg.step
+    d_far = max(len(q) - 1 for q in paths) * rg.step
+    z_start = pl.zf + p.num("ac_drain_start_above_floor_mm")
+    z_stack = z_start - slope * d_far
+    lv = pl.levels
+    if lv.floor_finish_mm is not None and z_stack < pl.zf - lv.floor_finish_mm:
+        pl.issue(
+            "ac_drain_too_deep",
+            f"справка: дренаж «{niche.label}» у стояка ниже конструкции пола "
+            f"({z_stack - pl.zf:.0f} мм от пола) — уклон {slope:.3f} на {d_far / 1000:.1f} м",
+        )
+    out: list[Line3D] = []
+    if reg is not None:
+        _, sh, key, n_pl = reg
+        pl.leadin(sh, DR, z_stack, n_pl, key)
+        pl.res.lines[-1].dn_mm = dn
+    elif own_xy is not None:
+        x, y = own_xy
+        res.lines.append(Line3D(DR, [(x, y, pl.zf), (x, y, pl.zf + pl.h)], None, "riser", dn))
+        res.nodes.append(
+            NodeMark("M-RISER", "riser", (x, y), pl.zf, None, "drain", label="ДК (допущ.)")
+        )
+    for q in paths:
+        x, y = float(rg.xy[q[-1]][0]), float(rg.xy[q[-1]][1])
+        z_end = z_stack + slope * dist[(round(x), round(y))]
+        res.nodes.append(
+            NodeMark("M-NODE", "fixture", (x, y), z_end, None, "drain", label="слив конденсата")
+        )
+    for ch in tree_chains(rg, paths, pl.simplify):
+        pts3: list[Pt3] = [
+            (x, y, z_stack + slope * dist.get((round(x), round(y)), 0.0)) for x, y in ch
+        ]
+        out.append(Line3D(DR, pts3, None, "route", dn))
+    return out
+
+
+# ---------- вход
+def run(pl: Planner) -> None:
+    """Фреон и дренаж по технической нише плана; нет ниши — замечание, линий нет."""
+    p, m = pl.p, pl.m
+    if not pl.L.ac_sources:
+        pl.issue(
+            "ac_source_not_found",
+            "фреон: на плане нет подписи технической ниши (места наружных блоков) — "
+            "фреонопровод и дренаж не строятся",
+        )
+        return
+    found = _find_niches(pl)
+    if not found:
+        return
+    g = Grid2(pl, {c for c, _, _, _ in found})
+    niches: list[Niche] = []
+    for comp, label, door, sign in found:
+        root = _niche_root(pl, g, comp, door, sign)
+        if root is None:
+            pl.issue(
+                "ac_source_not_found",
+                f"фреон: у двери «{label}» нет проходимой точки со стороны ниши",
+            )
+            continue
+        run_ = _run(pl, comp, door)
+        if run_ is None:
+            pl.issue("ac_source_not_found", f"фреон: у «{label}» не найдена фасадная стена")
+            continue
+        niches.append(Niche(comp, label, root, door, run_))
+    if not niches:
+        return
+    targets: dict[int, int] = {}
+    for ap in m.apts.values():
+        if ap.idx not in pl.entry:
+            pl.issue("ac_no_entry_door", f"{ap.number}: фреон — нет входной двери", ap)
+            continue
+        n = g.node_at(pl.node_xy(pl.entry[ap.idx][2]), pl.rg.step, only_mop=True)
+        if n is None:
+            pl.issue("ac_no_path", f"{ap.number}: фреон — ввод вне проходимой области", ap)
+            continue
+        targets[ap.idx] = n
+    by_root = {nc.root: nc for nc in niches}
+    forest = spt(g.rg, list(by_root), set(targets.values()), False, None, g.block)
+    per_niche: dict[int, list[int]] = {nc.comp: [] for nc in niches}
+    for ai, node in sorted(targets.items()):
+        path = node_path(forest, node)
+        if path and path[0] in by_root:
+            per_niche[by_root[path[0]].comp].append(ai)
+        else:
+            pl.issue(
+                "ac_no_path", f"{m.apts[ai].number}: фреон — путь от ниши не найден", m.apts[ai]
+            )
+    per_unit = max(p.count("ac_units_per_apartment"), 1)
+    fr_all: list[Line3D] = []
+    for nc in niches:
+        apt_ids = per_niche[nc.comp]
+        if not apt_ids:
+            continue
+        apt_ids.sort(key=lambda a: -forest[targets[a]])
+        pts = _unit_points(pl, nc, len(apt_ids) * per_unit, nc.label)
+        nodes: list[int] = []
+        for xy in pts:
+            n = g.node_at(xy, p.num("ac_unit_snap_mm"), comp=nc.comp)
+            if n is None:
+                pl.issue("ac_no_path", f"фреон: для блока в «{nc.label}» нет узла сетки")
+                continue
+            nodes.append(n)
+        if len(nodes) != len(pts):
+            continue
+        items = [(m.apts[a], targets[a]) for a in apt_ids for _ in range(per_unit)]
+        lines = _fr_lines(pl, g, nc, items, nodes)
+        pl.res.lines += lines
+        fr_all += lines
+        pl.res.lines += _drain(pl, g, nc, sorted(set(nodes)))
+    if fr_all:
+        pl.issue(
+            "ac_size_unknown",
+            "фреон: Ø пары труб и размер короба в ПД (ИОС4.3) не заданы (выбор — на стадии РД "
+            "по длине трассы) — линии идут без диаметра",
+        )
+        mop_m = _mop_length_mm(pl, fr_all) / 1000
+        pl.issue(
+            "ac_ei_box",
+            f"справка: фреон по МОП (коридор, лифтовой холл) {mop_m:.1f} м в плане — "
+            "участок в глухом коробе EI (СП 60, п. 8.18)",
+        )

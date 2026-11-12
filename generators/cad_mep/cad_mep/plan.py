@@ -15,7 +15,7 @@ import shapely
 from ezdxf.document import Drawing
 from shapely.geometry import Polygon
 
-from cad_mep import assign, candidate, dxfin, pdfsrc, rooms
+from cad_mep import aircond, assign, candidate, dxfin, pdfsrc, rooms
 from cad_mep import frame as frame_mod
 from cad_mep import labels as labels_mod
 from cad_mep.dxfin import Door
@@ -167,6 +167,7 @@ def build_plan_model(plan: PlanInput) -> PlanModel:
         target.append(labels_mod.to_word(w, frame))
     lab = labels_mod.parse_plan(plan_words, params)
     lab.expl = labels_mod.parse_explication(expl_words, params)
+    lab.ac_sources = aircond.source_words(plan_words, params)
     lab.apt_numbers = labels_mod.parse_apt_numbers(page.words, params)
     lab.elevation_marks_mm = labels_mod.parse_elevations(page.words, params)
 

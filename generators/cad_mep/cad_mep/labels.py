@@ -61,6 +61,7 @@ class Labels:
     pk: list[Word] = field(default_factory=list)
     apt_numbers: list[str] = field(default_factory=list)
     elevation_marks_mm: list[int] = field(default_factory=list)
+    ac_sources: list[Word] = field(default_factory=list)  # подписи источника фреона на плане
 
 
 WHOLE_PART_CODES = ("ПД",)  # шифр только целым токеном: «ПД», «ПД/ОВ»; не «ПД-3», «ПДx», «ОВПД»
