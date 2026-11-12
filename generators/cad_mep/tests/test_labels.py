@@ -135,9 +135,9 @@ def _width(text: str) -> float:
     return float(synth.FONT.text_length(text, fontsize=6))  # type: ignore[no-untyped-call]
 
 
-def _floor_328(with_mark: bool = False) -> synth.Floor:
+def _floor_328(with_mark: bool = False, closed_bedroom: int | None = None) -> synth.Floor:
     """Синтетический этаж по форме листа 328: «Квартира»+«№NN», МОП «25xx» и экспликация МОП."""
-    f = synth.build_floor(hall=True)
+    f = synth.build_floor(hall=True, closed_bedroom=closed_bedroom)
     marks = {  # первые комнаты квартир: юго-запад, юго-восток, северо-запад, северо-восток
         1: (3000.0, 2700.0),
         2: (synth.mx(3000.0), 2700.0),
@@ -217,10 +217,10 @@ def _room_points(k: int) -> list[tuple[float, float]]:
     return [(synth.mx(x) if flip_x else x, synth.my(y) if flip_y else y) for x, y in ROOM_POINTS[1]]
 
 
-def _floor_328_circles() -> synth.Floor:
+def _floor_328_circles(closed_bedroom: int | None = None) -> synth.Floor:
     """К этажу 328: номер комнаты в кружке и площадь под ним (площадь комнаты 2 квартиры №11 — с
     расхождением)."""
-    f = _floor_328()
+    f = _floor_328(closed_bedroom=closed_bedroom)
     for k, number in FLOOR_NUMBERS.items():
         for n, (x, y) in enumerate(_room_points(k), start=1):
             area = "7,69" if (number, n) == ("11", 2) else PLAN_AREAS[n]
@@ -298,3 +298,17 @@ def test_regular_marks_get_pdf_walls_only(tmp_path: Path) -> None:
     pl = plan.open_plan(files["pdf"], 0, files["dxf"], files["scale"], files["preview"], None)
     pm = plan.build_plan_model(pl)
     assert len(pm.wall_polys) == len(plan.wall_polys(pl.page, pl.frame, pl.zone))
+
+
+def test_circles_move_rooms_into_their_apartment_by_explication(tmp_path: Path) -> None:
+    """Спальня квартиры 1 без двери: «Кв 1» стоит в ней, остальные комнаты — отдельная группа."""
+    files = synth.write_inputs(_floor_328_circles(closed_bedroom=1), tmp_path)
+    _add_apartment_explication(files["pdf"])
+    pl = plan.open_plan(files["pdf"], 0, files["dxf"], files["scale"], files["preview"], None)
+    pm = plan.build_plan_model(pl)
+    m = pm.model
+    apt1 = next(a for a in m.apts.values() if a.number == "Кв 1")
+    rooms_1 = {rl.room_id for c in apt1.comps for rl in m.comps[c].room_labels}
+    assert rooms_1 == {"1/1", "1/2", "1/3", "1/4"}
+    assert all(a.entry_door is not None for a in m.apts.values() if a.number != "Кв 1")
+    assert m.orphans == [] and any("перенесено в Кв 1" in n for n in m.notes)

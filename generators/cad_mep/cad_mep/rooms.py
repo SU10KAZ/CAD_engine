@@ -357,6 +357,24 @@ def build_apartments(m: Model, labels: Labels, params: Params) -> None:
                     ap.entry_note += f" доп.дверь {lk.door.id}"
 
 
+def refresh_entry_doors(m: Model) -> None:
+    """Входные двери квартир заново: дверь между помещением МОП и помещением квартиры.
+
+    Правило то же, что в конце build_apartments; нужно после переноса помещений между квартирами.
+    """
+    for ap in m.apts.values():
+        ap.entry_door, ap.entry_mop_comp, ap.entry_apt_comp, ap.entry_note = None, None, None, ""
+    mop_ids = {c.id for c in m.comps.values() if c.kind == "mop"}
+    for lk in m.door_links:
+        for x, y in ((lk.a, lk.b), (lk.b, lk.a)):
+            if x in mop_ids and y is not None and y in m.comps and m.comps[y].apt:
+                ap = m.apts[int(m.comps[y].apt or 0)]
+                if ap.entry_door is None:
+                    ap.entry_door, ap.entry_mop_comp, ap.entry_apt_comp = lk.door, x, y
+                else:
+                    ap.entry_note += f" доп.дверь {lk.door.id}"
+
+
 def _marked_apt_number(m: Model, comp_set: set[int], k: int) -> str:
     """«Кв 14» из метки квартиры резервного режима: точное совпадение, нули как на листе."""
     for c in sorted(comp_set):

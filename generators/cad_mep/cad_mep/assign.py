@@ -14,10 +14,17 @@ import re
 import numpy as np
 
 from cad_mep.issues import Issue
-from cad_mep.labels import ExplRow, Labels, RoomLabel, Word, is_apartment_word_mark
+from cad_mep.labels import (
+    ExplRow,
+    Labels,
+    RoomCircle,
+    RoomLabel,
+    Word,
+    is_apartment_word_mark,
+)
 from cad_mep.params import Params
 from cad_mep.raster import nearest_true
-from cad_mep.rooms import Apartment, Comp, Model
+from cad_mep.rooms import Apartment, Comp, Model, refresh_entry_doors
 
 Pt = tuple[float, float]
 
@@ -210,21 +217,95 @@ def _comp_near(m: Model, xy: Pt, snap_mm: float) -> Comp | None:
     return m.comps.get(int(win[ys[k], xs[k]]))
 
 
-def attach_circle_marks(m: Model, labels: Labels, params: Params) -> None:
-    """Резервный режим: номер в кружке «3» в помещении квартиры «Кв 14» -> марка комнаты «14/3».
+def _explication_apt(
+    c: RoomCircle, labels: Labels, apt_by_no: dict[str, int], tol: float
+) -> tuple[int | None, str]:
+    """Квартира кружка по экспликации: строки «NN/n» той же комнаты и площади, + пояснение."""
+    cand = sorted(
+        {
+            rid.split("/")[0]
+            for rid, row in labels.expl.items()
+            if "/" in rid
+            and rid.split("/")[1].isdigit()
+            and int(rid.split("/")[1]) == c.n
+            and abs(row.area_m2 - c.area_m2) <= tol
+            and rid.split("/")[0] in apt_by_no
+        }
+    )
+    if len(cand) == 1:
+        return apt_by_no[cand[0]], ""
+    if not cand:
+        return None, "в экспликации нет комнаты с такой площадью — квартира по дверям"
+    marks = {
+        rl.room_id.removeprefix("Кв "): rl.word.c
+        for rl in labels.rooms
+        if is_apartment_word_mark(rl)
+    }
+    near = min(
+        (no for no in cand if no in marks),
+        key=lambda no: math.hypot(marks[no][0] - c.word.c[0], marks[no][1] - c.word.c[1]),
+        default=None,
+    )
+    if near is None:
+        return None, f"подходит несколько квартир ({', '.join(cand)}), метки «Кв» нет — по дверям"
+    return apt_by_no[near], f"подходит несколько квартир ({', '.join(cand)}), взята ближайшая «Кв»"
 
-    Номер вне квартиры (МОП, помещение без двери) игнорируется с заметкой. Метки «Кв NN»
+
+def _move_comp(m: Model, comp: Comp, apt_idx: int) -> str:
+    """Переносит помещение в квартиру apt_idx (из другой или из помещений без квартиры)."""
+    old = comp.apt
+    if old is not None and comp.id in m.apts[old].comps:
+        m.apts[old].comps = [x for x in m.apts[old].comps if x != comp.id]
+    if comp.id in m.orphans:
+        m.orphans.remove(comp.id)
+    comp.apt = apt_idx
+    m.apts[apt_idx].comps = sorted({*m.apts[apt_idx].comps, comp.id})
+    src = f"из {m.apts[old].number}" if old is not None else "без квартиры"
+    return f"помещение #{comp.id} ({src}) перенесено в {m.apts[apt_idx].number} по экспликации"
+
+
+def attach_circle_marks(m: Model, labels: Labels, params: Params) -> None:
+    """Резервный режим: номер в кружке «3» с площадью -> марка комнаты «14/3».
+
+    Квартира кружка — по экспликации (комната «NN/n» той же площади), иначе по дверям (квартира
+    помещения). Помещение с кружками одной квартиры переносится в неё; кружки разных квартир в
+    одном помещении — конфликт, не переносится. Помещения МОП кружков не получают. Метки «Кв NN»
     после этого из помещений убираются: нужны были только для сборки квартир.
     """
     snap = params.num("room_label_snap_mm")
+    tol = params.num("circle_expl_area_tol_m2")
+    apt_by_no = {ap.number.removeprefix("Кв "): ap.idx for ap in m.apts.values()}
+    placed: list[tuple[RoomCircle, Comp, int | None]] = []
     for c in labels.circles:
         comp = _comp_near(m, c.word.c, snap)
-        if comp is None or comp.apt is None:
+        if comp is None or comp.kind == "mop":
             m.notes.append(
                 f"номер комнаты {c.n} (площадь {_fmt(c.area_m2)}) вне квартиры — игнорируется"
             )
             continue
-        ap = m.apts[comp.apt]
+        ai, why = _explication_apt(c, labels, apt_by_no, tol)
+        if why:
+            m.notes.append(f"номер комнаты {c.n} (площадь {_fmt(c.area_m2)}): {why}")
+        placed.append((c, comp, ai))
+    targets: dict[int, set[int]] = {}
+    for _c, comp, ai in placed:
+        if ai is not None:
+            targets.setdefault(comp.id, set()).add(ai)
+    for cid, apts in sorted(targets.items()):
+        comp = m.comps[cid]
+        if len(apts) > 1:
+            names = ", ".join(sorted(m.apts[a].number for a in apts))
+            m.notes.append(f"помещение #{cid}: кружки разных квартир ({names}) — не переносится")
+        elif comp.apt not in apts:
+            m.notes.append(_move_comp(m, comp, next(iter(apts))))
+    for c, comp, ai in placed:
+        owner = ai if ai is not None else comp.apt
+        if owner is None:
+            m.notes.append(
+                f"номер комнаты {c.n} (площадь {_fmt(c.area_m2)}) вне квартиры — игнорируется"
+            )
+            continue
+        ap = m.apts[owner]
         rid = f"{ap.number.removeprefix('Кв ')}/{c.n}"
         rl = RoomLabel(c.word, rid, "", ap.k, False)
         comp.room_labels.append(rl)
@@ -234,3 +315,4 @@ def attach_circle_marks(m: Model, labels: Labels, params: Params) -> None:
             comp.kind = "room"
     for comp in m.comps.values():
         comp.room_labels = [rl for rl in comp.room_labels if not is_apartment_word_mark(rl)]
+    refresh_entry_doors(m)
