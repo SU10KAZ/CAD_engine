@@ -250,7 +250,7 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
     except MepError as exc:
         if exc.code != "frame_mismatch":
             raise
-        # повёрнутый лист и т. п.: квартиры без привязки рамки не строим, места — по странице
+        # контуры PDF и DXF не совпали: квартиры без привязки рамки не строим, места — по странице
         scale = read_scale(args.scale)
         parking = find_parking(args.pdf, args.page_index, None, scale)
         if not parking["parking_spaces"]:
@@ -259,7 +259,9 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
     pm = build_plan_model(plan)
     marks, extra = _apartment_marks(pm, plan.params)
     mop_marks = _expl_marks(pm, plan.params, mop=True)
-    parking = find_parking(args.pdf, args.page_index, plan.zone, plan.frame.scale)
+    # поиск мест читает пути до поворота листа, а рамка плана — в отображаемом виде
+    park_zone = pdfsrc.zone_to_page(plan.page.rotation, plan.zone)
+    parking = find_parking(args.pdf, args.page_index, park_zone, plan.frame.scale)
     if not marks:
         if parking["parking_spaces"]:
             return _output(args, plan.frame.scale, [], [], parking)  # автостоянка: только места

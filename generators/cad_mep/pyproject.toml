@@ -45,6 +45,7 @@ module = [
     "tests.test_elevations",
     "tests.test_sections",
     "tests.test_parking",
+    "tests.test_rotated_page",
 ]
 disallow_untyped_calls = false
 

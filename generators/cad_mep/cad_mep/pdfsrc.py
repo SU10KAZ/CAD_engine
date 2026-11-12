@@ -16,6 +16,46 @@ from cad_mep.errors import MepError
 from cad_mep.params import Params
 
 PtList = list[tuple[float, float]]
+Matrix6 = tuple[float, float, float, float, float, float]
+IDENTITY: Matrix6 = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def display_matrix(page: pymupdf.Page) -> Matrix6:
+    """Матрица пт до поворота -> пт отображаемой страницы (/Rotate); без поворота — единичная.
+
+    get_drawings и get_text отдают координаты до /Rotate, а DXF движка и калибровка листа — в
+    отображаемом виде: без этой матрицы привязка PDF -> DXF (frame.find_frame) на повёрнутых листах
+    не находит совпадений.
+    """
+    if not page.rotation:
+        return IDENTITY
+    m = page.rotation_matrix
+    return (float(m.a), float(m.b), float(m.c), float(m.d), float(m.e), float(m.f))
+
+
+def _pt(m: Matrix6, x: float, y: float) -> tuple[float, float]:
+    if m == IDENTITY:
+        return (x, y)
+    return (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+
+
+def _rect(
+    m: Matrix6, x0: float, y0: float, x1: float, y1: float
+) -> tuple[float, float, float, float]:
+    """Рамка после поворота кратного 90 градусам: снова рамка (углы упорядочены)."""
+    ax, ay = _pt(m, x0, y0)
+    bx, by = _pt(m, x1, y1)
+    return (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
+
+
+def zone_to_page(
+    m: Matrix6, zone: tuple[float, float, float, float]
+) -> tuple[float, float, float, float]:
+    """Рамка в пт отображаемой страницы -> рамка в пт до поворота (обратная матрица)."""
+    if m == IDENTITY:
+        return zone
+    inv = ~pymupdf.Matrix(*m)
+    return _rect((inv.a, inv.b, inv.c, inv.d, inv.e, inv.f), *zone)
 
 
 @dataclass(frozen=True)
@@ -40,6 +80,8 @@ class PageData:
     wall_fills: list[WallFill] = field(default_factory=list)
     vertices: NDArray[np.float64] = field(default_factory=lambda: np.zeros((0, 2)))
     words: list[WordPt] = field(default_factory=list)
+    # пт до поворота -> пт отображаемой страницы; все данные PageData уже в отображаемом виде
+    rotation: Matrix6 = IDENTITY
 
 
 def item_points(items: list[Any]) -> PtList:
@@ -87,9 +129,12 @@ def read_page(pdf: Path, page_index: int, params: Params) -> PageData:
         wall_colors = {tuple(round(v, 2) for v in c) for c in params.colors("wall_fill_colors")}
         big_white = params.num("big_white_fill_pt2")
         data = PageData(float(page.rect.width), float(page.rect.height))
+        m = display_matrix(page)
+        data.rotation = m
         verts = array("d")
         for dr in page.get_drawings():
             pts = item_points(dr["items"])
+            pts = [_pt(m, x, y) for x, y in pts]
             for x, y in pts:
                 verts.append(x)
                 verts.append(y)
@@ -102,18 +147,18 @@ def read_page(pdf: Path, page_index: int, params: Params) -> PageData:
             rect = dr["rect"]
             if color == (1.0, 1.0, 1.0) and rect.width * rect.height > big_white:
                 continue
-            data.wall_fills.append(
-                WallFill(pts, (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
-            )
+            box = _rect(m, float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+            data.wall_fills.append(WallFill(pts, box))
         data.vertices = np.frombuffer(verts, dtype=np.float64).reshape(-1, 2).copy()
         seen: set[tuple[str, int, int]] = set()
         for w in page.get_text("words"):
-            x0, y0, x1, y1, text = w[:5]
-            key = (str(text), round(float(x0)), round(float(y0)))
+            text = w[4]
+            x0, y0, x1, y1 = _rect(m, float(w[0]), float(w[1]), float(w[2]), float(w[3]))
+            key = (str(text), round(x0), round(y0))
             if key in seen:  # жирный шрифт рисуется дважды
                 continue
             seen.add(key)
-            data.words.append(WordPt(str(text), float(x0), float(y0), float(x1), float(y1)))
+            data.words.append(WordPt(str(text), x0, y0, x1, y1))
         return data
     finally:
         doc.close()
@@ -184,15 +229,17 @@ def read_strokes(
                 "page_out_of_range", f"страницы {page_index} нет (страниц: {doc.page_count})"
             )
         zx0, zy0, zx1, zy1 = zone
+        m = display_matrix(doc[page_index])
         rows: list[tuple[float, float, float, float, float, bool, bool, bool]] = []
         fills: list[tuple[PtList, tuple[float, ...]]] = []
         for dr in doc[page_index].get_drawings():
             r = dr["rect"]
-            if r.x1 < zx0 or r.x0 > zx1 or r.y1 < zy0 or r.y0 > zy1:
+            rx0, ry0, rx1, ry1 = _rect(m, float(r.x0), float(r.y0), float(r.x1), float(r.y1))
+            if rx1 < zx0 or rx0 > zx1 or ry1 < zy0 or ry0 > zy1:
                 continue
             kind, fill, col = dr["type"], dr.get("fill"), dr.get("color")
             if kind in ("f", "fs") and fill:
-                pts = _fill_points(dr["items"])
+                pts = [_pt(m, x, y) for x, y in _fill_points(dr["items"])]
                 if len(pts) >= 3:
                     fills.append((pts, tuple(round(float(v), 2) for v in fill)))
             if kind in ("s", "fs") and col:
@@ -203,7 +250,10 @@ def read_strokes(
                     max(c) <= dark_max,
                     str(dr.get("dashes")) in ("[] 0", "None"),
                 )
-                rows += [(*s, width, *flags) for s in _stroke_segments(dr["items"])]
+                rows += [
+                    (*_pt(m, s[0], s[1]), *_pt(m, s[2], s[3]), width, *flags)
+                    for s in _stroke_segments(dr["items"])
+                ]
     finally:
         doc.close()
     arr = np.array(rows, dtype=np.float64).reshape(-1, 8)
