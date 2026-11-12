@@ -144,7 +144,8 @@ def hatch_coverage(data,hatches):
 def door_arc_coverage(page,drawings,data):
     import door_detector as dd
     scale=data['summary']['mm_per_pdf_point']
-    elements=dd.extract_elements(page,drawings,p.fitz.Rect(data['summary']['crop_pdf_display_pt']),scale)
+    from material_profiles import profile_for_data
+    elements=dd.extract_elements(page,drawings,p.fitz.Rect(data['summary']['crop_pdf_display_pt']),scale,profile_for_data(data))
     templates=[json.loads((CODE/'templates'/name).read_text(encoding='utf-8'))for name in ('door-swing-v1.json','door-wide-opening-v1.json')]
     candidates={}
     for element in elements:

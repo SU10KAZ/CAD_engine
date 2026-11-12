@@ -23,10 +23,19 @@ class Element:
     points: list
     closed: bool
     source_clip_evidence: dict|None=None
+    # (key, points) of every exported fragment joined into this polyline; empty for a source path part as is.
+    fragments: tuple=()
+    # Vertex grid step of the source export in mm (None: no regular grid found).
+    grid_quantum_mm: float|None=None
 
     @property
     def key(self):
         return self.source_path,self.part
+
+    @property
+    def parts(self):
+        """Keys of the exported fragments this polyline was joined from."""
+        return tuple(key for key,_ in self.fragments)
 
     @cached_property
     def bounds(self):
@@ -57,7 +66,12 @@ def circle_arc(element, limits=None):
     center = middle+center_local
     radii = np.linalg.norm(points-center,axis=1)
     radius = float(np.median(radii))
-    if not limits['radius_min_mm'] <= radius <= limits['radius_max_mm'] or float(np.max(abs(radii-radius))) > max(limits['max_residual_mm'],radius*limits['max_relative_residual']):
+    if not limits['radius_min_mm'] <= radius <= limits['radius_max_mm']:
+        return None
+    strict=max(limits['max_residual_mm'],radius*limits['max_relative_residual'])
+    # Vertices rounded to a regular source grid lie off the true circle by up to half of a grid cell diagonal.
+    allowance=grid_allowance_mm(element)if limits.get('grid_allowance',True)else 0.0
+    if float(np.max(abs(radii-radius))) > strict+allowance:
         return None
     angles = np.unwrap(np.arctan2(points[:,1]-center[1],points[:,0]-center[0]))
     sweep = abs(math.degrees(float(angles[-1]-angles[0])))
@@ -66,8 +80,17 @@ def circle_arc(element, limits=None):
     deltas = np.diff(angles)
     if np.any(deltas*deltas.sum() < -1e-5):
         return None
+    residual=float(np.max(abs(radii-radius)))
     return {'center_mm':center.tolist(),'radius_mm':radius,'endpoints_mm':[points[0].tolist(),points[-1].tolist()],
-            'sweep_deg':sweep,'fit_max_residual_mm':float(np.max(abs(radii-radius)))}
+            'sweep_deg':sweep,'fit_max_residual_mm':residual,
+            **({'grid_allowance_mm':allowance}if allowance else{}),
+            **({'grid_tolerance_added_mm':allowance}if allowance and residual>strict else{})}
+
+
+def grid_allowance_mm(element):
+    """Worst-case error of a vertex rounded to the element's source grid: half of the cell diagonal, in mm."""
+    quantum=element.grid_quantum_mm
+    return 0.0 if not quantum else quantum*math.sqrt(2)/2
 
 
 def leaf_match(element, arc, *, source_axis_fallback=False):
@@ -128,6 +151,8 @@ def assembled_leaf(elements,arc):
     """
     center=np.array(arc['center_mm'])
     radius=arc['radius_mm']
+    # Leaf strokes are rounded to the arc's source grid too: their tilt and the fitted hinge shift by up to the same cell error.
+    grid=float(arc.get('grid_allowance_mm',0.0))
     nearby=[]
     for element in elements:
         x0,y0,x1,y1=element.bounds
@@ -145,7 +170,7 @@ def assembled_leaf(elements,arc):
             if along.min() < -85 or along.max()>radius+90 or np.max(abs(across))>100:
                 continue
             projected.append((element,along,across))
-        sides=[q for q in projected if np.ptp(q[1])>=radius*LEAF['minimum_side_fraction_of_radius'] and np.ptp(q[2])<LEAF['parallel_side_deviation_mm']
+        sides=[q for q in projected if np.ptp(q[1])>=radius*LEAF['minimum_side_fraction_of_radius'] and np.ptp(q[2])<LEAF['parallel_side_deviation_mm']+grid
                and LEAF['hinge_start_min_mm']<=q[1].min()<=LEAF['hinge_start_max_mm'] and abs(q[1].max()-radius)<LEAF['outer_end_tolerance_mm']]
         for index,a in enumerate(sides):
             for b in sides[index+1:]:
@@ -158,8 +183,8 @@ def assembled_leaf(elements,arc):
                 end=min(float(a[1].max()),float(b[1].max()))
                 if end-start<radius*LEAF['minimum_side_fraction_of_radius']:
                     continue
-                caps=[q for q in projected if np.ptp(q[1])<LEAF['parallel_side_deviation_mm'] and np.ptp(q[2])>=thickness*.8
-                      and abs(float(q[2].min())-low)<LEAF['cap_coordinate_tolerance_mm'] and abs(float(q[2].max())-high)<LEAF['cap_coordinate_tolerance_mm']
+                caps=[q for q in projected if np.ptp(q[1])<LEAF['parallel_side_deviation_mm']+grid and np.ptp(q[2])>=thickness*.8
+                      and abs(float(q[2].min())-low)<LEAF['cap_coordinate_tolerance_mm']+grid and abs(float(q[2].max())-high)<LEAF['cap_coordinate_tolerance_mm']+grid
                       and min(abs(float(np.mean(q[1]))-start),abs(float(np.mean(q[1]))-end))<LEAF['cap_end_tolerance_mm']]
                 if not caps:
                     continue
@@ -213,11 +238,104 @@ def assembled_polyline_leaf(elements,arc,assigned=()):
     return min(proposals,key=lambda q:q[0])if proposals else None
 
 
-def extract_elements(page,drawings,crop,scale):
+# CAD export writes one swing arc as several one-segment PDF paths with vertices on a 0.06-0.12 pt grid, so two
+# fragments of one arc may meet up to one grid step apart. Fragments meeting within this distance (PDF points)
+# are one node.
+STITCH_TOLERANCE_PT=0.15
+# Only smooth continuations are joined: an arc turns by sweep/segments per node, a leaf corner or a jamb tee by ~90 degrees.
+STITCH_MAX_NODE_TURN_DEG=40
+# A joined chain replaces its fragments only when it is a real curve, so straight strokes and corners stay as exported.
+STITCH_MIN_POINTS=4
+STITCH_MIN_TOTAL_TURN_DEG=45
+
+
+def _end_direction(points,end):
+    """Unit vector leaving the polyline through the given end (0 first point, 1 last point), None for zero length."""
+    order=points if end==1 else points[::-1]
+    for a,b in zip(order[-2::-1],order[:0:-1]):
+        vector=np.array(b)-np.array(a);length=float(np.hypot(*vector))
+        if length>1e-9:return vector/length
+    return None
+
+
+def stitch_curves(elements,scale):
+    """Join open fragments meeting at degree-2 nodes into smooth polylines; elements that do not form a curve stay as exported.
+
+    A joined curve takes the key of its first fragment and keeps every fragment with its own key in `fragments`.
+    """
+    tolerance=STITCH_TOLERANCE_PT*scale
+    candidates=[i for i,e in enumerate(elements)if not e.closed and e.source_clip_evidence is None and not e.fragments and len(e.points)>=2]
+    ends=[(i,end)for i in candidates for end in(0,1)]
+    cells={}
+    for n,(i,end)in enumerate(ends):
+        x,y=elements[i].points[0 if end==0 else-1];cells.setdefault((math.floor(x/tolerance),math.floor(y/tolerance)),[]).append(n)
+    parent=list(range(len(ends)))
+    def find(n):
+        while parent[n]!=n:parent[n]=parent[parent[n]];n=parent[n]
+        return n
+    for n,(i,end)in enumerate(ends):
+        x,y=elements[i].points[0 if end==0 else-1];cx,cy=math.floor(x/tolerance),math.floor(y/tolerance)
+        for dx in(-1,0,1):
+            for dy in(-1,0,1):
+                for m in cells.get((cx+dx,cy+dy),()):
+                    if m>n:
+                        u,v=elements[ends[m][0]].points[0 if ends[m][1]==0 else-1],(x,y)
+                        if math.dist(u,v)<=tolerance:parent[find(m)]=find(n)
+    nodes={}
+    for n in range(len(ends)):nodes.setdefault(find(n),[]).append(n)
+    link={}
+    for members in nodes.values():
+        if len(members)!=2:continue
+        (i,a),(j,b)=ends[members[0]],ends[members[1]]
+        if i==j:continue
+        da,db=_end_direction(elements[i].points,a),_end_direction(elements[j].points,b)
+        if da is None or db is None:continue
+        # Travelling through the node, the next fragment leaves by its own end `b`: its leaving direction is -db.
+        turn=math.degrees(math.acos(max(-1.0,min(1.0,float(da@(-db))))))
+        if turn<=STITCH_MAX_NODE_TURN_DEG:link[(i,a)]=(j,b);link[(j,b)]=(i,a)
+    consumed=set();replacement={}
+    for start in candidates:
+        if start in consumed:continue
+        # Walk back to the free end of the chain; a ring of fragments is not a door arc.
+        head,free=start,0;seen={start}
+        while(head,free)in link:
+            nxt,nend=link[(head,free)]
+            if nxt in seen:head=None;break
+            seen.add(nxt);head,free=nxt,1-nend
+        if head is None:continue
+        chain=[head];points=list(elements[head].points)
+        if free==1:points.reverse()
+        current,out=head,1-free
+        while(current,out)in link:
+            nxt,nend=link[(current,out)]
+            chain.append(nxt);more=list(elements[nxt].points)
+            if nend==1:more.reverse()
+            points+=more[1:];current,out=nxt,1-nend
+        if len(chain)<2 or len(points)<STITCH_MIN_POINTS or len(points)>CIRCLE['maximum_samples']:continue
+        turns=[]
+        for a,b,c in zip(points,points[1:],points[2:]):
+            u,v=np.array(b)-a,np.array(c)-b
+            if np.hypot(*u)<1e-9 or np.hypot(*v)<1e-9:continue
+            turns.append(math.degrees(math.atan2(float(u[0]*v[1]-u[1]*v[0]),float(u@v))))
+        if abs(sum(turns))<STITCH_MIN_TOTAL_TURN_DEG:continue
+        head=elements[chain[0]]
+        replacement[min(chain)]=Element(head.source_path,head.part,points,False,None,tuple((elements[k].key,elements[k].points)for k in chain))
+        consumed.update(chain)
+    output=[]
+    for i,e in enumerate(elements):
+        if i in replacement:output.append(replacement[i])
+        elif i not in consumed:output.append(e)
+    return output
+
+
+def extract_elements(page,drawings,crop,scale,profile=None):
+    """Black stroke subpaths of the plan view. The pen limit and fragment stitching come from the sheet's material profile."""
     from pdf_graphics_state import clip_strokes
+    from material_profiles import door_settings
+    pen_limit,stitch,grid_tolerance=door_settings(profile)
     elements=[]
     for source_id,d in enumerate(drawings):
-        if d['type'] not in ('s','fs') or not isgray(d.get('color'),0) or (d.get('width') or 0)>.4:
+        if d['type'] not in ('s','fs') or not isgray(d.get('color'),0) or (d.get('width') or 0)>pen_limit:
             continue
         if not overlaps(crop,fitz.Rect(d['rect'])*page.rotation_matrix):
             continue
@@ -233,7 +351,24 @@ def extract_elements(page,drawings,crop,scale):
                 if not all(crop.x0<=x<=crop.x1 and crop.y0<=y<=crop.y1 for x,y in row['points']):continue
                 output=points if row.get('source_clip_evidence')is None else[(x*scale,-y*scale)for x,y in row['points']]
                 elements.append(Element(source_id,row['part'],output,row['closed'],row.get('source_clip_evidence')))
+    if stitch:elements=stitch_curves(elements,scale)
+    if grid_tolerance:mark_grid(elements,scale)
     return elements
+
+
+# Largest vertex grid step (PDF points) looked for: the sheet "Остров 14" exports door arcs on a 0.12 pt grid.
+GRID_QUANTUM_MAX_PT=.25
+
+
+def mark_grid(elements,scale):
+    """Record the vertex grid step (mm) of every element that can be a swing arc, for the circle residual allowance."""
+    from quantized_door_arcs import grid_quantum
+    for element in elements:
+        if element.closed or not 6<=len(element.points)<=200:continue
+        width,height=np.ptp(np.array(element.points),axis=0)
+        if math.hypot(width,height)<CIRCLE['radius_min_mm']*.8 or max(width,height)>CIRCLE['radius_max_mm']*1.6:continue
+        found=grid_quantum(element,scale,GRID_QUANTUM_MAX_PT)
+        if found:element.grid_quantum_mm=found[0]*scale
 
 
 def detect(elements, *, circle_template=None, id_start=1,linear_leaf_hosts=None):
