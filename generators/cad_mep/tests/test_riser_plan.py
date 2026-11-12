@@ -277,14 +277,29 @@ def _air(system: str, mark: str, **extra: object) -> JsonObj:
 
 
 def _valves(built: Built) -> list[float]:
-    """Высоты отметок клапанов над чистым полом: круги M-NODE на высотах клапанов."""
+    """Высоты отметок клапанов над чистым полом: круги M-NODE на высотах клапанов.
+
+    НО-клапан стоит на оси воздуховода (2850), где есть и решётки: он — круг у стояка M-RISER.
+    """
     doc = readfile(str(built.dir / "mep_routes.dxf"))
-    zs = [
-        round(float(e.dxf.center[2]) - FLOOR_MM)
-        for e in doc.modelspace()
-        if isinstance(e, Circle) and e.dxf.layer == "M-NODE"
+    circles = [e for e in doc.modelspace() if isinstance(e, Circle)]
+    risers = [
+        (float(e.dxf.center[0]), float(e.dxf.center[1]))
+        for e in circles
+        if e.dxf.layer == "M-RISER"
     ]
-    return sorted(z for z in zs if z in (700, 2500, 2600, 2700))
+    out: list[float] = []
+    for e in circles:
+        if e.dxf.layer != "M-NODE":
+            continue
+        z = round(float(e.dxf.center[2]) - FLOOR_MM)
+        at_riser = any(
+            abs(float(e.dxf.center[0]) - x) < 1 and abs(float(e.dxf.center[1]) - y) < 1
+            for x, y in risers
+        )
+        if z in (700, 2500, 2700) or (z == 2850 and at_riser):
+            out.append(z)
+    return sorted(out)
 
 
 def _shaft_of(built: Built, mark: str) -> list[str]:
@@ -325,7 +340,7 @@ def test_valve_heights_per_system(tmp_path: Path) -> None:
         _air("PMOP", "ПМ-1", valve="NO"),  # НО-отметка только у VZH, MO, VMOP
     ]
     built = _build(tmp_path, rows, floor)
-    assert _valves(built) == [700, 2500, 2600, 2700, 2700]  # v12: ДУ — ещё и узел патрубка
+    assert _valves(built) == [700, 2500, 2700, 2700, 2850]  # v12: ДУ — ещё и узел патрубка
 
 
 def test_dp_goes_to_pd_shaft_else_to_ov(tmp_path: Path) -> None:
@@ -355,7 +370,7 @@ def test_count_takes_next_free_shafts(tmp_path: Path) -> None:
     built = _build(tmp_path / "a", [*BASE, _air("VZH", "ВЗ-1", count=2, valve="NO")])
     ov = sorted(i for i, s in built.shafts().items() if s["systems"] == ["ОВ"])
     assert len(ov) == 2 and sorted(_shaft_of(built, "ВЗ-1")) == ov
-    assert _valves(built) == [2600, 2600]
+    assert _valves(built) == [2850, 2850]
     over = _build(tmp_path / "b", [*BASE, _air("VZH", "ВЗ-1", count=3)])
     assert len(_shaft_of(over, "ВЗ-1")) == 2
     (note,) = over.issues("riser_shaft_missing")

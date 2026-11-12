@@ -9,7 +9,7 @@ import pytest
 
 from cad_mep.result import NodeMark
 from tests.test_generator import ELEVATION, SLAB_BOTTOM, TIER2
-from tests.test_vent_smoke import Built, _build
+from tests.test_vent_smoke import REGISTRY, Built, _build
 
 VENT_AXIS_Z = ELEVATION + SLAB_BOTTOM - 150  # низ плиты минус vent_axis_below_slab_mm
 
@@ -104,3 +104,12 @@ def test_dp_horizontals_on_duct_axis_valve_stays(
     assert not [
         n for n in b.res.nodes if n.kind == "grille" and n.system == "smoke" and n.z == valve_z
     ]
+
+
+# ---------- 4. клапан НО на оси сборного воздуховода
+def test_no_valve_on_duct_axis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{**r, "valve": "NO"} if r["system"] in ("VZH", "MO") else r for r in REGISTRY]
+    b = _build(tmp_path, monkeypatch, rows=rows, hall=True)
+    nos = [n for n in b.res.nodes if n.kind == "valve_no"]
+    assert nos and {n.z for n in nos} == {VENT_AXIS_Z}
+    assert "NO" not in b.pl.p.num_map("valve_z_mm")

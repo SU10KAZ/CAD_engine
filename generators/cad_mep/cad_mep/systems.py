@@ -63,7 +63,7 @@ class Planner:
         # место стояка по умолчанию называется слоем; в реестре — слой и номер записи
         self.slot_layer: dict[tuple[str, str], str] = {}
         self.slot_tag: dict[tuple[str, str], RiserEntry] = {}
-        # клапан у стояка: (шахта, место) -> (вид отметки, ключ высоты в valve_z_mm)
+        # клапан у стояка: (шахта, место) -> (вид отметки, ключ высоты в valve_z_mm; у НО — «NO»)
         self.slot_valve: dict[tuple[str, str], tuple[str, str]] = {}
         self._leadins: list[tuple[Line3D, str, str]] = []
         self.cabinet_shaft: dict[str, Shaft] = {}  # секция -> шахта ВК этажного шкафа
@@ -417,7 +417,12 @@ class Planner:
                 valve = self.slot_valve.get((sid, key))
                 if valve is not None:
                     kind, z_key = valve
-                    z_mm = self.zf + self.p.num_map("valve_z_mm")[z_key]
+                    # НО — на оси сборного воздуховода; НЗ — по valve_z_mm от чистого пола
+                    z_mm = (
+                        self.z_vent
+                        if kind == "valve_no"
+                        else self.zf + self.p.num_map("valve_z_mm")[z_key]
+                    )
                     self.res.nodes.append(
                         NodeMark("M-NODE", kind, (x, y), z_mm, None, SYSTEM_OF_LAYER.get(lay))
                     )

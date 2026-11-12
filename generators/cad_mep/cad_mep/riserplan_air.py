@@ -68,7 +68,7 @@ def valve_kind(e: RiserEntry) -> str | None:
 
 
 def valve_z_key(e: RiserEntry, kind: str) -> str:
-    """Ключ параметра valve_z_mm: система для НЗ, «NO» для НО."""
+    """Ключ параметра valve_z_mm — система для НЗ; для НО отметка — ось воздуховода, метка «NO»."""
     return e.system if kind == "valve_nz" else "NO"
 
 
