@@ -134,8 +134,8 @@ def _serves(pl: Planner) -> dict[str, re.Pattern[str]]:
     return out
 
 
-def _target_nodes(pl: Planner, regex: re.Pattern[str]) -> list[int]:
-    comps = {
+def _target_comps(pl: Planner, regex: re.Pattern[str]) -> set[int]:
+    return {
         cid
         for cid, comp in pl.m.comps.items()
         if any(
@@ -143,6 +143,10 @@ def _target_nodes(pl: Planner, regex: re.Pattern[str]) -> list[int]:
             for rl in comp.room_labels
         )
     }
+
+
+def _target_nodes(pl: Planner, regex: re.Pattern[str]) -> list[int]:
+    comps = _target_comps(pl, regex)
     if not comps:
         return []
     return np.nonzero(np.isin(pl.node_comp, list(comps)))[0].tolist()
@@ -152,7 +156,9 @@ def _dp(pl: Planner) -> None:
     serves = _serves(pl)
     z = pl.zf + pl.p.num_map("valve_z_mm")["DP"]
     stub = pl.p.num("smoke_dp_max_stub_mm")
+    single = pl.p.num("smoke_dp_single_room_max_stub_mm")
     sizeless = False
+    long_stubs: list[str] = []
     for slot in active_slots(pl, "DP"):
         e = slot.entry
         regex = serves.get(e.serves or "")
@@ -160,14 +166,19 @@ def _dp(pl: Planner) -> None:
             continue
         node = pl.shaft_node(slot.shaft)
         path = _path_to(pl, node, regex)
-        if node is None or not path or pl.path_len_mm(path) > stub:
+        # единственное помещение типа на этаже — берётся оно, с большим пределом пути до границы
+        limit = single if len(_target_comps(pl, regex)) == 1 else stub
+        length = pl.path_len_mm(path) if path else 0.0
+        if node is None or not path or length > limit:
             pl.issue(
                 "smoke_dp_target_not_found",
                 f"ДП {e.mark}: обслуживаемое помещение ({e.serves}) в пределах "
-                f"{stub / 1000:.1f} м от шахты {slot.shaft.id} не найдено — "
+                f"{limit / 1000:.1f} м по пути от шахты {slot.shaft.id} не найдено — "
                 "горизонталь не построена",
             )
             continue
+        if length > stub:
+            long_stubs.append(f"{e.mark} {length / 1000:.1f} м")
         size = size_of(e)
         sizeless = sizeless or size is None
         _stub(pl, slot, z, node, size)
@@ -176,6 +187,13 @@ def _dp(pl: Planner) -> None:
             for ch in tree_chains(pl.rg, [path], pl.simplify):
                 pl.res.lines.append(_route(ch, z, size))
         pl.res.nodes.append(NodeMark("M-NODE", "grille", pl.node_xy(end), z, None, "smoke"))
+    if long_stubs:
+        pl.issue(
+            "smoke_dp_stub_long",
+            f"справка: ДП: путь от шахты до единственного помещения типа длиннее "
+            f"{stub / 1000:.1f} м ({', '.join(long_stubs)}) — подпор подводится по коридору, "
+            "проверить трассу",
+        )
     if sizeless:
         pl.issue(
             "smoke_dp_section_unknown",

@@ -27,6 +27,8 @@ SECTION_MIN, SECTION_MAX = 50, 3000
 D_MIN, D_MAX = 50, 2000
 FLOOR_MIN, FLOOR_MAX = -10, 200
 EI_MAX = 16
+APT_POS_MIN, APT_POS_MAX = 1, 99
+APT_POS_COUNT_MAX = 40
 SHAFT_ID_RE = re.compile(r"^S\d{2,3}$")
 
 JsonObj = dict[str, object]
@@ -49,6 +51,8 @@ class RiserEntry:
     serves: str | None = None
     valve: str | None = None  # none | NO | NZ
     ei: str | None = None
+    # номера квартир этажа, которые обслуживает система (VZH, MO); нет — примечание, иначе путь
+    apt_positions: tuple[int, ...] | None = None
 
     def to_json(self) -> JsonObj:
         out: JsonObj = {
@@ -74,6 +78,8 @@ class RiserEntry:
             out["valve"] = self.valve
         if self.ei is not None:
             out["ei"] = self.ei
+        if self.apt_positions is not None:
+            out["apt_positions"] = list(self.apt_positions)
         return out
 
     def label(self) -> str:
@@ -117,6 +123,26 @@ def _int_pair(row: JsonObj, key: str, lo: int, hi: int, where: str) -> tuple[int
     ):
         raise _fail(f"{where}: {key} — два целых {lo}…{hi}")
     return (int(value[0]), int(value[1]))
+
+
+def _int_list(row: JsonObj, key: str, where: str) -> tuple[int, ...] | None:
+    value = row.get(key)
+    if value is None:
+        return None
+    if (
+        not isinstance(value, list)
+        or not value
+        or len(value) > APT_POS_COUNT_MAX
+        or any(
+            isinstance(v, bool) or not isinstance(v, int) or not APT_POS_MIN <= v <= APT_POS_MAX
+            for v in value
+        )
+    ):
+        raise _fail(
+            f"{where}: {key} — непустой список целых {APT_POS_MIN}…{APT_POS_MAX}, "
+            f"не больше {APT_POS_COUNT_MAX}"
+        )
+    return tuple(sorted({int(v) for v in value}))
 
 
 def _enum_field(row: JsonObj, key: str, allowed: tuple[str, ...], where: str) -> str | None:
@@ -178,6 +204,7 @@ def _entry(raw: object, index: int) -> RiserEntry:
         _enum_field(row, "serves", SERVES, where),
         _enum_field(row, "valve", VALVES, where),
         ei,
+        _int_list(row, "apt_positions", where),
     )
 
 

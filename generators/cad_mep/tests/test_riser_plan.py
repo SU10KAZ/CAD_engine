@@ -260,7 +260,9 @@ def test_missing_shafts_are_reported(tmp_path: Path) -> None:
     missing = built.issues("riser_shaft_missing")
     assert len(missing) == len(FULL)
     assert all(not m.startswith("справка") for m in missing)
-    assert all(not built.marks(sid) for sid in built.shafts())
+    # стояки К1 с автоматической маркой «Ст К1-…» (шахта ВК в квартире) — не из реестра
+    for sid in built.shafts():
+        assert not [m for m in built.marks(sid) if not m.startswith("Ст К1-")]
     assert built.by_layer("M-VK-V1")["polylines"] == 0
     assert built.by_layer("M-PT-VPV")["polylines"] == 0
 

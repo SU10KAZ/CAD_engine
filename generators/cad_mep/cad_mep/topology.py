@@ -22,6 +22,7 @@ class _Line:
     layer: str
     pts: list[Pt]
     geom: LineString
+    net: str | None = None
 
     @property
     def ends(self) -> list[Pt]:
@@ -48,7 +49,7 @@ def _collect(res: Result) -> tuple[list[_Line], dict[str, list[Pt]]]:
         if ln.kind == "riser":
             risers.setdefault(ln.layer, []).extend(pts[:1])
         elif len(pts) >= 2:
-            lines.append(_Line(ln.layer, pts, LineString(pts)))
+            lines.append(_Line(ln.layer, pts, LineString(pts), ln.net))
     return lines, risers
 
 
@@ -64,7 +65,10 @@ def _is_crossing(a: _Line, b: _Line, p: Pt, tol: float) -> bool:
 
 
 def _crossings(lines: list[_Line], tol: float) -> tuple[dict[str, list[Pt]], dict[str, int]]:
-    """Пересечения по отрезкам: точки внутри слоя и число пар слоёв по системам."""
+    """Пересечения по отрезкам: точки внутри слоя и число пар слоёв по системам.
+
+    Линии одного слоя из разных сетей (Line3D.net) — пересечение разных систем: в итог по системе.
+    """
     segs: list[tuple[int, LineString]] = []
     for i, ln in enumerate(lines):
         segs += [(i, LineString([a, b])) for a, b in zip(ln.pts, ln.pts[1:], strict=False)]
@@ -88,7 +92,7 @@ def _crossings(lines: list[_Line], tol: float) -> tuple[dict[str, list[Pt]], dic
         if key in found or not _is_crossing(a, b, p, tol):
             continue
         found.add(key)
-        if a.layer == b.layer:
+        if a.layer == b.layer and (a.net is None or b.net is None or a.net == b.net):
             same.setdefault(a.layer, []).append(p)
         elif SYSTEM_OF_LAYER[a.layer] == SYSTEM_OF_LAYER[b.layer]:
             system = SYSTEM_OF_LAYER[a.layer]

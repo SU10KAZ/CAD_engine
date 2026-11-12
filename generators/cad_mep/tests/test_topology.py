@@ -149,3 +149,20 @@ def test_vertical_drop_duplicates_are_collapsed() -> None:
     )
     info = _layer(res, "M-VK-V1")
     assert info["lines"] == 1 and info["length_m"] == 1.0
+
+
+def test_crossing_of_different_nets_on_one_layer_is_not_self_crossing() -> None:
+    def net_line(pts: Pts, net: str | None) -> Line3D:
+        ln = _line("M-OV-VZH", pts)
+        ln.net = net
+        return ln
+
+    cross = [[(0, 500), (2000, 500)], [(1000, 0), (1000, 1000)]]
+    own = Result(lines=[net_line(cross[0], "a"), net_line(cross[1], "a")])
+    assert _layer(own, "M-OV-VZH")["same_layer_crossings"] == 1
+    none = Result(lines=[net_line(cross[0], None), net_line(cross[1], "b")])
+    assert _layer(none, "M-OV-VZH")["same_layer_crossings"] == 1
+    other = Result(lines=[net_line(cross[0], "a"), net_line(cross[1], "b")])
+    assert _layer(other, "M-OV-VZH")["same_layer_crossings"] == 0
+    systems = cast(dict[str, dict[str, int]], route_topology(other, PARAMS)["systems"])
+    assert systems["vent"]["cross_layer_crossings"] == 1

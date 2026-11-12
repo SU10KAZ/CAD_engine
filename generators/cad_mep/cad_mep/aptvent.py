@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from cad_mep import aptpos
 from cad_mep.result import Line3D, NodeMark, Pt
 from cad_mep.risers import RiserEntry
 from cad_mep.rooms import Apartment, Shaft
@@ -130,14 +131,18 @@ def _rooms(
 
 
 def _pick(
-    pl: Planner, slots: list[Slot], targets: dict[int, int]
+    pl: Planner,
+    slots: list[Slot],
+    targets: dict[int, int],
+    allowed: dict[int, list[Slot]] | None = None,
 ) -> tuple[dict[int, Slot], dict[int, list[int]]]:
     """Квартира -> стояк: ближайшая по пути коридора шахта, внутри шахты — наименее загруженный.
 
-    Возвращает выбор и путь от шахты до МОП-стороны двери каждой квартиры (узлы сетки).
+    allowed — квартира -> стояки, названные для неё в реестре (aptpos); квартира вне словаря
+    выбирает среди всех стояков. Возвращает выбор и путь от шахты до МОП-стороны двери каждой
+    квартиры (узлы сетки).
     """
-    rg = pl.rg
-    by_node: dict[int, list[Slot]] = {}
+    nodes: dict[tuple[str, str], int] = {}
     for s in slots:
         n = pl.shaft_node(s.shaft)
         if n is None:
@@ -147,14 +152,39 @@ def _pick(
                 "горизонталь не построена",
             )
             continue
-        by_node.setdefault(n, []).append(s)
+        nodes[(s.shaft.id, s.key)] = n
+    groups: dict[tuple[tuple[str, str], ...], tuple[list[Slot], dict[int, int]]] = {}
+    for ai, node in targets.items():
+        group = [s for s in (allowed or {}).get(ai, slots) if (s.shaft.id, s.key) in nodes]
+        key = tuple((s.shaft.id, s.key) for s in group)
+        groups.setdefault(key, (group, {}))[1][ai] = node
+    load: dict[tuple[str, str], int] = {}
+    pick: dict[int, Slot] = {}
+    paths: dict[int, list[int]] = {}
+    for group, part in groups.values():
+        got, way = _pick_among(pl, group, nodes, part, load)
+        pick.update(got)
+        paths.update(way)
+    return pick, paths
+
+
+def _pick_among(
+    pl: Planner,
+    slots: list[Slot],
+    nodes: dict[tuple[str, str], int],
+    targets: dict[int, int],
+    load: dict[tuple[str, str], int],
+) -> tuple[dict[int, Slot], dict[int, list[int]]]:
+    rg = pl.rg
+    by_node: dict[int, list[Slot]] = {}
+    for s in slots:
+        by_node.setdefault(nodes[(s.shaft.id, s.key)], []).append(s)
     if not by_node or not targets:
         return {}, {}
     closed = dict.fromkeys(
         np.nonzero((pl.node_comp > 0) & ~pl.node_mop)[0].tolist(), math.inf
     )  # путь — по коридору, не через квартиры
     forest = spt(rg, list(by_node), set(targets.values()), extra=closed)
-    load: dict[tuple[str, str], int] = {}
     pick: dict[int, Slot] = {}
     paths: dict[int, list[int]] = {}
     for ai in sorted(targets):
@@ -172,6 +202,39 @@ def _lead(pl: Planner, slot: Slot, z: float, node: int) -> None:
     """Подводка от стояка до узла коридора; сечение — только на этом участке."""
     pl.leadin(slot.shaft, LAYER[slot.entry.system], z, node, slot.key)
     pl.res.lines[-1].size = size_of(slot.entry)
+
+
+def grow_tree(pl: Planner, root: int, goals: list[int]) -> list[list[int]]:
+    """Пути от корня до целей по коридору; дерево растёт: каждая цель — к ближайшему узлу дерева.
+
+    Раздельные кратчайшие пути от корня к каждой цели идут соседними рядами сетки (параллельные
+    линии через один шаг сетки), поэтому следующая цель подключается к уже построенному дереву.
+    Цели берутся по возрастанию цены пути от корня и остаются листьями дерева: путь к другой
+    цели через дверной узел не идёт.
+    """
+    closed = dict.fromkeys(
+        np.nonzero((pl.node_comp > 0) & ~pl.node_mop)[0].tolist(), math.inf
+    )  # путь — по коридору, не через квартиры
+    first = spt(pl.rg, [root], set(goals), extra=closed)
+    parent: dict[int, int | None] = {root: None}
+    leaves = set(goals)
+    out: list[list[int]] = []
+    for goal in sorted(set(goals), key=lambda g: (first[g], g)):
+        if goal not in parent:
+            shut = {**closed, **dict.fromkeys(set(goals) - {goal}, math.inf)}  # цели — листья
+            src = [n for n in parent if n == root or n not in leaves]
+            tail = node_path(spt(pl.rg, src, {goal}, extra=shut), goal)
+            if not tail:
+                continue
+            for a, b in zip(tail, tail[1:], strict=False):
+                parent.setdefault(b, a)
+        chain: list[int] = []
+        cur: int | None = goal
+        while cur is not None:
+            chain.append(cur)
+            cur = parent[cur]
+        out.append(chain[::-1])
+    return out
 
 
 def as_tree(paths: list[list[int]]) -> list[list[int]]:
@@ -206,23 +269,46 @@ def as_tree(paths: list[list[int]]) -> list[list[int]]:
     return out
 
 
+def _net_of(slot: Slot) -> str:
+    return f"{slot.shaft.id}|{slot.key}"
+
+
 def _lane_offset(
-    pl: Planner, layer: str, chains: list[list[Pt]], root: Pt, fixed: list[list[Pt]]
+    pl: Planner,
+    layer: str,
+    chains: list[list[Pt]],
+    root: Pt,
+    hard: list[list[Pt]],
+    soft: list[list[Pt]],
 ) -> float:
-    """Смещение полосы коридорного дерева: по умолчанию слоя; даёт новые пересечения линий слоя —
-    следующее из vent_lane_try_mult (кратно умолчанию), без новых пересечений; иначе умолчание."""
+    """Смещение полосы коридорного дерева.
+
+    hard — линии своей сети: новых пересечений с ними быть не должно; soft — линии других систем
+    слоя: пересечения с ними неизбежны (разные системы в одном коридоре), берётся смещение с
+    наименьшим их числом. Пробуются смещение слоя и vent_lane_try_mult (кратно ему); без новых
+    пересечений со своей сетью нет ни одного — остаётся смещение слоя с замечанием.
+    """
     base = pl.offsets.get(layer, 0.0)
     tol = pl.p.num("topo_end_tol_mm")
-    was = crossing_count(fixed, tol)
+    was_hard = crossing_count(hard, tol)
+    was_soft = crossing_count(soft, tol)
+    best: tuple[int, float] | None = None
     for mult in (1.0, *pl.p.nums("vent_lane_try_mult")):
         off = base * mult
         shifted = offset_tree(chains, root, off, False)
-        if crossing_count(fixed + shifted, tol) <= was:
-            return off
+        if crossing_count(hard + shifted, tol) > was_hard:
+            continue
+        other = crossing_count(soft + shifted, tol) - was_soft if soft else 0
+        if best is None or other < best[0]:
+            best = (other, off)
+        if other == 0:
+            break
+    if best is not None:
+        return best[1]
     pl.issue(
         "vent_lane_crossing",
-        f"{layer}: полоса коридорного дерева пересекает линии слоя при всех пробных смещениях, "
-        "оставлено смещение слоя",
+        f"{layer}: полоса коридорного дерева пересекает линии своей сети при всех пробных "
+        "смещениях, оставлено смещение слоя",
     )
     return base
 
@@ -273,7 +359,17 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
                 )
         if paths:
             inner[ap.idx] = (reached, paths)
-    pick, corridor = _pick(pl, slots, {a: pl.entry[a][2] for a in inner})
+    allowed, outside = aptpos.allowed_slots(pl, system, slots, [pl.m.apts[a] for a in inner])
+    pick, corridor = _pick(pl, slots, {a: pl.entry[a][2] for a in inner}, allowed)
+    for ai in outside:
+        if ai in pick:
+            ap = pl.m.apts[ai]
+            pl.issue(
+                aptpos.NOT_IN_REGISTRY,
+                f"{ap.number}: {system} — квартира не названа в таблице систем реестра, "
+                f"назначена ближайшей {pick[ai].entry.mark}, вопрос к документации",
+                ap,
+            )
     for ai in inner:
         if ai not in pick:
             ap = pl.m.apts[ai]
@@ -285,20 +381,27 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
     by_slot: dict[tuple[str, str], list[int]] = {}
     for ai, slot in pick.items():
         by_slot.setdefault((slot.shaft.id, slot.key), []).append(ai)
-    fixed: list[list[Pt]] = [
-        [(x, y) for x, y, _ in ln.pts] for ln in pl.res.lines if ln.layer == layer
+    fixed: list[tuple[str | None, list[Pt]]] = [
+        (ln.net, [(x, y) for x, y, _ in ln.pts]) for ln in pl.res.lines if ln.layer == layer
     ]
     for ai in sorted(pick):  # линии внутри квартир строятся ниже, но пересекать их нельзя
-        fixed += tree_chains(rg, inner[ai][1], pl.simplify)
+        net = _net_of(pick[ai])
+        fixed += [(net, ch) for ch in tree_chains(rg, inner[ai][1], pl.simplify)]
     for slot in slots:
         apt_ids = sorted(by_slot.get((slot.shaft.id, slot.key), []))
         if not apt_ids:
             continue
+        net = _net_of(slot)
         n0 = corridor[apt_ids[0]][0]
+        lead_from = len(pl.res.lines)
         _lead(pl, slot, z, n0)
-        chains = tree_chains(rg, as_tree([corridor[a] for a in apt_ids]), pl.simplify)
+        chains = tree_chains(
+            rg, grow_tree(pl, n0, [corridor[a][-1] for a in apt_ids]), pl.simplify
+        )
         root = pl.node_xy(n0)
-        off = _lane_offset(pl, layer, chains, root, fixed)
+        hard = [c for n, c in fixed if n is None or n == net]
+        soft = [c for n, c in fixed if n is not None and n != net]
+        off = _lane_offset(pl, layer, chains, root, hard, soft)
         base = pl.offsets.get(layer, 0.0)
         pl.offsets[layer] = off  # add_chains берёт смещение слоя из planner
         try:
@@ -306,12 +409,16 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
             pl.add_chains(layer, chains, z, None, root)
         finally:
             pl.offsets[layer] = base
-        fixed += [[(x, y) for x, y, _ in ln.pts] for ln in pl.res.lines[first:]]
+        for ln in pl.res.lines[lead_from:]:
+            ln.net = net
+        fixed += [(net, [(x, y) for x, y, _ in ln.pts]) for ln in pl.res.lines[first:]]
     for ai in sorted(pick):
         ap, slot = pl.m.apts[ai], pick[ai]
         reached, paths = inner[ai]
         for ch in tree_chains(rg, paths, pl.simplify):
-            pl.res.lines.append(Line3D(layer, [(x, y, z) for x, y in ch], ai, "route"))
+            pl.res.lines.append(
+                Line3D(layer, [(x, y, z) for x, y in ch], ai, "route", net=_net_of(slot))
+            )
         for g in reached:
             pl.res.nodes.append(
                 NodeMark("M-NODE", "grille", pl.node_xy(g.node), z, ai, "vent", room=g.room_id)
@@ -322,7 +429,7 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
             "rooms": [g.room_id for g in reached],
         }
         conflict.setdefault(ai, set()).add(slot.entry.mark)
-    if system == "VZH" and len(slots) > 1:
+    if system == "VZH" and len(slots) > 1 and allowed is None:
         rows = ", ".join(
             f"{pl.m.apts[a].number} → {pick[a].entry.mark}"
             for a in sorted(pick, key=lambda a: pl.m.apts[a].number)

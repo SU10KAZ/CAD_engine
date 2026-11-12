@@ -402,9 +402,11 @@ class Planner:
         aptvent.route(self)
         smoke.route(self)
         aircond.run(self)
-        # канализация К1 из реестра заменяет автоматическую по подписям ВК
-        if self.registry is None or not any(e.system == "K1" for e in self.registry):
+        # К1 из реестра заменяет автоматическую; реестр без К1 — стояки в шахтах ВК квартир
+        if self.registry is None:
             self.sewer()
+        elif not any(e.system == "K1" for e in self.registry):
+            aptsewer.place_risers(self)
         self.finalize_risers()
         aptsewer.route(self)  # К1 в квартирах: позиции стояков известны после finalize_risers
         return self.res
