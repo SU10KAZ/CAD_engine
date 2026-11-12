@@ -4,14 +4,17 @@
 отметки клапанов на M-NODE; горизонтальных трасс этих систем здесь нет.
 
 Шахта: явный shaft_id, иначе автовыбор по классу подписи шахты АР (ОВ, ДУ, КДУ, ПД, ВК в МОП).
-Из подходящих берётся первая по номеру, ещё не занятая стояком той же системы и марки; не нашлось —
-замечание riser_shaft_missing, стояк не ставится.
+Стояки ставятся по одному: из шахт, ещё не занятых стояком той же системы и марки, берётся наименее
+загруженная (число мест стояков в шахте, затем номер) — сначала свободные, потом по кругу. К2 и К4
+обходят шахты со стояком воды, пока есть ВК-шахты без воды. Не нашлось — замечание
+riser_shaft_missing, стояк не ставится.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from cad_mep.riserplan import WATER_LAYER
 from cad_mep.risers import RiserEntry
 from cad_mep.rooms import Shaft
 
@@ -33,6 +36,7 @@ LAYER = {
     "K4": "M-VK-K4",
     "DRK": "M-KV-DR",
 }
+AVOID_WATER = ("K2", "K4")  # канализационные стояки без нужды не делят шахту с водой
 # система реестра -> классы подписи шахты по порядку предпочтения; пусто — только по shaft_id
 AUTO_CLASSES: dict[str, tuple[str, ...]] = {
     "VZH": ("ОВ",),
@@ -100,6 +104,21 @@ def _slot(layer: str, idx: int, k: int) -> str:
     return f"{layer}|{idx}.{k}"
 
 
+def _has_water(pl: Planner, sh: Shaft) -> bool:
+    water = set(WATER_LAYER.values())
+    return any(pl.slot_layer.get((sh.id, key)) in water for key in pl.riser_x.get(sh.id, {}))
+
+
+def _least_loaded(pl: Planner, e: RiserEntry, candidates: list[Shaft]) -> Shaft:
+    """Наименее загруженная шахта; К2 и К4 — сначала шахты без стояка воды."""
+
+    def key(sh: Shaft) -> tuple[int, int, tuple[int, str]]:
+        water = int(_has_water(pl, sh)) if e.system in AVOID_WATER else 0
+        return (water, len(pl.riser_x.get(sh.id, {})), _number(sh.id))
+
+    return min(candidates, key=key)
+
+
 def place_extra(pl: Planner, reg: list[RiserEntry]) -> None:
     """Вертикали стояков систем LAYER по реестру; отметки клапанов запоминает планировщик."""
     by_id = {s.id: s for s in pl.m.shafts}
@@ -110,27 +129,29 @@ def place_extra(pl: Planner, reg: list[RiserEntry]) -> None:
         layer = LAYER[e.system]
         taken = busy.setdefault((e.system, e.mark), set())
         explicit = _explicit(pl, e, by_id)
-        targets: list[Shaft] = []
-        if explicit is not None:
-            targets = [explicit] * e.count  # как у воды и пожаротушения: все стояки записи — в ней
-        else:
-            pool = _auto_pool(pl, e.system)
-            free = [s for s in pool if s.id not in taken]
-            targets = free[: e.count]
-            if len(targets) < e.count:
-                pl.issue(
-                    "riser_shaft_missing",
-                    f"стояк {e.mark} ({e.system}): "
-                    + _missing_reason(e, len(targets))
-                    + " — стояк не нарисован",
-                )
-        for k, sh in enumerate(targets):
+        placed = 0
+        for k in range(e.count):
+            if explicit is not None:
+                sh = explicit  # как у воды и пожаротушения: все стояки записи — в ней
+            else:
+                candidates = [s for s in _auto_pool(pl, e.system) if s.id not in taken]
+                if not candidates:
+                    break
+                sh = _least_loaded(pl, e, candidates)
             taken.add(sh.id)
             slot = _slot(layer, i, k)
             pl.riser(sh, layer, e, slot)
+            placed += 1
             kind = valve_kind(e)
             if kind is not None:
                 pl.slot_valve[(sh.id, slot)] = (kind, valve_z_key(e, kind))
+        if placed < e.count:
+            pl.issue(
+                "riser_shaft_missing",
+                f"стояк {e.mark} ({e.system}): "
+                + _missing_reason(e, placed)
+                + " — стояк не нарисован",
+            )
 
 
 def _missing_reason(e: RiserEntry, placed: int) -> str:

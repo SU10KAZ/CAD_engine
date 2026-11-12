@@ -135,7 +135,7 @@ def two_vk(tmp_path_factory: pytest.TempPathFactory) -> Built:
 def test_provenance_and_registry_in_candidate(full: Built) -> None:
     prov = _dict(full.data["provenance"])
     assert full.reg_path is not None
-    assert prov["generator_version"] == "cad_mep.v10"
+    assert prov["generator_version"] == "cad_mep.v11"
     assert prov["risers_sha256"] == hashlib.sha256(full.reg_path.read_bytes()).hexdigest()
     assert full.data["risers_registry"] == {"schema": "cad_risers.v1", "risers": FULL}
     assert full.issues("risers_registry_missing") == []
@@ -265,7 +265,7 @@ def test_missing_shafts_are_reported(tmp_path: Path) -> None:
     assert built.by_layer("M-PT-VPV")["polylines"] == 0
 
 
-# ---------- остальные системы реестра: вентиляция, дымоудаление, подпор, канализация (cad_mep.v10)
+# ---------- остальные системы реестра: вентиляция, дымоудаление, подпор, канализация (cad_mep.v11)
 BASE = [_row("V1", "В1.1.1"), _row("T3", "Т3.1.1")]
 FLOOR_MM = 47600  # отметка этажа в синтетическом листе
 
@@ -357,10 +357,8 @@ def test_count_takes_next_free_shafts(tmp_path: Path) -> None:
     assert len(_shaft_of(over, "ВЗ-1")) == 2
     (note,) = over.issues("riser_shaft_missing")
     assert "ВЗ-1" in note and "2 из 3" in note
-    # другая марка той же системы может занять уже использованные шахты
-    two = _build(tmp_path / "c", [*BASE, _air("VZH", "ВЗ-1"), _air("VZH", "ВЗ-2")])
-    assert _shaft_of(two, "ВЗ-1") == _shaft_of(two, "ВЗ-2")
-    assert two.issues("riser_shaft_missing") == []
+    # стояки одной марки не делят шахту (замечание про нехватку шахт уже проверено выше)
+    assert len(set(_shaft_of(over, "ВЗ-1"))) == 2
 
 
 def test_explicit_shaft_class_mismatch_and_invalid(tmp_path: Path) -> None:
@@ -406,3 +404,53 @@ def test_registry_k1_replaces_automatic_sewer(tmp_path: Path) -> None:
     assert reg.shafts()[mop_shaft]["systems"] == ["ВК"]
     assert _shaft_of(reg, "К1-1") == [mop_shaft]
     assert reg.by_layer("M-VK-K1")["polylines"] == 1
+
+
+# ---------- автовыбор шахты: наименее загруженная, K2/K4 в обход воды (cad_mep.v11)
+def _ov_ids(built: Built) -> list[str]:
+    return sorted(i for i, s in built.shafts().items() if s["systems"] == ["ОВ"])
+
+
+def test_marks_of_same_class_go_to_different_shafts(tmp_path: Path) -> None:
+    built = _build(tmp_path, [*BASE, _air("VZH", "ВЗ-1"), _air("VZH", "ВЗ-2")])
+    ov = _ov_ids(built)
+    assert len(ov) == 2
+    assert _shaft_of(built, "ВЗ-1") == [ov[0]] and _shaft_of(built, "ВЗ-2") == [ov[1]]
+    assert built.issues("riser_shaft_missing") == []
+
+
+def test_third_mark_goes_to_least_loaded_shaft(tmp_path: Path) -> None:
+    rows = [*BASE, *(_air("VZH", f"ВЗ-{n}") for n in (1, 2, 3)), _air("MO", "МО-1")]
+    built = _build(tmp_path, rows)
+    ov = _ov_ids(built)
+    assert [_shaft_of(built, f"ВЗ-{n}") for n in (1, 2, 3)] == [[ov[0]], [ov[1]], [ov[0]]]
+    assert _shaft_of(built, "МО-1") == [ov[1]]  # после ВЗ-3 в первой три места, во второй два
+    assert built.issues("riser_shaft_missing") == []
+
+
+def test_sewer_avoids_water_shaft(tmp_path: Path) -> None:
+    floor = _floor_with("ОВ", "ПК", "ВК", "ВК", "ПК", "ВК")
+    rows = [*BASE, _air("K2", "К2-1"), _air("K4", "К4-1")]
+    built = _build(tmp_path, rows, floor)
+    vk = built.vk_mop_ids()
+    assert len(vk) == 2
+    (water,) = {sid for sid in vk if built.marks(sid) and "В1.1.1" in built.marks(sid)}
+    (dry,) = set(vk) - {water}
+    assert _shaft_of(built, "К2-1") == [dry] and _shaft_of(built, "К4-1") == [dry]
+    assert built.issues("riser_shaft_missing") == []
+
+
+def test_sewer_goes_to_water_shaft_when_no_other(tmp_path: Path) -> None:
+    """Вода ставится в одну шахту; если ВК-шахта одна, К2 и К4 идут к воде без замечаний."""
+    built = _build(tmp_path, [*BASE, _air("K2", "К2-1"), _air("K4", "К4-1")])  # ВК в МОП одна
+    (vk,) = built.vk_mop_ids()
+    assert {"В1.1.1", "К2-1", "К4-1"} <= set(built.marks(vk))
+    assert built.issues("riser_shaft_missing") == []
+
+
+def test_explicit_shaft_takes_all_risers_of_record(tmp_path: Path) -> None:
+    ov = _ov_ids(_build(tmp_path / "probe", BASE))
+    built = _build(tmp_path / "run", [*BASE, _air("VZH", "ВЗ-1", count=2, shaft_id=ov[1])])
+    assert _shaft_of(built, "ВЗ-1") == [ov[1]]
+    assert built.marks(ov[1]).count("ВЗ-1") == 2
+    assert built.issues("riser_shaft_missing") == []
