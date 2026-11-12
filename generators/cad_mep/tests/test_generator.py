@@ -305,9 +305,9 @@ def test_dxf_layers_and_audit(run_a: Path) -> None:
     polylines = [e for e in doc.modelspace() if isinstance(e, Polyline)]
     used = {e.dxf.layer for e in polylines}
     assert set(ROUTE_LAYERS) <= used
-    # Z абсолютные: отопление в стяжке над отметкой пола
+    # Z абсолютные: отопление в стяжке, ниже отметки чистого пола
     heat_z = {round(p[2]) for e in polylines if e.dxf.layer == "M-OV-T1" for p in e.points()}
-    assert ELEVATION + 50 in heat_z
+    assert ELEVATION - 55 in heat_z
 
 
 def test_routes_do_not_cross_walls(run_a: Path, floor: synth.Floor) -> None:
