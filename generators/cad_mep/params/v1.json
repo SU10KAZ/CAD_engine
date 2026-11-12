@@ -845,5 +845,344 @@
   "unit": "мм",
   "source": "algorithm",
   "note": "конструкция пола и плиты над чистой высотой больше — подозрительна (кровля, парапет), уровень не выдаётся"
+ },
+ "fix_re_bath": {
+  "value": "с/у|сан|ванн|душ|туал",
+  "unit": "regex",
+  "source": "assumed",
+  "note": "А4: санузел по названию помещения из экспликации (регистр не важен); допущение исполнителя"
+ },
+ "fix_re_kitchen": {
+  "value": "кухн",
+  "unit": "regex",
+  "source": "assumed",
+  "note": "А4: кухня (включая кухню-нишу и кухню-столовую) по названию из экспликации; допущение исполнителя"
+ },
+ "fix_re_laundry": {
+  "value": "постир",
+  "unit": "regex",
+  "source": "assumed",
+  "note": "А4: постирочная по названию из экспликации; допущение исполнителя"
+ },
+ "fix_re_mop": {
+  "value": "пуи|уборочн",
+  "unit": "regex",
+  "source": "assumed",
+  "note": "А4: помещение уборочного инвентаря по названию из экспликации; допущение исполнителя"
+ },
+ "fix_rooms": {
+  "value": [
+   "bath=bath",
+   "wc=bath",
+   "shower_tray=bath",
+   "basin=bath",
+   "kitchen_sink=kitchen",
+   "hob=kitchen",
+   "washer=bath,laundry",
+   "mop_sink=mop"
+  ],
+  "unit": "класс=типы помещений",
+  "source": "assumed",
+  "note": "А4: в помещениях каких типов ищется класс по векторам (мойка и варочная панель — только в кухне, стиральная машина — санузел и постирочная; ТЗ исполнителю); hob — лишь узел, в воду и К1 не подключается"
+ },
+ "fix_dims_bath": {
+  "value": [
+   1400,
+   2050,
+   520,
+   850,
+   1,
+   1000
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит рамки УГО ванны и число серых путей; engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules bath (long 1400–2050, short 520–850, paths 1–1000)"
+ },
+ "fix_dims_shower_tray": {
+  "value": [
+   780,
+   1300,
+   700,
+   1000,
+   1,
+   1000
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "assumed",
+  "note": "А4: габарит УГО душевого поддона: на этаже 14 измерено 802×802, п=44 и 1202×792, п=40 (прямоугольник со сливом, смеситель у стены отдельной группой); в equipment_rules движка класса нет — диапазон по типовым поддонам (допущение)"
+ },
+ "fix_dims_wc": {
+  "value": [
+   410,
+   520,
+   315,
+   405,
+   30,
+   1000
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит УГО унитаза; engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules wc (long 410–520, short 315–405, paths 30–1000)"
+ },
+ "fix_dims_basin": {
+  "value": [
+   550,
+   680,
+   370,
+   450,
+   25,
+   1000
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит УГО умывальника; engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules basin (long 550–680, short 370–450, paths 25–1000)"
+ },
+ "fix_dims_kitchen_sink": {
+  "value": [
+   460,
+   540,
+   445,
+   510,
+   40,
+   1000
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит УГО кухонной мойки; engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules kitchen_sink (long 460–540, short 445–510, paths 40–1000)"
+ },
+ "fix_dims_hob": {
+  "value": [
+   460,
+   550,
+   450,
+   530,
+   10,
+   30
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: габарит УГО варочной панели (только узел); engine/source/АР_Обработка/90_Пайплайн/templates/element-reference-v1.json equipment_rules hob (long 460–550, short 450–530, paths 10–30)"
+ },
+ "fix_dims_washer": {
+  "value": [
+   550,
+   650,
+   550,
+   650,
+   1,
+   1000
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "assumed",
+  "note": "А4: габарит УГО стиральной машины; в правилах движка (equipment_rules) класса нет — типовые габариты УГО (ТЗ исполнителю)"
+ },
+ "fix_dims_wc_install": {
+  "value": [
+   780,
+   830,
+   700,
+   760,
+   30,
+   1000
+  ],
+  "unit": "мм: длинная min, max, короткая min, max; число путей min, max",
+  "source": "observed",
+  "note": "А4: УГО унитаза вместе с рамкой инсталляции у стены (две части в 15 мм): 802×736, п=30–42 на санузлах этажа 14 (замер по PDF листа АР1.1); в equipment_rules движка только чаша 410–520×315–405 — вариант класса wc"
+ },
+ "fix_stroke_gray": {
+  "value": [
+   0.667,
+   0.824
+  ],
+  "unit": "канал цвета",
+  "source": "observed",
+  "note": "А4: стиль листа АР: серые штрихи оборудования; то же в engine pipeline.category / element_catalog equipment_gray (project_style_binding.equipment_gray). Тёмные штрихи — стены, мебель, размеры — не берутся"
+ },
+ "fix_stroke_gray_tol": {
+  "value": 0.018,
+  "unit": "канал цвета",
+  "source": "observed",
+  "note": "А4: допуск цвета серого штриха по всем каналам; engine pipeline.isgray (tolerance=.018)"
+ },
+ "fix_join_symbol_mm": {
+  "value": 85,
+  "unit": "мм",
+  "source": "observed",
+  "note": "А4: рамки серых путей ближе этого — один целый символ прибора (первая ступень); element-reference-v1.json project_style_binding.equipment_complete_symbol_join_mm, element_catalog.py"
+ },
+ "fix_join_part_mm": {
+  "value": 15,
+  "unit": "мм",
+  "source": "observed",
+  "note": "А4: вторая ступень для путей вне распознанных символов — только тесно связанные части; project_style_binding.equipment_component_join_mm, element_catalog.py"
+ },
+ "fix_min_size_mm": {
+  "value": 250,
+  "unit": "мм",
+  "source": "observed",
+  "note": "А4: группа с наибольшей стороной рамки меньше — не прибор; element_catalog.py (max(w,h)<250: continue)"
+ },
+ "fix_symbol_classes": {
+  "value": [
+   "bath",
+   "wc",
+   "basin",
+   "kitchen_sink",
+   "hob"
+  ],
+  "unit": "классы",
+  "source": "observed",
+  "note": "А4: классы, которые принимаются как целый символ на первой ступени (группировка fix_join_symbol_mm) — только имеющие правило в engine element-reference-v1.json equipment_rules; shower_tray и washer (правил в движке нет) — только по частям (fix_join_part_mm): иначе унитаз с инсталляцией принимается за поддон"
+ },
+ "fix_dims_tol_mm": {
+  "value": 10,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "А4: допуск на габариты fix_dims_* (ширина линии УГО и масштаб листа): умывальник на этаже 14 измеряется 601×451 мм против short 370–450 в equipment_rules движка"
+ },
+ "fix_dims_variants": {
+  "value": [
+   "wc=fix_dims_wc_install"
+  ],
+  "unit": "класс=ключи параметров габаритов",
+  "source": "algorithm",
+  "note": "А4: дополнительные диапазоны габаритов для класса (другое УГО того же прибора): унитаз с рамкой инсталляции"
+ },
+ "fix_node_radius_mm": {
+  "value": 600,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "А4: радиус поиска проходимого узла сетки у прибора в его помещении"
+ },
+ "fix_default_set": {
+  "value": [
+   "bath=wc,basin,bath",
+   "kitchen=kitchen_sink",
+   "laundry=washer",
+   "mop=mop_sink"
+  ],
+  "unit": "тип помещения=классы",
+  "source": "assumed",
+  "note": "А4: набор приборов по типу помещения, если по векторам приборов в нём не найдено (ТЗ исполнителю); допущение"
+ },
+ "fix_default_spacing_mm": {
+  "value": 600,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "А4: шаг между приборами набора по умолчанию вдоль стены помещения"
+ },
+ "fix_default_band_mm": {
+  "value": 100,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "А4: набор по умолчанию — узлы сетки не дальше этого от стены помещения (по расстоянию до непроходимого)"
+ },
+ "fix_water": {
+  "value": [
+   "wc=V1",
+   "basin=V1,T3",
+   "bath=V1,T3",
+   "shower_tray=V1,T3",
+   "kitchen_sink=V1,T3",
+   "mop_sink=V1,T3",
+   "washer=V1"
+  ],
+  "unit": "класс=системы воды",
+  "source": "assumed",
+  "note": "А4: какие трубы воды подходят к прибору (В1 холодная, Т3 горячая); Т4 в квартиры не идёт (ТЗ исполнителю)"
+ },
+ "fix_conn_z_mm": {
+  "value": {
+   "wc": 200,
+   "basin": 550,
+   "kitchen_sink": 550,
+   "bath": 800,
+   "shower_tray": 800,
+   "washer": 600,
+   "mop_sink": 600
+  },
+  "unit": "мм над чистым полом",
+  "source": "assumed",
+  "note": "А4: высота подводки воды к прибору; допущение исполнителя, проверить по ИОС2.1"
+ },
+ "fix_outlet_z_mm": {
+  "value": {
+   "wc": 180,
+   "basin": 450,
+   "kitchen_sink": 450,
+   "bath": 100,
+   "shower_tray": 100,
+   "washer": 300,
+   "mop_sink": 300
+  },
+  "unit": "мм над чистым полом",
+  "source": "assumed",
+  "note": "А4: высота выпуска К1 прибора; допущение исполнителя, проверить по ИОС2.1"
+ },
+ "wapt_z_above_floor_mm": {
+  "value": 300,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "допущение: по стенам над полом, отопление в полу на z_heat; горизонтали В1 и Т3 внутри квартиры"
+ },
+ "wapt_lane_step_mm": {
+  "value": 80,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "расстояние между осями полос В1 и Т3 внутри квартиры (две трубы и изоляция); допущение исполнителя"
+ },
+ "wapt_dn_main_mm": {
+  "value": 20,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "типично PEX; проверить по ИОС2.1: Ø магистрали воды квартиры"
+ },
+ "wapt_dn_branch_mm": {
+  "value": 16,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "типично PEX; проверить по ИОС2.1: Ø отвода воды к одному прибору"
+ },
+ "k1apt_dn_wc_mm": {
+  "value": 110,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "СП 30.13330 (п.18.x не уточнён): отвод унитаза не менее Ø100; участок, к которому выше по течению подключён унитаз, — Ø110; уточнить пункт"
+ },
+ "k1apt_dn_other_mm": {
+  "value": 50,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "отвод прочих приборов Ø50; уточнить по ИОС2.1"
+ },
+ "k1apt_slope_50": {
+  "value": 0.03,
+  "unit": "",
+  "source": "assumed",
+  "note": "СП 30.13330 п.17.3: уклон Ø40–50 — 0,03"
+ },
+ "k1apt_slope_110": {
+  "value": 0.02,
+  "unit": "",
+  "source": "assumed",
+  "note": "СП 30.13330 п.17.3: уклон Ø85–110 — 0,02"
+ },
+ "k1apt_inlet_above_floor_mm": {
+  "value": 50,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "отметка К1 у стояка квартиры над чистым полом; допущение исполнителя"
+ },
+ "k1apt_max_run_mm": {
+  "value": 3000,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "разбор SD: стояк не далее 3 м от мокрого помещения; длиннее — замечание-справка"
+ },
+ "k1apt_node_radius_mm": {
+  "value": 1500,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "радиус поиска проходимого узла сетки в квартире у стояка К1 в шахте"
  }
 }
