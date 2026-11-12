@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -226,7 +227,7 @@ def grow_tree(pl: Planner, root: int, goals: list[int]) -> list[list[int]]:
             tail = node_path(spt(pl.rg, src, {goal}, extra=shut), goal)
             if not tail:
                 continue
-            for a, b in zip(tail, tail[1:], strict=False):
+            for a, b in pairwise(tail):
                 parent.setdefault(b, a)
         chain: list[int] = []
         cur: int | None = goal
@@ -263,7 +264,7 @@ def as_tree(paths: list[list[int]]) -> list[list[int]]:
             cur = parent[cur]
         head.reverse()
         full = [*head, *path[last + 1 :]]
-        for a, b in zip(full, full[1:], strict=False):
+        for a, b in pairwise(full):
             parent.setdefault(b, a)
         out.append(full)
     return out

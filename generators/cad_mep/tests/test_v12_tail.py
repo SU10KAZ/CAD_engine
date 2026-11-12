@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from itertools import pairwise
 
 import pytest
 
@@ -34,7 +34,7 @@ def test_as_tree_gives_single_parent_per_node() -> None:
     parent: dict[int, int] = {}
     for path in as_tree(paths):
         assert path[0] == 0
-        for a, b in zip(path, path[1:], strict=False):
+        for a, b in pairwise(path):
             assert parent.setdefault(b, a) == a
     assert len(as_tree(paths)) == 2
 

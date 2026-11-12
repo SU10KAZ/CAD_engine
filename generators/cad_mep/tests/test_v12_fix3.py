@@ -17,7 +17,8 @@ from cad_mep.rooms import Apartment
 from cad_mep.systems import Planner
 from tests.test_vent_smoke import REGISTRY, Built, _build, _info, _row
 
-NUMBER_RX = {"vent_apt_number_regex": "^\\D*101(\\d{1,2})$"}  # синтетика: «Кв 1011» -> 1
+# синтетика: «Кв 1011» -> 1
+NUMBER_RX: dict[str, object] = {"vent_apt_number_regex": "^\\D*101(\\d{1,2})$"}
 
 
 def _planner(floor_no: int | None = 14) -> Planner:
@@ -97,10 +98,10 @@ def _marks(b: Built, key: str) -> dict[str, str]:
 def _registry(**extra: dict[str, object]) -> list[dict[str, object]]:
     rows = [r for r in REGISTRY if r["system"] not in ("VZH", "MO")]
     rows += [
-        _row("VZH", "В-1", floors=[2, 14], **extra.get("b1", {})),
-        _row("VZH", "В-2", floors=[2, 14], **extra.get("b2", {})),
-        _row("MO", "МО-1", **extra.get("m1", {})),
-        _row("MO", "МО-2", **extra.get("m2", {})),
+        {**_row("VZH", "В-1", floors=[2, 14]), **extra.get("b1", {})},
+        {**_row("VZH", "В-2", floors=[2, 14]), **extra.get("b2", {})},
+        {**_row("MO", "МО-1"), **extra.get("m1", {})},
+        {**_row("MO", "МО-2"), **extra.get("m2", {})},
     ]
     return rows
 
@@ -164,12 +165,15 @@ def test_without_positions_assignment_by_distance(
 
 def test_dp_single_lobby_takes_long_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # шахта ДП-1 в синтетике в самом холле (путь 0): отрицательный предел даёт «дальше предела»
-    only = {"smoke_dp_max_stub_mm": -1, "smoke_dp_single_room_max_stub_mm": 100000}
+    only: dict[str, object] = {
+        "smoke_dp_max_stub_mm": -1,
+        "smoke_dp_single_room_max_stub_mm": 100000,
+    }
     b = _build(tmp_path, monkeypatch, hall=True, overrides=only)
     assert [ln for ln in b.lines("M-PD-DP") if ln.kind == "route"]
     assert not any("ДП-1" in m for m in b.issues("smoke_dp_target_not_found"))
     assert len(b.issues("smoke_dp_stub_long")) == 1
-    tight = {"smoke_dp_max_stub_mm": -1, "smoke_dp_single_room_max_stub_mm": -1}
+    tight: dict[str, object] = {"smoke_dp_max_stub_mm": -1, "smoke_dp_single_room_max_stub_mm": -1}
     t = _build(tmp_path / "t", monkeypatch, hall=True, overrides=tight)
     assert any("ДП-1" in m for m in t.issues("smoke_dp_target_not_found"))
     assert t.issues("smoke_dp_stub_long") == []
