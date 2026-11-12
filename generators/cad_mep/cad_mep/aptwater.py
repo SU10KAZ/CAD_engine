@@ -91,7 +91,7 @@ def _fed(pl: Planner, layer: str, xy: Pt) -> bool:
         ln.layer == layer
         and ln.apt is None
         and ln.kind == "route"
-        and any(p[2] == pl.z_meter and math.hypot(p[0] - xy[0], p[1] - xy[1]) < 1.0 for p in ln.pts)
+        and any(p[2] == pl.z_entry and math.hypot(p[0] - xy[0], p[1] - xy[1]) < 1.0 for p in ln.pts)
         for ln in pl.res.lines
     )
 
@@ -172,7 +172,7 @@ def route(pl: Planner) -> None:
             res.lines.append(
                 Line3D(
                     layer,
-                    [(in_xy[0], in_xy[1], pl.z_meter), (in_xy[0], in_xy[1], z_apt)],
+                    [(in_xy[0], in_xy[1], pl.z_entry), (in_xy[0], in_xy[1], z_apt)],
                     ap.idx,
                     "route",
                     dn_main,

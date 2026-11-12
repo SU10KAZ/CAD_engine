@@ -1,0 +1,66 @@
+"""cad_mep.v13: правки по аудиту стр. 82 (узлы учёта, отопление, ДП, НО, шахты, К1, зазоры)."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import pytest
+
+from cad_mep.result import NodeMark
+from tests.test_generator import ELEVATION, SLAB_BOTTOM, TIER2
+from tests.test_vent_smoke import Built, _build
+
+VENT_AXIS_Z = ELEVATION + SLAB_BOTTOM - 150  # низ плиты минус vent_axis_below_slab_mm
+
+
+def _meters(b: Built) -> list[NodeMark]:
+    return [n for n in b.res.nodes if n.kind == "meter"]
+
+
+# ---------- 1. узел учёта воды за потолком коридора
+def test_meter_in_corridor_ceiling_per_layer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch)
+    meters = _meters(b)
+    assert meters and {n.z for n in meters} == {ELEVATION + TIER2}
+    assert {n.label for n in meters} == {"В1", "Т3"}
+    apts = {n.apt for n in meters}
+    assert len(meters) == 2 * len(apts)  # отдельный узел на В1 и на Т3
+    for n in meters:
+        a = n.apt
+        assert a is not None
+        # узел — со стороны МОП: дальше от квартиры, чем точка ввода внутри неё
+        entry_xy = b.pl.entry[a][1]
+        mop_xy = b.pl.node_xy(b.pl.entry[a][2])
+        assert math.hypot(n.xy[0] - mop_xy[0], n.xy[1] - mop_xy[1]) < math.hypot(
+            n.xy[0] - entry_xy[0], n.xy[1] - entry_xy[1]
+        )
+    # сброса на 1000 нет; вертикаль у ввода — одним отрезком с яруса 2 до разводки квартиры
+    z_all = {
+        round(p[2]) for ln in b.res.lines if ln.layer in ("M-VK-V1", "M-VK-T3") for p in ln.pts
+    }
+    assert ELEVATION + 1000 not in z_all
+    z_apt = b.pl.zf + b.pl.p.num("wapt_z_above_floor_mm")
+    for layer in ("M-VK-V1", "M-VK-T3"):
+        assert any(
+            ln.layer == layer
+            and len(ln.pts) == 2
+            and ln.pts[0][2] == b.pl.z_tier2
+            and ln.pts[1][2] == z_apt
+            for ln in b.res.lines
+        )
+
+
+def test_meter_apartment_wall_keeps_old_behaviour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch, overrides={"meter_place": "apartment_wall"})
+    meters = _meters(b)
+    assert meters and {n.z for n in meters} == {ELEVATION + 1000}
+    assert len(meters) == len({n.apt for n in meters})  # один узел на квартиру
+    elev = b.cand["elevation"]
+    assert isinstance(elev, dict)
+    levels = elev["levels_mm"]
+    assert isinstance(levels, dict) and levels["meter_m"] == ELEVATION + 1000

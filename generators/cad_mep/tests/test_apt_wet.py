@@ -169,14 +169,14 @@ def test_water_reaches_every_fixture(vector_run: Run) -> None:
 
 
 def test_water_runs_above_floor_from_meter(vector_run: Run) -> None:
-    """У ввода — вертикаль от отметки счётчика до горизонтали квартиры (z из параметра)."""
+    """У ввода — одна вертикаль от отметки ввода (ярус 2 или узел) до горизонтали квартиры."""
     res, fx, pl = vector_run
     z_apt = pl.zf + pl.p.num("wapt_z_above_floor_mm")
     for apt in fx:
         for layer in ("M-VK-V1", "M-VK-T3"):
             lines = _lines(res, layer, apt)
             assert any(
-                len(ln.pts) == 2 and ln.pts[0][2] == pl.z_meter and ln.pts[1][2] == z_apt
+                len(ln.pts) == 2 and ln.pts[0][2] == pl.z_entry and ln.pts[1][2] == z_apt
                 for ln in lines
             )
             assert any(all(p[2] == z_apt for p in ln.pts) and len(ln.pts) >= 2 for ln in lines)

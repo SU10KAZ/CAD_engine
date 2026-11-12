@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import numpy as np
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point
 
 from cad_mep import (
     aircond,
@@ -24,6 +24,7 @@ from cad_mep import (
     smoke,
 )
 from cad_mep.dxfin import Door
+from cad_mep.errors import MepError
 from cad_mep.issues import Issue
 from cad_mep.labels import Labels
 from cad_mep.layers import SYSTEM_OF_LAYER
@@ -33,6 +34,9 @@ from cad_mep.risers import RiserEntry
 from cad_mep.rooms import Apartment, Model, Shaft
 from cad_mep.route import RouteGrid, Tree, node_path, spt, tree_chains
 from cad_mep.treeoff import offset_tree
+
+METER_PLACES = ("corridor_ceiling", "apartment_wall")
+METER_LABEL = {"M-VK-V1": "В1", "M-VK-T3": "Т3"}
 
 
 class Planner:
@@ -74,6 +78,14 @@ class Planner:
         self.z_tier1 = self.levels.tier1_mm  # АУП
         self.z_tier2 = self.levels.tier2_mm  # ВПВ, В1, Т3, Т4
         self.z_meter = floor_mm + params.num("z_meter_mm")
+        self.meter_place = params.text("meter_place")
+        if self.meter_place not in METER_PLACES:
+            raise MepError(
+                "params_invalid",
+                f"параметр meter_place: ожидалось одно из {', '.join(METER_PLACES)}",
+            )
+        # отметка вертикали у ввода в квартиру: начало спуска к квартирной разводке
+        self.z_entry = self.z_meter if self.meter_place == "apartment_wall" else self.z_tier2
         self.offsets = params.num_map("layer_offset_mm")
         self.simplify = params.num("chain_simplify_mm")
         self.heat_targets: set[int] = set()
@@ -153,6 +165,50 @@ class Planner:
                         z2 = drops[key]
                         pts3 = [(x, y, z2), *pts3] if end == 0 else [*pts3, (x, y, z2)]
             self.res.lines.append(Line3D(layer, pts3, apt, "route"))
+
+    def meter_drops(self, apt_ids: list[int]) -> dict[tuple[int, int], float]:
+        """Спуски концов коридорных цепочек у вводов: только при узле учёта в квартире."""
+        if self.meter_place != "apartment_wall":
+            return {}
+        return {
+            (round(self.entry[a][1][0]), round(self.entry[a][1][1])): self.z_meter for a in apt_ids
+        }
+
+    def place_meters(self, apt_ids: list[int], layers: tuple[str, ...]) -> None:
+        """Узлы учёта: один на квартиру в квартире либо по одному на слой у ввода со стороны МОП."""
+        for a in apt_ids:
+            if self.meter_place == "apartment_wall":
+                self.res.nodes.append(
+                    NodeMark("M-NODE", "meter", self.entry[a][1], self.z_meter, a, "water")
+                )
+                continue
+            door_mop = self.node_xy(self.entry[a][2])
+            for lay in layers:
+                self.res.nodes.append(
+                    NodeMark(
+                        "M-NODE",
+                        "meter",
+                        self._on_layer(lay, door_mop),
+                        self.z_tier2,
+                        a,
+                        "water",
+                        label=METER_LABEL.get(lay),
+                    )
+                )
+
+    def _on_layer(self, layer: str, xy: Pt) -> Pt:
+        """Ближайшая к xy точка коридорных линий слоя (полоса слоя со смещением); нет линий — xy."""
+        best: tuple[float, Pt] | None = None
+        target = Point(xy)
+        for ln in self.res.lines:
+            if ln.layer != layer or ln.apt is not None or ln.kind != "route" or len(ln.pts) < 2:
+                continue
+            geom = LineString([(x, y) for x, y, _ in ln.pts])
+            d = float(geom.distance(target))
+            if best is None or d < best[0]:
+                q = geom.interpolate(geom.project(target))
+                best = (d, (float(q.x), float(q.y)))
+        return best[1] if best is not None else xy
 
     def node_xy(self, node: int) -> Pt:
         return (float(self.rg.xy[node][0]), float(self.rg.xy[node][1]))
@@ -282,7 +338,7 @@ class Planner:
             sh = next(s for s in shafts if s.id == sid)
             n0 = shaft_node[sid]
             paths = {a: node_path(forest, entry[a][0]) for a in apt_ids}
-            drops = {(round(entry[a][1][0]), round(entry[a][1][1])): self.z_meter for a in apt_ids}
+            drops = self.meter_drops(apt_ids)
             chains = tree_chains(rg, list(paths.values()), self.simplify)
             for lay in ("M-VK-V1", "M-VK-T3"):
                 self.riser(sh, lay)
@@ -320,7 +376,7 @@ class Planner:
                 info = self.apt_info(ap)
                 info["water_shaft"] = sh.id
                 info["water_path_m"] = round(self.path_len_mm(paths[a]) / 1000, 2)
-                res.nodes.append(NodeMark("M-NODE", "meter", entry[a][1], self.z_meter, a, "water"))
+            self.place_meters(apt_ids, ("M-VK-V1", "M-VK-T3"))
 
     # ---------- канализация
     def sewer(self) -> None:

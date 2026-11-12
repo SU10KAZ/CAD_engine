@@ -57,6 +57,7 @@ REGISTRY = [
 class Built:
     res: Result
     cand: JsonObj
+    pl: Planner
 
     def issues(self, code: str) -> list[str]:
         return [i.message for i in self.res.issues if i.code == code]
@@ -86,12 +87,12 @@ def _build(
             raw[key]["value"] = value
         params = tmp_path / "params.json"
         params.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-    seen: list[Result] = []
+    seen: list[tuple[Result, Planner]] = []
     original = Planner.run
 
     def run(self: Planner) -> Result:
         res = original(self)
-        seen.append(res)
+        seen.append((res, self))
         return res
 
     monkeypatch.setattr(Planner, "run", run)
@@ -112,7 +113,7 @@ def _build(
     cand = json.loads(
         (tmp_path / "out" / "views" / FOLDER / "candidate.json").read_text(encoding="utf-8")
     )
-    return Built(seen[-1], cand)
+    return Built(seen[-1][0], cand, seen[-1][1])
 
 
 @pytest.fixture(scope="module")

@@ -242,7 +242,11 @@ def build_candidate(
     z: JsonObj = {
         "heating_m": prov.floor_elevation.value_mm + params.num("z_heat_mm"),
         "ceiling_m": prov.levels.tier2_mm,  # ярус 2 (ВПВ, В1, Т3, Т4); АУП — tier1_mm в elevation
-        "meter_m": prov.floor_elevation.value_mm + params.num("z_meter_mm"),
+        "meter_m": (
+            prov.floor_elevation.value_mm + params.num("z_meter_mm")
+            if params.text("meter_place") == "apartment_wall"
+            else prov.levels.tier2_mm
+        ),
     }
     no_shaft = [
         a.number

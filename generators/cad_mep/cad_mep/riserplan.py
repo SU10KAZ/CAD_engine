@@ -145,7 +145,7 @@ def _horizontal(
     first_own: dict[str, tuple[int, RiserEntry] | None],
 ) -> None:
     """Магистраль воды секции от шахты sh: В1/Т3 с вводами в квартиры, Т4 — по коридору."""
-    m, rg, res, entry = pl.m, pl.rg, pl.res, pl.entry
+    m, rg, entry = pl.m, pl.rg, pl.entry
     apts = sorted(a for a in entry if m.apts[a].section == section)
     n0 = pl.shaft_node(sh)
     paths, near = _trunk_tree(pl, n0, apts) if n0 is not None else ({}, None)
@@ -160,7 +160,7 @@ def _horizontal(
     if n0 is None or near is None or not apt_ids:
         return
     root = pl.node_xy(n0)
-    drops = {(round(entry[a][1][0]), round(entry[a][1][1])): pl.z_meter for a in apt_ids}
+    drops = pl.meter_drops(apt_ids)
     chains = tree_chains(rg, list(paths.values()), pl.simplify)
     for system in ("V1", "T3"):
         own = first_own[system]
@@ -181,7 +181,9 @@ def _horizontal(
         info = pl.apt_info(ap)
         info["water_shaft"] = sh.id
         info["water_path_m"] = round(pl.path_len_mm(paths[a]) / 1000, 2)
-        res.nodes.append(NodeMark("M-NODE", "meter", entry[a][1], pl.z_meter, a, "water"))
+    pl.place_meters(
+        apt_ids, tuple(WATER_LAYER[s] for s in ("V1", "T3") if first_own[s] is not None)
+    )
 
 
 def _circulation(

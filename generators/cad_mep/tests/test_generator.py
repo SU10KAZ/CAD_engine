@@ -197,6 +197,7 @@ def test_routes3d_heights_follow_params(run_a: Path) -> None:
     for layer in ("M-PT-VPV", "M-VK-V1", "M-VK-T3", "M-VK-T4"):
         assert TIER2 in by_layer[layer], layer  # ярус 2, ниже АУП
         assert TIER1 not in by_layer[layer], layer
+    assert 1000 not in by_layer["M-VK-V1"] and 1000 not in by_layer["M-VK-T3"]  # нет сброса к узлу
     assert max(max(zs) for zs in by_layer.values()) <= HEIGHT
 
 
@@ -266,7 +267,8 @@ def test_candidate_elevation_levels(candidate: dict[str, object]) -> None:
     levels = elev["levels_mm"]
     assert isinstance(levels, dict)
     assert levels["ceiling_m"] == ELEVATION + TIER2  # прежнее поле: теперь ярус 2
-    assert levels["heating_m"] == ELEVATION + 50 and levels["meter_m"] == ELEVATION + 1000
+    assert levels["heating_m"] == ELEVATION + 50
+    assert levels["meter_m"] == ELEVATION + TIER2  # узел учёта — за потолком коридора
 
 
 @pytest.mark.parametrize("slab", [99, 601, 0, -200])
