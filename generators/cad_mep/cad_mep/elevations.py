@@ -67,6 +67,7 @@ class Resolved:
     elevation: Value
     height: Value
     issues: tuple[tuple[str, str], ...]
+    floor_no: int | None = None  # номер этажа по заголовку плана; не однозначен — None
 
 
 def fmt_mark(mm: int) -> str:
@@ -227,6 +228,14 @@ def _observed_elevation(titles: list[Title], page: int, at: tuple[float, float])
     return Value(mark, "observed", _evidence(title))
 
 
+def _observed_floor_no(titles: list[Title], page: int, at: tuple[float, float]) -> int | None:
+    """Номер этажа из заголовка плана, если заголовок относится ровно к одному этажу и отметке."""
+    single = [
+        t for t in titles if t.page == page and len(t.floors) == 1 and len(t.pairs) == 1
+    ]
+    return _nearest(single, at).floors[0] if single else None
+
+
 def _anchor(titles: list[Title], page: int, at: tuple[float, float]) -> Title | None:
     on_page = [t for t in titles if t.page == page and t.floors]
     return _nearest(on_page, at) if on_page else None
@@ -350,4 +359,4 @@ def resolve(
                     f"документации {doc_height.value_mm} мм ({doc_height.evidence})",
                 )
             )
-    return Resolved(elevation, height, tuple(issues))
+    return Resolved(elevation, height, tuple(issues), _observed_floor_no(titles, page_index, at))

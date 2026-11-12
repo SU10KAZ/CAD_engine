@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from cad_mep import fixtures
 from cad_mep.result import Line3D, Pt, Pt3
 from cad_mep.route import node_path, spt, tree_chains
+from cad_mep.topology import crossing_count
 from cad_mep.treeoff import offset_tree
 
 if TYPE_CHECKING:
@@ -56,6 +57,32 @@ def _lead_out(oc: list[Pt], root: Pt, lead: float) -> list[Pt]:
     move = min(lead, run / 2)
     seq[1] = (b[0] + (c[0] - b[0]) / run * move, b[1] + (c[1] - b[1]) / run * move)
     return seq[::-1] if reverse else seq
+
+
+def _tree_lines(
+    layer: str,
+    chains: list[list[Pt]],
+    in_xy: Pt,
+    apt: int,
+    sets: list[set[int]],
+    xy_node: dict[tuple[int, int], int],
+    z_apt: float,
+    dn: tuple[int, int],
+    off: float,
+) -> list[Line3D]:
+    """Линии дерева воды квартиры со смещением off от оси; Ø — по числу обслуживаемых приборов."""
+    out: list[Line3D] = []
+    for ch, oc0 in zip(chains, offset_tree(chains, in_xy, off), strict=True):
+        oc = _lead_out(_collinear(oc0), in_xy, abs(off))
+        a, b = xy_node[_key(ch[0])], xy_node[_key(ch[-1])]
+        served = sum(1 for s in sets if a in s and b in s)
+        pts3: list[Pt3] = [(x, y, z_apt) for x, y in oc]
+        out.append(Line3D(layer, pts3, apt, "route", dn[1] if served == 1 else dn[0]))
+    return out
+
+
+def _xy(ln: Line3D) -> list[Pt]:
+    return [(x, y) for x, y, _ in ln.pts]
 
 
 def _fed(pl: Planner, layer: str, xy: Pt) -> bool:
@@ -114,17 +141,34 @@ def route(pl: Planner) -> None:
             if not members:
                 continue
             chains = tree_chains(rg, [paths[i] for i in members], 0.0)
-            off = step / 2 if pipe == "V1" else -step / 2
-            shifted = offset_tree(chains, in_xy, off)
             sets = [set(paths[i]) for i in members]
             xy_node = {_key(pl.node_xy(n)): n for i in members for n in paths[i]}
-            for ch, oc0 in zip(chains, shifted, strict=True):
-                oc = _lead_out(_collinear(oc0), in_xy, abs(off))
-                a, b = xy_node[_key(ch[0])], xy_node[_key(ch[-1])]
-                served = sum(1 for s in sets if a in s and b in s)
-                dn = dn_branch if served == 1 else dn_main
-                pts3: list[Pt3] = [(x, y, z_apt) for x, y in oc]
-                res.lines.append(Line3D(layer, pts3, ap.idx, "route", dn))
+            # сторона полосы: по умолчанию своя у каждой трубы; пересекает коридорную линию слоя
+            # (её доворот к вводу лежит с той же стороны) — полоса переходит на другую сторону
+            base = step / 2 if pipe == "V1" else -step / 2
+            existing = [
+                [(x, y) for x, y, _ in ln.pts]
+                for ln in res.lines
+                if ln.layer == layer and ln.kind == "route"
+            ]
+            tol = p.num("topo_end_tol_mm")
+            crossed0 = crossing_count(existing, tol)
+            args = (layer, chains, in_xy, ap.idx, sets, xy_node, z_apt, (dn_main, dn_branch))
+            off = base
+            built = _tree_lines(*args, off)
+            if crossing_count(existing + [_xy(ln) for ln in built], tol) > crossed0:
+                off = -base * p.num("wapt_lane_alt_mult")
+                built = _tree_lines(*args, off)
+            if crossing_count(existing + [_xy(ln) for ln in built], tol) > crossed0:
+                off = base
+                built = _tree_lines(*args, off)
+                pl.issue(
+                    "water_apt_lane_crossing",
+                    f"{ap.number}: {layer} — полоса в квартире пересекает коридорную линию "
+                    "с обеих сторон, оставлена сторона по умолчанию",
+                    ap,
+                )
+            res.lines.extend(built)
             res.lines.append(
                 Line3D(
                     layer,

@@ -96,6 +96,17 @@ def _crossings(lines: list[_Line], tol: float) -> tuple[dict[str, list[Pt]], dic
     return same, cross
 
 
+def crossing_count(paths: list[list[Pt]], tol: float) -> int:
+    """Число пересечений линий (2D) среди paths — теми же правилами, что проверка топологии."""
+    lines = [_Line("", pts, LineString(pts)) for pts in map(_flat3, paths) if len(pts) >= 2]
+    same, _ = _crossings(lines, tol)
+    return sum(len(v) for v in same.values())
+
+
+def _flat3(pts: list[Pt]) -> list[Pt]:
+    return _flat([(x, y, 0.0) for x, y in pts])
+
+
 def _free_ends(lines: list[_Line], terminals: list[Pt], tol: float, radius: float) -> list[Pt]:
     """Концы линий слоя без стыка с другой линией и без узла/стояка рядом."""
     tree = STRtree(np.array([ln.geom for ln in lines], dtype=object))
@@ -128,7 +139,9 @@ def route_topology(res: Result, params: Params, shift: tuple[float, float] = (0.
             continue
         system = SYSTEM_OF_LAYER[layer]
         used_systems.add(system)
-        terminals = [n.xy for n in res.nodes if n.system == system] + risers.get(layer, [])
+        terminals = [
+            n.xy for n in res.nodes if n.system == system or system in n.systems
+        ] + risers.get(layer, [])
         free = _free_ends(mine, terminals, tol, radius)
         # тупик ветки АУП — законный конец, не висячий
         branch, dangling = (free, []) if layer == "M-PT-AUP" else ([], free)

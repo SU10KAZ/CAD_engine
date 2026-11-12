@@ -6,7 +6,12 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-from cad_mep.checks import lengths_by_layer, lengths_by_system, topology_check
+from cad_mep.checks import (
+    lengths_by_dimension,
+    lengths_by_layer,
+    lengths_by_system,
+    topology_check,
+)
 from cad_mep.elevations import Value
 from cad_mep.frame import Frame, TieStats
 from cad_mep.heatdev import HEATED_BY_ADJACENT
@@ -223,6 +228,16 @@ def build_candidate(
     }
     by_layer = lengths_by_layer(res)
     by_system = lengths_by_system(res)
+    by_dim = lengths_by_dimension(res)
+    fix_per_apt: dict[str, dict[str, int]] = {}
+    fix_totals: Counter[str] = Counter()
+    for ap in m.apts.values():
+        rows = res.per_apt.get(ap.idx, {}).get("fixtures")
+        if not isinstance(rows, list) or not rows:
+            continue
+        kinds = Counter(str(r["cls"]) for r in rows if isinstance(r, dict))
+        fix_per_apt[ap.number] = dict(sorted(kinds.items()))
+        fix_totals.update(kinds)
     totals = {
         "plan_m": round(sum(v["plan_m"] for v in by_layer.values()), 2),
         "len3d_m": round(sum(v["len3d_m"] for v in by_layer.values()), 2),
@@ -336,9 +351,14 @@ def build_candidate(
         },
         "apartments": apts_out,
         "rooms": rooms_out,
+        "fixtures_per_apt": fix_per_apt,
+        "fixtures_totals": dict(sorted(fix_totals.items())),
         "routes": {
             "layers": {k: {"system": v[0]} for k, v in ROUTE_LAYERS.items() if k in by_layer},
             "by_layer": by_layer,
+            # разбивка длин слоя по Ø (by_dn_mm) и сечению (by_size): отдельно от by_layer, чьи
+            # строки читаются как числа
+            "by_layer_dims": by_dim,
             "by_system": by_system,
             "common_lines": lengths_by_system(res, None),
             "fire": res.fire,

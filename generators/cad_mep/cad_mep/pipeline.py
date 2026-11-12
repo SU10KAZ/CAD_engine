@@ -150,6 +150,7 @@ def generate(args: Args) -> dict[str, object]:
         float(args.slab_thickness_mm) if args.slab_thickness_mm is not None else None,
         float(args.clear_height_mm) if args.clear_height_mm is not None else None,
     )
+    planner.floor_no = resolved.floor_no
     fixtures.attach(planner, fixtures.StrokeSource(args.pdf, args.page_index, plan.zone, frame))
     res = planner.run()
     res.issues[:0] = assigned

@@ -54,6 +54,7 @@ class Planner:
         self.prof = prof
         self.registry = registry  # None — реестра стояков нет: стояки по подписям шахт АР
         self.res = Result()
+        self.floor_no: int | None = None  # номер этажа по заголовку плана (pipeline); нет — None
         self.riser_x: dict[str, dict[str, float]] = {}  # шахта -> место стояка -> порядок
         # место стояка по умолчанию называется слоем; в реестре — слой и номер записи
         self.slot_layer: dict[tuple[str, str], str] = {}

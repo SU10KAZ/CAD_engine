@@ -248,13 +248,15 @@ def test_apartments_without_riser_have_issue(vector_run: Run) -> None:
 
 
 def test_fixture_nodes_per_system(vector_run: Run) -> None:
-    """Узлы приборов: по одному на систему — вода (кроме приборов без воды) и канализация."""
+    """Один узел на прибор: системы — вода (кроме приборов без воды) и канализация."""
     res, fx, _ = vector_run
     marks = [n for n in res.nodes if n.kind == "fixture"]
-    water = [n for n in marks if n.system == "water"]
-    sewer = [n for n in marks if n.system == "sewer"]
+    water = [n for n in marks if "water" in n.systems]
+    sewer = [n for n in marks if "sewer" in n.systems]
     total = sum(len(v) for v in fx.values())
-    assert len(sewer) == total and len(water) == total
+    assert len(marks) == total and len(sewer) == total and len(water) == total
+    assert all(n.system == n.systems[0] for n in marks)
+    assert len({(n.xy, n.apt, n.label) for n in marks}) == total  # дублей в одной точке нет
     assert {n.label for n in marks} == {"wc", "basin", "bath", "kitchen_sink"}
 
 

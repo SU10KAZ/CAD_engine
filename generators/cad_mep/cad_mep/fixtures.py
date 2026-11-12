@@ -292,12 +292,12 @@ def place(pl: Planner) -> None:
             {"cls": f.cls, "room": f.room, "source": f.source} for f in out
         ]
         for f in out:
-            if water.get(f.cls):
-                pl.res.nodes.append(
-                    NodeMark("M-NODE", "fixture", f.xy, pl.zf, ap.idx, "water", f.room, f.cls)
-                )
+            # один узел прибора: в точке сходятся вода (если подводится) и канализация
+            systems = ("water", "sewer") if water.get(f.cls) else ("sewer",)
             pl.res.nodes.append(
-                NodeMark("M-NODE", "fixture", f.xy, pl.zf, ap.idx, "sewer", f.room, f.cls)
+                NodeMark(
+                    "M-NODE", "fixture", f.xy, pl.zf, ap.idx, systems[0], f.room, f.cls, systems
+                )
             )
         for f in hobs:
             pl.res.nodes.append(

@@ -26,13 +26,18 @@ class Line3D:
 @dataclass
 class NodeMark:
     layer: str  # M-NODE | M-RISER
-    kind: str  # collector | device | meter | riser | cabinet | pk | valve_nz | valve_no | fixture | grille | unit
+    # collector | device | meter | riser | cabinet | pk | valve_nz | valve_no | fixture | grille
+    # | unit | ac_inlet (ввод фреона над дверью) | ac_drain (слив конденсата)
+    kind: str
     xy: Pt
     z: float
     apt: int | None = None
     system: str | None = None
     room: str | None = None
     label: str | None = None  # подпись узла в DXF (марка и диаметр стояка из реестра)
+    # все системы узла, если в одной точке сходятся несколько (прибор: вода и канализация);
+    # system — основная (первая); пусто — только system
+    systems: tuple[str, ...] = ()
 
 
 @dataclass

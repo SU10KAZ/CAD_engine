@@ -130,6 +130,28 @@ def lengths_by_layer(res: Result) -> dict[str, dict[str, float]]:
     return out
 
 
+def lengths_by_dimension(res: Result) -> dict[str, dict[str, dict[str, dict[str, float]]]]:
+    """Длины слоя по диаметру (by_dn_mm) и сечению (by_size), м; только где величина известна."""
+    acc: dict[str, dict[str, dict[str, list[float]]]] = {}
+    for ln in res.lines:
+        for kind, value in (("by_dn_mm", ln.dn_mm), ("by_size", ln.size)):
+            if value is None:
+                continue
+            d = acc.setdefault(ln.layer, {}).setdefault(kind, {}).setdefault(str(value), [0.0, 0.0])
+            d[0] += plan_len(ln.pts) / 1000
+            d[1] += len3(ln.pts) / 1000
+    return {
+        layer: {
+            kind: {
+                key: {"plan_m": round(v[0], 2), "len3d_m": round(v[1], 2)}
+                for key, v in sorted(rows.items())
+            }
+            for kind, rows in kinds.items()
+        }
+        for layer, kinds in acc.items()
+    }
+
+
 def lengths_by_system(res: Result, apt: int | str | None = "all") -> dict[str, dict[str, float]]:
     """Длины по системам (план и 3D, м): по всем линиям, либо только линиям данной квартиры."""
     out: dict[str, dict[str, float]] = {}

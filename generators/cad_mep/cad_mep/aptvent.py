@@ -14,10 +14,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from cad_mep.result import Line3D, NodeMark
+from cad_mep.result import Line3D, NodeMark, Pt
 from cad_mep.risers import RiserEntry
 from cad_mep.rooms import Apartment, Shaft
 from cad_mep.route import node_path, spt, tree_chains
+from cad_mep.topology import crossing_count
+from cad_mep.treeoff import offset_tree
 
 if TYPE_CHECKING:
     from cad_mep.systems import Planner
@@ -93,8 +95,14 @@ def note_floor_unknown(pl: Planner, systems: tuple[str, ...]) -> None:
         )
 
 
-def _rooms(pl: Planner, ap: Apartment, regex: re.Pattern[str]) -> list[Grille]:
-    """Помещения квартиры по названию из экспликации: узел сетки у центра помещения."""
+def _rooms(
+    pl: Planner, ap: Apartment, regex: re.Pattern[str], shift_mm: float = 0.0
+) -> list[Grille]:
+    """Помещения квартиры по названию из экспликации: узел сетки у центра помещения.
+
+    shift_mm — сдвиг решётки по x от центра (МО в кухне не совпадает с VZH); узел сдвинутой
+    точки не найден — решётка остаётся у центра.
+    """
     radius = pl.p.num("vent_grille_node_radius_mm")
     pts: dict[str, list[tuple[float, float]]] = {}
     comp_of: dict[str, int] = {}
@@ -110,7 +118,11 @@ def _rooms(pl: Planner, ap: Apartment, regex: re.Pattern[str]) -> list[Grille]:
     for rid in sorted(pts):
         cx = sum(p[0] for p in pts[rid]) / len(pts[rid])
         cy = sum(p[1] for p in pts[rid]) / len(pts[rid])
-        node = pl.rg.node(cx, cy, r_mm=radius, comp=comp_of[rid])
+        node = None
+        if shift_mm:
+            node = pl.rg.node(cx + shift_mm, cy, r_mm=radius, comp=comp_of[rid])
+        if node is None:
+            node = pl.rg.node(cx, cy, r_mm=radius, comp=comp_of[rid])
         if node is not None and node not in taken:
             taken.add(node)
             out.append(Grille(rid, pl.expl[rid].name, node))
@@ -162,6 +174,59 @@ def _lead(pl: Planner, slot: Slot, z: float, node: int) -> None:
     pl.res.lines[-1].size = size_of(slot.entry)
 
 
+def as_tree(paths: list[list[int]]) -> list[list[int]]:
+    """Пути от одного корня сводятся к дереву: у каждого узла один родитель.
+
+    Кратчайшие пути по сетке к разным целям могут идти через одни узлы разными рядами
+    (лесенка из параллельных цепочек через 50 мм). Новый путь берёт готовый маршрут до последнего
+    своего узла, уже лежащего в дереве, и добавляет только хвост. Сначала самые длинные пути:
+    магистраль задаёт ряд, короткие ответвления примыкают к ней.
+    """
+    parent: dict[int, int | None] = {}
+    out: list[list[int]] = []
+    for path in sorted(paths, key=lambda q: -len(q)):
+        if not path:
+            continue
+        if not parent:
+            parent[path[0]] = None
+        elif path[0] not in parent:
+            out.append(path)  # другой корень — оставляем как есть
+            continue
+        last = max((i for i, n in enumerate(path) if n in parent), default=0)
+        head: list[int] = []
+        cur: int | None = path[last]
+        while cur is not None:
+            head.append(cur)
+            cur = parent[cur]
+        head.reverse()
+        full = [*head, *path[last + 1 :]]
+        for a, b in zip(full, full[1:], strict=False):
+            parent.setdefault(b, a)
+        out.append(full)
+    return out
+
+
+def _lane_offset(
+    pl: Planner, layer: str, chains: list[list[Pt]], root: Pt, fixed: list[list[Pt]]
+) -> float:
+    """Смещение полосы коридорного дерева: по умолчанию слоя; даёт новые пересечения линий слоя —
+    следующее из vent_lane_try_mult (кратно умолчанию), без новых пересечений; иначе умолчание."""
+    base = pl.offsets.get(layer, 0.0)
+    tol = pl.p.num("topo_end_tol_mm")
+    was = crossing_count(fixed, tol)
+    for mult in (1.0, *pl.p.nums("vent_lane_try_mult")):
+        off = base * mult
+        shifted = offset_tree(chains, root, off, False)
+        if crossing_count(fixed + shifted, tol) <= was:
+            return off
+    pl.issue(
+        "vent_lane_crossing",
+        f"{layer}: полоса коридорного дерева пересекает линии слоя при всех пробных смещениях, "
+        "оставлено смещение слоя",
+    )
+    return base
+
+
 def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]]) -> None:
     slots = active_slots(pl, system)
     if not slots:
@@ -171,10 +236,11 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
     regex = re.compile(
         pl.p.text("vent_mo_room_regex" if system == "MO" else "vent_exhaust_room_regex")
     )
+    shift = pl.p.num("vent_mo_grille_shift_mm") if system == "MO" else 0.0
     # внутри квартиры — дерево от МОП-стороны входной двери до решёток
     inner: dict[int, tuple[list[Grille], list[list[int]]]] = {}
     for ap in pl.m.apts.values():
-        grilles = _rooms(pl, ap, regex)
+        grilles = _rooms(pl, ap, regex, shift)
         if ap.idx not in pl.entry:
             pl.issue(
                 "vent_no_path",
@@ -219,14 +285,28 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
     by_slot: dict[tuple[str, str], list[int]] = {}
     for ai, slot in pick.items():
         by_slot.setdefault((slot.shaft.id, slot.key), []).append(ai)
+    fixed: list[list[Pt]] = [
+        [(x, y) for x, y, _ in ln.pts] for ln in pl.res.lines if ln.layer == layer
+    ]
+    for ai in sorted(pick):  # линии внутри квартир строятся ниже, но пересекать их нельзя
+        fixed += tree_chains(rg, inner[ai][1], pl.simplify)
     for slot in slots:
         apt_ids = sorted(by_slot.get((slot.shaft.id, slot.key), []))
         if not apt_ids:
             continue
         n0 = corridor[apt_ids[0]][0]
         _lead(pl, slot, z, n0)
-        chains = tree_chains(rg, [corridor[a] for a in apt_ids], pl.simplify)
-        pl.add_chains(layer, chains, z, None, pl.node_xy(n0))
+        chains = tree_chains(rg, as_tree([corridor[a] for a in apt_ids]), pl.simplify)
+        root = pl.node_xy(n0)
+        off = _lane_offset(pl, layer, chains, root, fixed)
+        base = pl.offsets.get(layer, 0.0)
+        pl.offsets[layer] = off  # add_chains берёт смещение слоя из planner
+        try:
+            first = len(pl.res.lines)
+            pl.add_chains(layer, chains, z, None, root)
+        finally:
+            pl.offsets[layer] = base
+        fixed += [[(x, y) for x, y, _ in ln.pts] for ln in pl.res.lines[first:]]
     for ai in sorted(pick):
         ap, slot = pl.m.apts[ai], pick[ai]
         reached, paths = inner[ai]

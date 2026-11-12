@@ -420,7 +420,7 @@ def _fr_lines(
                 pts.append((lx, ly, z_door))
             pts.append((end[0], end[1], z_door))
             pl.res.nodes.append(
-                NodeMark("M-NODE", "fixture", end, z_door, ap.idx, "cooling", label="ввод фреона")
+                NodeMark("M-NODE", "ac_inlet", end, z_door, ap.idx, "cooling", label="ввод фреона")
             )
         out.append(Line3D(FR, pts, ap.idx, "route"))
         pl.res.nodes.append(
@@ -543,7 +543,7 @@ def _drain(pl: Planner, g: Grid2, niche: Niche, unit_nodes: list[int]) -> list[L
         x, y = float(rg.xy[q[-1]][0]), float(rg.xy[q[-1]][1])
         z_end = z_stack + slope * dist[(round(x), round(y))]
         res.nodes.append(
-            NodeMark("M-NODE", "fixture", (x, y), z_end, None, "drain", label="слив конденсата")
+            NodeMark("M-NODE", "ac_drain", (x, y), z_end, None, "drain", label="слив конденсата")
         )
     for ch in tree_chains(rg, paths, pl.simplify):
         pts3: list[Pt3] = [
