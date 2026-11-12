@@ -189,10 +189,10 @@ def _z_by_layer(out: Path) -> dict[str, set[int]]:
 
 def test_routes3d_heights_follow_params(run_a: Path) -> None:
     params = load_params(None)
-    assert params.num("z_heat_mm") == 50
+    assert params.num("z_heat_mm") == -55  # ось в стяжке, ниже чистого пола
     z_heat = round(params.num("z_heat_mm"))
     by_layer = _z_by_layer(run_a)
-    assert by_layer["M-OV-T1"] >= {z_heat} and min(by_layer["M-OV-T1"]) >= 0
+    assert by_layer["M-OV-T1"] >= {z_heat} and min(by_layer["M-OV-T1"]) >= -100  # не ниже плиты
     assert TIER1 in by_layer["M-PT-AUP"] and TIER2 not in by_layer["M-PT-AUP"]
     for layer in ("M-PT-VPV", "M-VK-V1", "M-VK-T3", "M-VK-T4"):
         assert TIER2 in by_layer[layer], layer  # ярус 2, ниже АУП
@@ -208,7 +208,7 @@ def test_slab_thickness_shifts_tiers(inputs: dict[str, Path], run_a: Path, tmp_p
     by_layer = _z_by_layer(out)
     assert TIER1 - 40 in by_layer["M-PT-AUP"]
     assert TIER2 - 40 in by_layer["M-VK-T4"] and TIER2 - 40 in by_layer["M-PT-VPV"]
-    assert by_layer["M-OV-T1"] >= {50}  # отопление в стяжке не сдвигается
+    assert by_layer["M-OV-T1"] >= {-55}  # отопление в стяжке не сдвигается
     assert _routes3d(out)["slab_bottom_mm"] == SLAB_BOTTOM - 40
     data = json.loads((out / "candidate.json").read_text(encoding="utf-8"))
     assert "slab_thickness_assumed" not in [i["code"] for i in data["issues"]]
@@ -267,7 +267,7 @@ def test_candidate_elevation_levels(candidate: dict[str, object]) -> None:
     levels = elev["levels_mm"]
     assert isinstance(levels, dict)
     assert levels["ceiling_m"] == ELEVATION + TIER2  # прежнее поле: теперь ярус 2
-    assert levels["heating_m"] == ELEVATION + 50
+    assert levels["heating_m"] == ELEVATION - 55
     assert levels["meter_m"] == ELEVATION + TIER2  # узел учёта — за потолком коридора
 
 

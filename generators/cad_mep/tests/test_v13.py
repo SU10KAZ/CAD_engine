@@ -64,3 +64,16 @@ def test_meter_apartment_wall_keeps_old_behaviour(
     assert isinstance(elev, dict)
     levels = elev["levels_mm"]
     assert isinstance(levels, dict) and levels["meter_m"] == ELEVATION + 1000
+
+
+# ---------- 2. отопление в стяжке
+def test_heating_axis_in_screed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = _build(tmp_path, monkeypatch)
+    z_heat = ELEVATION - 55
+    beams = [ln for ln in b.res.lines if ln.layer in ("M-OV-T1", "M-OV-T2") and ln.kind != "riser"]
+    assert beams and {p[2] for ln in beams for p in ln.pts} == {z_heat}
+    # ось в пироге пола: выше верха плиты (пол − конструкция пола) и ниже чистого пола
+    finish = b.pl.levels.floor_finish_mm
+    assert finish is not None and ELEVATION - finish < z_heat < ELEVATION
+    heat = [n for n in b.res.nodes if n.system == "heating" and n.layer == "M-NODE"]
+    assert heat and {n.z for n in heat} == {z_heat}
