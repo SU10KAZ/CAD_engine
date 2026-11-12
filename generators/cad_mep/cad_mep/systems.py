@@ -21,6 +21,7 @@ from cad_mep import (
     levels,
     riserplan,
     riserplan_air,
+    shaftlayout,
     smoke,
 )
 from cad_mep.dxfin import Door
@@ -387,19 +388,55 @@ class Planner:
                 self.riser(sh, "M-VK-K1")
 
     # ---------- стояки (вертикали на весь этаж) с разносом
+    def riser_outer_mm(self, layer: str, tag: RiserEntry | None) -> float:
+        """Наружный габарит стояка: размер реестра + 2 изоляции; нет размера — умолчание."""
+        size: float | None = None
+        if tag is not None:
+            if tag.dn_mm is not None:
+                size = float(tag.dn_mm)
+            elif tag.d_mm is not None:
+                size = float(tag.d_mm)
+            elif tag.section_mm is not None:
+                size = float(max(tag.section_mm))
+        if size is None:
+            return self.p.num("riser_default_d_mm")
+        return size + 2 * self.p.num_map("riser_insulation_mm").get(layer, 0.0)
+
+    def _riser_points(self, sh: Shaft, keys: list[str]) -> list[Pt]:
+        """Центры стояков шахты: ряд по длинной стороне контура; не помещаются — прежний шаг."""
+        n = len(keys)
+        cx, cy = sh.centroid
+        if n == 1:
+            return [(cx, cy)]
+        sizes = [
+            self.riser_outer_mm(self.slot_layer[(sh.id, key)], self.slot_tag.get((sh.id, key)))
+            for key in keys
+        ]
+        gap = self.p.num("riser_gap_mm")
+        if sh.contour is not None:
+            pts = shaftlayout.layout(sh.contour, sizes, gap)
+            if pts is not None:
+                return pts
+            fr = shaftlayout.frame_of(sh.contour)
+            size_txt = f"{fr.length:.0f}×{fr.width:.0f} мм" if fr else "не определён"
+            self.issue(
+                "riser_shaft_overfill",
+                f"справка: шахта {sh.id}: {n} стояков, сумма габаритов с зазорами "
+                f"{shaftlayout.total_mm(sizes, gap):.0f} мм, контур {size_txt} — не помещаются, "
+                f"оставлен прежний шаг {self.p.num('riser_step_mm'):.0f} мм по центру шахты",
+            )
+        step = self.p.num("riser_step_mm")
+        return [(cx + (k - (n - 1) / 2) * step, cy) for k in range(n)]
+
     def finalize_risers(self) -> None:
         by_id = {s.id: s for s in self.m.shafts}
-        step = self.p.num("riser_step_mm")
         for sid in sorted(self.riser_x):
             d = self.riser_x[sid]
             sh = by_id[sid]
-            n = len(d)
             used: list[dict[str, object]] = []
-            for key, k in d.items():
+            for (key, _k), (x, y) in zip(d.items(), self._riser_points(sh, list(d)), strict=True):
                 lay = self.slot_layer[(sid, key)]
                 tag = self.slot_tag.get((sid, key))
-                dx = (k - (n - 1) / 2) * step
-                x, y = sh.centroid[0] + dx, sh.centroid[1]
                 self.res.lines.append(
                     Line3D(lay, [(x, y, self.zf), (x, y, self.zf + self.h)], None, "riser")
                 )

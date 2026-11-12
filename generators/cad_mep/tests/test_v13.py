@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import math
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
+from shapely import affinity
+from shapely.geometry import Point, Polygon, box
 
+from cad_mep import shaftlayout
 from cad_mep.result import NodeMark
 from tests.test_generator import ELEVATION, SLAB_BOTTOM, TIER2
 from tests.test_vent_smoke import REGISTRY, Built, _build
@@ -113,3 +117,70 @@ def test_no_valve_on_duct_axis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     nos = [n for n in b.res.nodes if n.kind == "valve_no"]
     assert nos and {n.z for n in nos} == {VENT_AXIS_Z}
     assert "NO" not in b.pl.p.num_map("valve_z_mm")
+
+
+# ---------- 5. раскладка стояков в шахте по диаметру
+def test_layout_row_along_long_side_with_diameter_step() -> None:
+    contour = box(0, 0, 1000, 300)
+    pts = shaftlayout.layout(contour, [100, 150, 100], 50)
+    assert pts is not None
+    xs = [p[0] for p in pts]
+    assert xs == sorted(xs) and {round(p[1]) for p in pts} == {150}
+    assert [round(q - a) for a, q in pairwise(xs)] == [175, 175]
+    assert round((xs[0] + xs[-1]) / 2) == 500  # ряд по центру контура
+    one = shaftlayout.layout(contour, [100], 50)
+    assert one is not None and one[0] == pytest.approx((500, 150))
+
+
+def test_layout_follows_rotated_contour() -> None:
+    contour = affinity.rotate(box(0, 0, 1000, 300), 90, origin=(0, 0))  # длинная сторона по Y
+    pts = shaftlayout.layout(contour, [100, 100], 50)
+    assert pts is not None
+    assert abs(pts[1][1] - pts[0][1]) == pytest.approx(150) and pts[0][0] == pytest.approx(
+        pts[1][0]
+    )
+    assert all(contour.contains(Point(p)) for p in pts)
+
+
+def test_layout_second_row_when_no_room_in_length() -> None:
+    contour = box(0, 0, 450, 400)
+    pts = shaftlayout.layout(contour, [150, 150, 150], 50)
+    assert pts is not None
+    assert len({round(p[1]) for p in pts}) == 2  # два ряда по короткой стороне
+    assert [round(p[0]) for p in pts][:2] != [round(p[0]) for p in pts][2:]
+    for p, d in zip(pts, [150, 150, 150], strict=True):
+        assert contour.contains(Point(p).buffer(d / 2))
+
+
+def test_layout_none_when_it_does_not_fit() -> None:
+    assert shaftlayout.layout(box(0, 0, 400, 250), [150, 150, 150], 50) is None
+    assert shaftlayout.layout(Polygon([(0, 0), (10, 0), (10, 10)]), [], 50) is None
+
+
+def test_shaft_risers_inside_contour_and_overfill_issue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch, hall=True)
+    by_id = {s.id: s for s in b.pl.m.shafts}
+    overfull = {
+        i.message.split()[2].rstrip(":") for i in b.res.issues if i.code == "riser_shaft_overfill"
+    }
+    assert overfull == {"S02", "S04"}  # три воздуховода в шахте 375×250 / 400×250 не помещаются
+    step = b.pl.p.num("riser_step_mm")
+    by_shaft: dict[str, list[NodeMark]] = {}
+    for n in b.res.nodes:
+        if n.layer == "M-RISER":
+            sh = min(
+                by_id.values(),
+                key=lambda s: math.hypot(s.centroid[0] - n.xy[0], s.centroid[1] - n.xy[1]),
+            )
+            by_shaft.setdefault(sh.id, []).append(n)
+    for sid, nodes in by_shaft.items():
+        contour = by_id[sid].contour
+        assert contour is not None
+        if sid in overfull:  # прежний шаг по X от центра
+            xs = sorted(n.xy[0] for n in nodes)
+            assert [round(q - a) for a, q in pairwise(xs)] == [round(step)] * (len(xs) - 1)
+        else:
+            assert all(contour.buffer(1).contains(Point(n.xy)) for n in nodes), sid
+    assert len(by_shaft["S03"]) == 4 and len({round(n.xy[1]) for n in by_shaft["S03"]}) == 2

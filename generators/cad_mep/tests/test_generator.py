@@ -122,6 +122,7 @@ A4_ISSUES = {
 INFO_ISSUES = {
     "heat_ov_shafts_unused",
     "risers_registry_missing",
+    "riser_shaft_overfill",  # справка: стояки не помещаются в контур шахты по габаритам
     "slab_thickness_assumed",
     *A4_ISSUES,
     "ac_source_not_found",  # на плане нет технической ниши: фреон не строится
