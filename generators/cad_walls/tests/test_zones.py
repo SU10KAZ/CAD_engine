@@ -83,3 +83,40 @@ def test_cli_rejects_broken_zones(tmp_path: Path, capsys: object) -> None:
     zones = _zones_file(tmp_path, [{"kind": "room_mop", "shell": [[0, 0], [1, 1]]}])
     code = main(["--dxf", str(dxf), "--out", str(tmp_path / "w.json"), "--zones", str(zones)])
     assert code == 2
+
+
+def _slab_obj(doc: dict[str, object]) -> dict[str, object]:
+    return cast(dict[str, object], doc["slab"])
+
+
+def _codes(doc: dict[str, object]) -> list[str]:
+    checks = cast(dict[str, object], doc["checks"])
+    return [str(w["code"]) for w in cast(list[dict[str, str]], checks["warnings"])]
+
+
+def test_no_zones_warns_and_marks_slab_for_review(tmp_path: Path) -> None:
+    doc = _build(tmp_path, None)
+    slab = _slab_obj(doc)
+    assert (slab["basis"], slab["needs_review"]) == ("walls_only", True)
+    assert _codes(doc).count("slab_without_zones") == 1
+
+
+def test_empty_zones_file_warns_like_no_zones(tmp_path: Path) -> None:
+    doc = _build(tmp_path, _zones_file(tmp_path, []))
+    assert _slab_obj(doc)["basis"] == "walls_only"
+    assert "slab_without_zones" in _codes(doc)
+
+
+def test_door_only_zones_count_as_no_zones(tmp_path: Path) -> None:
+    room = [[200, 200], [19800, 200], [19800, 7800], [200, 7800]]
+    doc = _build(tmp_path, _zones_file(tmp_path, [{"kind": "door", "shell": room}]))
+    assert _slab_obj(doc)["needs_review"] is True
+    assert "slab_without_zones" in _codes(doc)
+
+
+def test_zones_given_no_warning_and_basis_zones(tmp_path: Path) -> None:
+    room = [[200, 200], [19800, 200], [19800, 7800], [200, 7800]]
+    doc = _build(tmp_path, _zones_file(tmp_path, [{"kind": "room_apartment", "shell": room}]))
+    slab = _slab_obj(doc)
+    assert (slab["basis"], slab["needs_review"]) == ("zones", False)
+    assert "slab_without_zones" not in _codes(doc)

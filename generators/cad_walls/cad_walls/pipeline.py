@@ -21,7 +21,7 @@ from cad_walls.heights import resolve_heights
 from cad_walls.legend import Legend, MaterialHint, material_hints, read_legend
 from cad_walls.openings import Opening, build_openings, lintel_material
 from cad_walls.params import Params, load_params
-from cad_walls.slab import SlabData, build_slab, lintel_shell, rect_along
+from cad_walls.slab import BASIS_ZONES, SlabData, build_slab, lintel_shell, rect_along
 from cad_walls.version import GENERATOR_VERSION, SCHEMA
 from cad_walls.zones import read_zones
 
@@ -128,6 +128,8 @@ def _slab(data: SlabData) -> dict[str, object] | None:
         "shell": _ring(data.shell.exterior.coords),
         "area_mm2": _r(data.shell.area),
         "close_radius_mm": _r(data.close_radius),
+        "basis": data.basis,
+        "needs_review": data.basis != BASIS_ZONES,
     }
 
 

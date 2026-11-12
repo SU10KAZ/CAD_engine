@@ -23,6 +23,8 @@ from cad_walls.errors import Issue
 from cad_walls.params import Params
 
 MITRE = "mitre"
+BASIS_ZONES = "zones"
+BASIS_WALLS_ONLY = "walls_only"
 SIMPLIFY_TOL_MM = 0.05
 
 
@@ -34,6 +36,8 @@ class SlabData:
     holes: list[Polygon]
     close_radius: float
     issues: list[Issue]
+    # основа контура: `zones` — зоны вошли в контур, `walls_only` — зон нет, контур по стенам
+    basis: str = BASIS_WALLS_ONLY
 
 
 def _union(polygons: list[Polygon]) -> BaseGeometry:
@@ -89,7 +93,9 @@ def build_slab(polygons: list[Polygon], p: Params, zones: Sequence[Polygon] = ()
     """Контур плиты и отверстия-кандидаты по полигонам стен (кладка и монолит вместе).
 
     Зоны помещений расширяются на `slab_zone_buffer_mm` и входят только в контур плиты;
-    отверстия-кандидаты ищутся по стенам.
+    отверстия-кандидаты ищутся по стенам. Без зон контур строится только по стенам: он режет
+    комнаты у фасада, поэтому выход помечается `basis = walls_only` и предупреждением
+    `slab_without_zones`.
     """
     radius = p.num("slab_close_radius_mm")
     if not polygons:
@@ -102,7 +108,16 @@ def build_slab(polygons: list[Polygon], p: Params, zones: Sequence[Polygon] = ()
     shell, radius, issues = _contour(contour_src, radius, p)
     if shell is None:
         return SlabData(None, [], radius, [Issue("slab_missing", "контур плиты не построен")])
-    return SlabData(shell, _holes(union, shell, p), radius, issues)
+    if not grown:
+        issues.append(
+            Issue(
+                "slab_without_zones",
+                "зоны помещений не переданы: контур плиты построен только по стенам и может "
+                "резать комнаты у фасада, объём плиты требует проверки",
+            )
+        )
+    basis = BASIS_ZONES if grown else BASIS_WALLS_ONLY
+    return SlabData(shell, _holes(union, shell, p), radius, issues, basis)
 
 
 def _compactness(shell: Polygon | None, hull_area: float) -> float:

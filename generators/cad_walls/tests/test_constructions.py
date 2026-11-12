@@ -34,7 +34,9 @@ def _assert_area_matches(doc: Doc, expected: float) -> None:
     assert _f(checks["area_union_mm2"]) == pytest.approx(expected, rel=1e-3)
     assert _f(checks["area_constructions_mm2"]) == pytest.approx(expected, rel=1e-3)
     assert _f(checks["residue_ratio"]) <= 1e-3
-    assert checks["warnings"] == []
+    # Зон на синтетике нет: предупреждение о плите по стенам ожидаемо, прочих быть не должно.
+    codes = [w["code"] for w in cast(list[dict[str, str]], checks["warnings"])]
+    assert [c for c in codes if c != "slab_without_zones"] == []
 
 
 def test_straight_wall_100(tmp_path: Path) -> None:
