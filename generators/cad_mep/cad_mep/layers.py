@@ -23,6 +23,7 @@ ROUTE_LAYERS: dict[str, tuple[str, int]] = {
     "M-PD-DU": ("smoke", 10),
     "M-PD-KDU": ("smoke", 210),
     "M-PD-DP": ("smoke", 170),
+    "M-KV-FR": ("cooling", 4),
 }
 MARK_LAYERS: dict[str, int] = {"M-NODE": 4, "M-RISER": 7}
 WALL_LAYER = "A-WALL"

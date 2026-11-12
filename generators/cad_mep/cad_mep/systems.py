@@ -381,6 +381,7 @@ class Planner:
             riserplan.place_water(self, self.registry)
             riserplan.place_fire(self, self.registry)
             riserplan_air.place_extra(self, self.registry)
+        # v12: разводки по квартирам и помещениям (А4, этап Б) — вызовы модулей ниже
         # канализация К1 из реестра заменяет автоматическую по подписям ВК
         if self.registry is None or not any(e.system == "K1" for e in self.registry):
             self.sewer()

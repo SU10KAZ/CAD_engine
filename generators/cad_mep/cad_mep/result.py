@@ -19,12 +19,14 @@ class Line3D:
     pts: list[Pt3]
     apt: int | None = None  # None — общий участок / стояк
     kind: str = "route"  # route | jumper | riser | leadin
+    dn_mm: int | None = None  # условный диаметр трубы, если известен
+    size: str | None = None  # сечение воздуховода/короба «AxB» или «ØD», если известно
 
 
 @dataclass
 class NodeMark:
     layer: str  # M-NODE | M-RISER
-    kind: str  # collector | device | meter | riser | cabinet | pk | valve_nz | valve_no
+    kind: str  # collector | device | meter | riser | cabinet | pk | valve_nz | valve_no | fixture | grille | unit
     xy: Pt
     z: float
     apt: int | None = None
