@@ -8,7 +8,7 @@
 
 - `generators/cad_walls/` — конструкции (кладка, монолит, плиты, перемычки) и 3D DXF этажа по DXF вида.
 - `generators/cad_mep/` — авторазметка зон (квартиры, помещения, МОП, машино-места) и трассы инженерных систем. Разрезы АР (`run_sections.py`) —
-  уровни и высоты окон по размерным цепочкам, схема `cad_sections.v3` ([INTEGRATION_CONTRACT.md](INTEGRATION_CONTRACT.md), п. 12).
+  уровни и высоты окон по размерным цепочкам, схема `cad_sections.v3` ([INTEGRATION_CONTRACT.md](INTEGRATION_CONTRACT.md), п. 13).
 
 Перенесены из Quantor (`tools/cad_*`) с историей 2026-11-11 (ADR-0044 Quantor). Запуск — тем же
 интерпретатором, что и движок; `cad_walls` подключает соседний `generators/cad_mep`. Потребитель пинует коммит
