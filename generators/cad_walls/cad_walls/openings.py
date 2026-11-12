@@ -56,6 +56,8 @@ LINTEL_OVERLAP_TOL_MM2 = 25.0
 LINTEL_FIT_STEPS = 8
 # Окно из слоя окон: разрыв стены, перекрывающий не меньше этой доли пролёта, — само окно
 WINDOW_GAP_OVERLAP = 0.5
+# Окно по пролёту, из которого вычтены двери: остаток короче этого — окна нет (одна дверь)
+WINDOW_MIN_REST_MM = 300.0
 
 Pt = tuple[float, float]
 Seg = tuple[Pt, Pt]
@@ -1009,6 +1011,45 @@ def _gap_overlap(
     return max(0.0, min(s + half, length / 2) - max(s - half, -length / 2)) / length
 
 
+def _door_interval(
+    door: Opening,
+    center: Pt,
+    direction: tuple[float, float],
+    depth: float,
+    cos_split: float,
+) -> tuple[float, float] | None:
+    """Участок пролёта вдоль его оси, занятый дверью, в координатах от центра пролёта.
+
+    Дверь стоит в пролёте, если она соосна ему (направление и поперечное смещение не больше
+    полутолщины, как у разрыва) и перекрывает пролёт вдоль оси не меньше чем на половину своей
+    ширины. Дверь без направления или без ширины в пролёте не стоит.
+    """
+    if door.direction is None or door.width <= 0:
+        return None
+    if abs(door.direction[0] * direction[0] + door.direction[1] * direction[1]) < cos_split:
+        return None
+    point = door.axis_point or door.center
+    dx, dy = point[0] - center[0], point[1] - center[1]
+    s = dx * direction[0] + dy * direction[1]
+    u = abs(-dx * direction[1] + dy * direction[0])
+    if u > (depth + (door.thickness or depth)) / 2:
+        return None
+    return s - door.width / 2, s + door.width / 2
+
+
+def _bay_rest(length: float, doors: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Остатки пролёта [-length/2, length/2] после вычитания участков дверей, слева направо."""
+    rest: list[tuple[float, float]] = []
+    cursor = -length / 2
+    for lo, hi in sorted(doors):
+        if lo > cursor:
+            rest.append((cursor, min(lo, length / 2)))
+        cursor = max(cursor, hi)
+    if cursor < length / 2:
+        rest.append((cursor, length / 2))
+    return [(a, b) for a, b in rest if b - a > 0]
+
+
 def apply_windows(
     cons: list[Construction], openings: list[Opening], windows: list[WindowBay], p: Params
 ) -> tuple[list[Opening], list[Issue]]:
@@ -1016,7 +1057,9 @@ def apply_windows(
 
     Пролёт без такого разрыва — окно `no_data`: ширина — длина пролёта, перемычка — прямоугольник
     пролёта, хозяин — конструкция под ним; хозяина нет — пролёт пропущен с предупреждением.
-    Двери и другие разрывы не меняются.
+    Дверь, стоящая в таком пролёте (`_door_interval`), вычитается из него: окно строится по
+    наибольшему остатку не короче `WINDOW_MIN_REST_MM`, иначе окна нет; в обоих случаях —
+    предупреждение `window_bay_door_overlap`. Двери и другие разрывы не меняются.
     """
     if not windows:
         return openings, []
@@ -1052,7 +1095,36 @@ def apply_windows(
                 bay.bay_id,
             )
             continue
-        host = _window_host(bay.rect, direction, cons, tree, cos_split)
+        width, wcenter, wrect = length, center, bay.rect
+        covered = [
+            (op.id, span)
+            for op in openings
+            if op.kind == "door"
+            and (span := _door_interval(op, center, direction, depth, cos_split)) is not None
+            and min(span[1], length / 2) - max(span[0], -length / 2) >= op.width / 2
+        ]
+        if covered:
+            rest = _bay_rest(length, [span for _, span in covered])
+            lo, hi = max(rest, key=lambda r: r[1] - r[0], default=(0.0, 0.0))
+            left = hi - lo
+            ids = ", ".join(sorted(door_id for door_id, _ in covered))
+            issues.append(
+                Issue(
+                    "window_bay_door_overlap",
+                    f"пролёт окна {bay.bay_id}: в пролёте дверь {ids}, длина пролёта "
+                    f"{length:.0f} мм, остаток для окна {left:.0f} мм"
+                    + ("" if left >= WINDOW_MIN_REST_MM else ", окно не построено"),
+                )
+            )
+            if left < WINDOW_MIN_REST_MM:
+                continue
+            mid = (lo + hi) / 2
+            width = left
+            wcenter = (center[0] + direction[0] * mid, center[1] + direction[1] * mid)
+            ring = _bay_ring(wcenter, direction, width, depth)
+            if ring:
+                wrect = Polygon(ring)
+        host = _window_host(wrect, direction, cons, tree, cos_split)
         if host is None:
             issues.append(
                 Issue(
@@ -1068,15 +1140,15 @@ def apply_windows(
                 status="no_data",
                 host_id=host.id,
                 adjacent_ids=[host.id],
-                width=length,
+                width=width,
                 width_source="window_bay",
                 thickness=host.thickness,
                 block_name=None,
                 handle=bay.handle,
-                center=_round_pt(np.asarray(center, dtype=np.float64)),
+                center=_round_pt(np.asarray(wcenter, dtype=np.float64)),
                 direction=direction,
-                axis_point=_round_pt(np.asarray(center, dtype=np.float64)),
-                lintel=_bay_ring(center, direction, length, depth),
+                axis_point=_round_pt(np.asarray(wcenter, dtype=np.float64)),
+                lintel=_bay_ring(wcenter, direction, width, depth),
                 bay_id=bay.bay_id,
             )
         )

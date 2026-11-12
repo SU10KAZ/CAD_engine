@@ -134,6 +134,67 @@ def test_small_overlap_keeps_gap_and_bay_is_no_data(tmp_path: Path) -> None:
     assert "window" not in gap
 
 
+def _door_bay_doc(
+    doc: Drawing, msp: Modelspace, door_x0: float, door_x1: float, bay: tuple[float, float]
+) -> None:
+    """Стена с дверным разрывом [door_x0, door_x1] и пролёт окна bay вдоль неё."""
+    synth.add_rect(msp, synth.MASONRY, 0, 0, door_x0, 100)
+    synth.add_rect(msp, synth.MASONRY, door_x1, 0, 6000, 100)
+    synth.add_door(doc, msp, "AR_DOOR_BLOCK_W", door_x0, -400, door_x1, 500)
+    _add_bay(doc, msp, "GLAZING_BAY_011", bay[0], 0, bay[1], 100)
+
+
+def test_door_in_bay_leaves_window_on_larger_rest(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    _door_bay_doc(doc, msp, 1050, 1950, (0, 3300))
+    out = synth.run(tmp_path, doc)
+    (door,) = _ops(out, "door")
+    (window,) = _ops(out, "window")
+    assert door["status"] == "ok"
+    assert _f(door["width_mm"]) == pytest.approx(900, abs=2)
+    assert (window["status"], window["width_source"]) == ("no_data", "window_bay")
+    assert _f(window["width_mm"]) == pytest.approx(1350, abs=2)
+    assert window["window"] == {"bay_id": "GLAZING_BAY_011"}
+    centre = cast(list[float], window["center"])
+    assert centre[0] == pytest.approx(2625, abs=2)
+    xs = [p[0] for p in cast(list[list[float]], window["lintel"])]
+    assert (min(xs), max(xs)) == pytest.approx((1950, 3300), abs=2)
+    warnings = cast(list[Obj], cast(Obj, out["checks"])["warnings"])
+    (item,) = [w for w in warnings if w["code"] == "window_bay_door_overlap"]
+    assert "GLAZING_BAY_011" in str(item["message"])
+    assert str(door["id"]) in str(item["message"])
+
+
+def test_door_covering_bay_removes_window(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    # дверь 1000..2800 в пролёте 900..3000: остатки 100 и 200 мм — меньше 300
+    _door_bay_doc(doc, msp, 1000, 2800, (900, 3000))
+    out = synth.run(tmp_path, doc)
+    assert [o["kind"] for o in _ops(out)] == ["door"]
+    assert _codes(out).count("window_bay_door_overlap") == 1
+
+
+def test_door_beside_bay_keeps_window(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    # дверь 3000..3900 рядом с пролётом 800..2300, без перекрытия
+    _door_bay_doc(doc, msp, 3000, 3900, (800, 2300))
+    out = synth.run(tmp_path, doc)
+    assert sorted(str(o["kind"]) for o in _ops(out)) == ["door", "window"]
+    (window,) = _ops(out, "window")
+    assert _f(window["width_mm"]) == pytest.approx(1500, abs=2)
+    assert "window_bay_door_overlap" not in _codes(out)
+
+
+def test_door_slightly_inside_bay_is_not_in_bay(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    # дверь 2000..2900, пролёт 2800..4300: перекрытие 100 из 900 мм ширины двери
+    _door_bay_doc(doc, msp, 2000, 2900, (2800, 4300))
+    out = synth.run(tmp_path, doc)
+    (window,) = _ops(out, "window")
+    assert _f(window["width_mm"]) == pytest.approx(1500, abs=2)
+    assert "window_bay_door_overlap" not in _codes(out)
+
+
 def test_dxf_without_window_layer_is_unchanged(tmp_path: Path) -> None:
     doc, msp = synth.new_doc()
     synth.add_rect(msp, synth.MASONRY, 0, 0, 2000, 100)
