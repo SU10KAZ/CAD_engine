@@ -199,7 +199,9 @@ def test_dp_with_hall_and_without_target(
     built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dp = [ln for ln in built.lines("M-PD-DP") if ln.kind == "route"]
-    assert len(dp) >= 1 and {round(p[2]) for p in dp[0].pts} == {ELEVATION + 2500}
+    # горизонтали ДП — на оси воздуховодов за потолком; у клапана (отметка 2500) — вертикаль
+    assert len(dp) >= 1 and {round(p[2]) for ln in dp for p in ln.pts} == {AXIS_Z, ELEVATION + 2500}
+    assert all(len({round(p[2]) for p in ln.pts}) == 1 for ln in dp if ln.pts[0][2] == AXIS_Z)
     assert len(built.issues("smoke_dp_target_not_found")) == 1  # тамбура нет
     assert "ДП-2" in built.issues("smoke_dp_target_not_found")[0]
     assert len(built.issues("smoke_dp_section_unknown")) == 1

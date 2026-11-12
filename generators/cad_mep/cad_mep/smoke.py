@@ -27,12 +27,21 @@ DIAGONAL = ((1, 1), (1, -1), (-1, 1), (-1, -1))
 ORTHO = ((0, 1), (1, 0), (0, -1), (-1, 0))
 
 
-def _stub(pl: Planner, slot: Slot, z: float, node: int, size: str | None) -> None:
-    """Подводка от стояка до узла у шахты: горизонталь route на отметке клапана."""
+def _stub(
+    pl: Planner, slot: Slot, z: float, node: int, size: str | None, z_valve: float | None = None
+) -> None:
+    """Подводка от стояка до узла у шахты: горизонталь route на отметке z.
+
+    z_valve — отметка клапана, если она другая: у стояка подводка начинается вертикальным
+    участком от клапана до z.
+    """
     pl.leadin(slot.shaft, LAYER[slot.entry.system], z, node, slot.key)
     line = pl.res.lines[-1]
     line.kind = "route"
     line.size = size
+    if z_valve is not None and z_valve != z:
+        x, y, _ = line.pts[0]
+        line.pts.insert(0, (x, y, z_valve))
 
 
 def _walk(pl: Planner, sources: list[int]) -> np.ndarray:
@@ -154,7 +163,8 @@ def _target_nodes(pl: Planner, regex: re.Pattern[str]) -> list[int]:
 
 def _dp(pl: Planner) -> None:
     serves = _serves(pl)
-    z = pl.zf + pl.p.num_map("valve_z_mm")["DP"]
+    z_valve = pl.zf + pl.p.num_map("valve_z_mm")["DP"]
+    z = pl.z_vent  # горизонтали ДП — на оси воздуховодов за потолком (ИОС4.2), как у VZH
     stub = pl.p.num("smoke_dp_max_stub_mm")
     single = pl.p.num("smoke_dp_single_room_max_stub_mm")
     sizeless = False
@@ -181,7 +191,7 @@ def _dp(pl: Planner) -> None:
             long_stubs.append(f"{e.mark} {length / 1000:.1f} м")
         size = size_of(e)
         sizeless = sizeless or size is None
-        _stub(pl, slot, z, node, size)
+        _stub(pl, slot, z, node, size, z_valve)
         end = path[-1]
         if len(path) > 1:
             for ch in tree_chains(pl.rg, [path], pl.simplify):

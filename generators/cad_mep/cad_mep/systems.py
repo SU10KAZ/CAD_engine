@@ -75,6 +75,8 @@ class Planner:
         self.levels = levels.compute(
             params, floor_mm, height_mm, slab_thickness_mm, clear_height_mm
         )
+        # ось воздуховодов за потолком: низ плиты минус vent_axis_below_slab_mm (VZH, MO, VMOP, ДП)
+        self.z_vent = self.levels.slab_bottom_mm - params.num("vent_axis_below_slab_mm")
         self.z_tier1 = self.levels.tier1_mm  # АУП
         self.z_tier2 = self.levels.tier2_mm  # ВПВ, В1, Т3, Т4
         self.z_meter = floor_mm + params.num("z_meter_mm")
@@ -421,7 +423,10 @@ class Planner:
                     )
                 for ln, lead_sid, lead_key in self._leadins:
                     if lead_sid == sid and lead_key == key:
-                        ln.pts[0] = (x, y, ln.pts[0][2])
+                        x0, y0, z0 = ln.pts[0]
+                        ln.pts[0] = (x, y, z0)
+                        if len(ln.pts) > 2 and ln.pts[1][:2] == (x0, y0):  # вертикаль у стояка
+                            ln.pts[1] = (x, y, ln.pts[1][2])
                 used.append(
                     {
                         "layer": lay,

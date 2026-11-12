@@ -77,3 +77,30 @@ def test_heating_axis_in_screed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert finish is not None and ELEVATION - finish < z_heat < ELEVATION
     heat = [n for n in b.res.nodes if n.system == "heating" and n.layer == "M-NODE"]
     assert heat and {n.z for n in heat} == {z_heat}
+
+
+# ---------- 3. подпор ДП за потолком
+def test_dp_horizontals_on_duct_axis_valve_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch, hall=True)
+    dp = [ln for ln in b.res.lines if ln.layer == "M-PD-DP" and ln.kind == "route"]
+    assert dp
+    valve_z = ELEVATION + 2500
+    for ln in dp:
+        flat = [p for p in ln.pts if p[2] != VENT_AXIS_Z]
+        assert all(p[2] == valve_z for p in flat)
+        if flat:  # вертикаль у клапана: общий xy у отметки клапана и оси
+            assert len(ln.pts) >= 3 and ln.pts[0][2] == valve_z and ln.pts[1][2] == VENT_AXIS_Z
+            assert ln.pts[0][:2] == ln.pts[1][:2]
+    risers = [n for n in b.res.nodes if n.layer == "M-RISER" and n.system == "smoke"]
+    valves = [n for n in b.res.nodes if n.kind == "valve_nz" and n.system == "smoke"]
+    assert any(n.z == valve_z for n in valves)  # клапан ДП остался на своей отметке
+    for ln in dp:
+        if ln.pts[0][2] == valve_z:  # вертикаль начинается в точке стояка после разноса
+            assert any(
+                math.hypot(n.xy[0] - ln.pts[0][0], n.xy[1] - ln.pts[0][1]) < 1.0 for n in risers
+            )
+    assert not [
+        n for n in b.res.nodes if n.kind == "grille" and n.system == "smoke" and n.z == valve_z
+    ]
