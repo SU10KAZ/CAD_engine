@@ -9,6 +9,12 @@
 только порядок и привязка к столбцу отметок, допуски компоновки (pt) лежат в params/v1.json.
 Звенья цепочки раскладываются по интервалам между соседними отметками по сумме: интервал
 сходится, когда сумма звеньев равна разности отметок точно. Векторная геометрия не читается.
+
+Высоты окон (v3): интервал из 3–4 звеньев — подоконник, окно, надоконная часть (и плита, если она
+выделена). Раскладка только по тому, что видно на листе: плита — единственное наименьшее звено
+(не больше section_structure_max_mm) из четырёх, остальные три снизу вверх — подоконник, окно,
+остаток; три звена без плиты — те же роли. Иначе роли other и замечание
+section_window_chain_unclear. Окно меряется от чистого пола (нижняя отметка интервала).
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ from cad_mep.errors import MepError
 from cad_mep.params import Params, load_params
 from cad_mep.version import GENERATOR_VERSION
 
-SECTIONS_SCHEMA = "cad_sections.v2"
+SECTIONS_SCHEMA = "cad_sections.v3"
 _DIRECTION_EPS = 0.1
 _MINUS_SIGNS = ("-", "−")
 _COORD_DIGITS = 6
@@ -71,6 +77,18 @@ class _Column:
 class _Fit:
     start: int
     count: int  # 0 — интервал не сошёлся
+
+
+@dataclass(frozen=True)
+class _WindowSplit:
+    """Раскладка 3–4 звеньев интервала: плита (если выделена), подоконник, окно, остаток."""
+
+    structure: int | None
+    clear: int | None
+    sill: int
+    window: int
+    above: int
+    roles: tuple[str, ...]  # по звеньям сверху вниз
 
 
 @dataclass(frozen=True)
@@ -391,6 +409,75 @@ def _role(mm: int, clear: int | None, structure: int | None) -> str:
     return "structure" if mm == structure else "clear"
 
 
+def _window_split(links: Sequence[_Item], rules: _Rules) -> _WindowSplit | None:
+    """Звенья сверху вниз (3 или 4) → плита/подоконник/окно/остаток; неоднозначно — None.
+
+    Четыре звена: плита — единственное наименьшее (не больше section_structure_max_mm); три
+    остальных по положению на листе снизу вверх — подоконник, окно, остаток. Три звена: плиты
+    нет, снизу вверх — подоконник, окно, остаток.
+    """
+    plate: int | None = None
+    if len(links) == 4:
+        low = min(ln.mm for ln in links)
+        found = [i for i, ln in enumerate(links) if ln.mm == low]
+        if len(found) != 1 or low > rules.structure_max:
+            return None
+        plate = found[0]
+    rest = [i for i in range(len(links)) if i != plate]
+    above, window, sill = rest  # сверху вниз: остаток, окно, подоконник
+    roles = ["other"] * len(links)
+    roles[above], roles[window], roles[sill] = "above_window", "window", "sill"
+    structure: int | None = None
+    clear: int | None = None
+    if plate is not None:
+        roles[plate] = "structure"
+        structure = links[plate].mm
+        clear = sum(links[i].mm for i in rest)
+    return _WindowSplit(
+        structure,
+        clear,
+        links[sill].mm,
+        links[window].mm,
+        links[above].mm,
+        tuple(roles),
+    )
+
+
+def _slab_ok(
+    page: int,
+    where: str,
+    structure: int,
+    clear: int,
+    rules: _Rules,
+    issues: list[_Issue],
+    mark: _Markup,
+) -> bool:
+    """Плита и чистая высота допустимы; иначе замечание и False (уровень не выдаётся)."""
+    if structure >= clear or structure > rules.structure_max:
+        issues.append(
+            _Issue(
+                "section_structure_suspicious",
+                f"стр. {page + 1}, {where}: пол с плитой {structure} мм при чистой высоте "
+                f"{clear} мм (допустимо до {rules.structure_max} мм), уровень не выдан",
+                page,
+                mark.band,
+            )
+        )
+        return False
+    if not (rules.clear_min <= clear <= rules.clear_max):
+        issues.append(
+            _Issue(
+                "section_clear_out_of_range",
+                f"стр. {page + 1}, {where}: чистая высота {clear} мм вне "
+                f"{rules.clear_min}…{rules.clear_max} мм, уровень не выдан",
+                page,
+                mark.band,
+            )
+        )
+        return False
+    return True
+
+
 def _interval_level(
     page: int,
     links: Sequence[_Item],
@@ -404,6 +491,8 @@ def _interval_level(
     where = f"{fmt_mark(low.mm)} … {fmt_mark(up.mm)}"
     clear: int | None = None
     structure: int | None = None
+    split: _WindowSplit | None = None
+    roles: tuple[str, ...] | None = None
     if len(links) == 1:
         issues.append(
             _Issue(
@@ -417,28 +506,38 @@ def _interval_level(
     elif len(links) == 2:
         # порядок «верх/низ» по тексту ненадёжен (мелкий размер вынесен вбок): плита — меньшее звено
         structure, clear = sorted(ln.mm for ln in links)
-        if structure >= clear or structure > rules.structure_max:
+        if not _slab_ok(page, where, structure, clear, rules, issues, mark):
+            return None
+    elif len(links) in (3, 4) and up.mm - low.mm <= rules.clear_max + rules.structure_max:
+        # интервал выше этажа (подземная часть, шахта, пакет этажей) окном не раскладывается
+        split = _window_split(links, rules)
+        if split is None:
+            sizes = " + ".join(str(ln.mm) for ln in links)
             issues.append(
                 _Issue(
-                    "section_structure_suspicious",
-                    f"стр. {page + 1}, {where}: пол с плитой {structure} мм при чистой высоте "
-                    f"{clear} мм (допустимо до {rules.structure_max} мм), уровень не выдан",
+                    "section_window_chain_unclear",
+                    f"стр. {page + 1}, {where}: цепочка из {len(links)} звеньев ({sizes} мм) не "
+                    "раскладывается на плиту, подоконник, окно и остаток однозначно",
                     page,
-                    mark.band,
+                    _union([_norm_rect(mark.page, ln.box) for ln in links]),
                 )
             )
-            return None
-        if not (rules.clear_min <= clear <= rules.clear_max):
-            issues.append(
-                _Issue(
-                    "section_clear_out_of_range",
-                    f"стр. {page + 1}, {where}: чистая высота {clear} мм вне "
-                    f"{rules.clear_min}…{rules.clear_max} мм, уровень не выдан",
-                    page,
-                    mark.band,
+            roles = ("other",) * len(links)
+        else:
+            structure, clear = split.structure, split.clear
+            if clear is None or structure is None:
+                issues.append(
+                    _Issue(
+                        "section_no_slab_split",
+                        f"стр. {page + 1}, {where}: {len(links)} звена без плиты, плита от "
+                        "чистой высоты не отделена",
+                        page,
+                        mark.band,
+                    )
                 )
-            )
-            return None
+            elif not _slab_ok(page, where, structure, clear, rules, issues, mark):
+                return None
+            roles = split.roles
     else:
         sizes = " + ".join(str(ln.mm) for ln in links)
         issues.append(
@@ -451,6 +550,30 @@ def _interval_level(
             )
         )
         return None
+    dims = [
+        {
+            "value_mm": ln.mm,
+            "role": roles[i] if roles is not None else _role(ln.mm, clear, structure),
+            "bbox": _norm_rect(mark.page, ln.box),
+        }
+        for i, ln in enumerate(links)
+    ]
+    windows: list[dict[str, object]] = []
+    if split is not None:
+        idx = [i for i, r in enumerate(split.roles) if r in ("sill", "window", "above_window")]
+        order = {"sill": 0, "window": 1, "above_window": 2}
+        idx.sort(key=lambda i: order[split.roles[i]])
+        windows.append(
+            {
+                "sill_mm": split.sill,
+                "height_mm": split.window,
+                "head_mm": split.sill + split.window,
+                "source": "observed",
+                "dims": idx,
+                "bbox": _union([_norm_rect(mark.page, links[i].box) for i in idx]),
+                "cut": mark.cut,
+            }
+        )
     return {
         "elevation_mm": low.mm,
         "upper_elevation_mm": up.mm,
@@ -460,17 +583,11 @@ def _interval_level(
         "source": "observed",
         "evidence": _evidence(page, links, low, up),
         "cut": mark.cut,
+        "windows": windows,
         "markup": {
             "upper_mark": mark.upper,
             "lower_mark": mark.lower,
-            "dims": [
-                {
-                    "value_mm": ln.mm,
-                    "role": _role(ln.mm, clear, structure),
-                    "bbox": _norm_rect(mark.page, ln.box),
-                }
-                for ln in links
-            ],
+            "dims": dims,
             "band": mark.band,
         },
     }
@@ -500,7 +617,8 @@ def _chain_levels(
     targets = [marks[i].mm - marks[i + 1].mm for i in range(len(marks) - 1)]
     sizes = [ln.mm for ln in links]
     out: list[dict[str, object]] = []
-    for i, fit in enumerate(_best_fit(sizes, targets, rules)):
+    fits = _best_fit(sizes, targets, rules)
+    for i, fit in enumerate(fits):
         up, low = marks[i], marks[i + 1]
         mark = _Markup(
             pg,
@@ -526,6 +644,17 @@ def _chain_levels(
         )
         if level is not None:
             out.append(level)
+    if len(sizes) in (3, 4) and not any(f.count for f in fits):
+        # короткая цепочка (одно окно на этаже) не даёт суммы ни одного интервала: порядок не ясен
+        issues.append(
+            _Issue(
+                "section_window_chain_unclear",
+                f"стр. {page + 1}: цепочка из {len(sizes)} звеньев ({' + '.join(map(str, sizes))} "
+                "мм) не сходится ни с одним интервалом отметок, окно не выдано",
+                page,
+                chain_x,
+            )
+        )
     return out
 
 
@@ -560,6 +689,7 @@ def _section_page(
     if not explicit and not chains:
         return None
     levels: dict[tuple[str | None, int, int, int | None, int | None], dict[str, object]] = {}
+    window_levels: list[dict[str, object]] = []
     for chain in chains:
         cx = _mean_x(chain)
         near = min(columns, key=lambda g: abs(_mean_x(g) - cx), default=None)
@@ -590,16 +720,13 @@ def _section_page(
         for level in _chain_levels(
             page, headings, chain, _Column(_mean_x(marks), tuple(marks)), floors, rules, issues
         ):
-            cut = level["cut"]
-            key = (
-                cut if isinstance(cut, str) else None,
-                int(str(level["elevation_mm"])),
-                int(str(level["upper_elevation_mm"])),
-                _opt_int(level["clear_height_mm"]),
-                _opt_int(level["structure_mm"]),
-            )
-            # дубль — та же отметка того же разреза; соседний разрез размечается отдельно
-            levels.setdefault(key, level)
+            if _dim_count(level) >= 3:
+                window_levels.append(level)  # оконная цепочка: сводится с уровнями основной после
+            else:
+                # дубль — та же отметка того же разреза; соседний разрез размечается отдельно
+                levels.setdefault(_level_key(level), level)
+    for level in window_levels:
+        _add_window_level(levels, level)
     if not levels:
         issues.append(
             _Issue(
@@ -620,6 +747,51 @@ def _section_page(
     }
 
 
+def _level_key(level: dict[str, object]) -> tuple[str | None, int, int, int | None, int | None]:
+    cut = level["cut"]
+    return (
+        cut if isinstance(cut, str) else None,
+        int(str(level["elevation_mm"])),
+        int(str(level["upper_elevation_mm"])),
+        _opt_int(level["clear_height_mm"]),
+        _opt_int(level["structure_mm"]),
+    )
+
+
+def _list_of(level: dict[str, object], key: str) -> list[object]:
+    """Список из поля уровня (windows) или из markup (dims); иначе пустой."""
+    holder: object = level.get("markup") if key == "dims" else level
+    value = holder.get(key) if isinstance(holder, dict) else None
+    return value if isinstance(value, list) else []
+
+
+def _dim_count(level: dict[str, object]) -> int:
+    return len(_list_of(level, "dims"))
+
+
+def _add_window_level(
+    levels: dict[tuple[str | None, int, int, int | None, int | None], dict[str, object]],
+    level: dict[str, object],
+) -> None:
+    """Уровень оконной цепочки: тот же интервал того же разреза уже есть — звенья и окна
+    дописываются в него (индексы dims сдвигаются), иначе уровень добавляется как есть."""
+    key = _level_key(level)
+    same = next((lv for k, lv in levels.items() if k[:3] == key[:3]), None)
+    if same is None:
+        levels[key] = level
+        return
+    windows, mine = _list_of(same, "windows"), _list_of(level, "windows")
+    if windows or not mine:
+        return  # окна интервала уже выданы другой цепочкой или в этой их нет (звенья — other)
+    dims = _list_of(same, "dims")
+    shift = len(dims)
+    dims.extend(_list_of(level, "dims"))
+    for window in mine:
+        if isinstance(window, dict):
+            window["dims"] = [int(str(i)) + shift for i in window["dims"]]
+            windows.append(window)
+
+
 def _opt_int(value: object) -> int | None:
     return None if value is None else int(str(value))
 
@@ -636,7 +808,7 @@ def _only(rx: re.Pattern[str], head: str, lines: list[_Line], group: int) -> str
 def extract_sections(
     pdf: Path, pages: Sequence[int] | None, params_path: Path | None
 ) -> dict[str, object]:
-    """Кандидаты уровней по разрезам: JSON `cad_sections.v2`."""
+    """Кандидаты уровней по разрезам: JSON `cad_sections.v3`."""
     if not pdf.is_file():
         raise MepError("pdf_unreadable", f"нет файла {pdf.name}")
     params = load_params(params_path)

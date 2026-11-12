@@ -111,7 +111,7 @@ def _levels(data: dict[str, object]) -> list[dict[str, object]]:
 
 def test_typical_chain_gives_levels_with_floors(tmp_path: Path) -> None:
     data = extract_sections(_pdf(tmp_path / "a.pdf", TYPICAL_MARKS, TYPICAL), None, None)
-    assert data["schema"] == "cad_sections.v2" and data["generator_version"] == "cad_mep.v13.1"
+    assert data["schema"] == "cad_sections.v3" and data["generator_version"] == "cad_mep.v13.1"
     section = _section(data)
     assert (section["page_index"], section["corps"], section["section"]) == (2, "1", "2")
     assert section["title"] == TITLE and section["cuts"] == ["1-1"]
@@ -169,13 +169,11 @@ def test_single_link_has_no_clear_height(tmp_path: Path) -> None:
     assert _codes(data) == ["section_no_slab_split"]
 
 
-def test_suspicious_and_complex_intervals_give_no_level(tmp_path: Path) -> None:
+def test_suspicious_intervals_give_no_level(tmp_path: Path) -> None:
     equal = extract_sections(_pdf(tmp_path / "a.pdf", [6600, 3300], [1650, 1650]), None, None)
     assert _codes(equal) == ["section_structure_suspicious", "section_levels_not_found"]
     thick = extract_sections(_pdf(tmp_path / "b.pdf", [6600, 3300], [2000, 1300]), None, None)
     assert "section_structure_suspicious" in _codes(thick)  # плита 1300 мм при чистой 2000 мм
-    three = extract_sections(_pdf(tmp_path / "c.pdf", [6600, 3300], [1000, 1000, 1300]), None, None)
-    assert _codes(three)[0] == "section_chain_complex" and _levels(three) == []
 
 
 def test_clear_height_out_of_range_gives_no_level(tmp_path: Path) -> None:
@@ -209,7 +207,7 @@ def test_cli_writes_schema_and_respects_pages(tmp_path: Path) -> None:
     summary = json.loads(proc.stdout.strip().splitlines()[-1])
     assert (summary["ok"], summary["sections"], summary["levels"]) == (True, 1, 4)
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["schema"] == "cad_sections.v2" and len(data["source"]["pdf_sha256"]) == 64
+    assert data["schema"] == "cad_sections.v3" and len(data["source"]["pdf_sha256"]) == 64
     # страница без заголовка разреза — замечание и пропуск, не молчаливый разбор
     bad = subprocess.run([*cmd, "--pages", "0"], capture_output=True, text=True, check=False)
     assert bad.returncode == 2
@@ -357,3 +355,107 @@ def test_issues_have_bbox_only_when_tied_to_a_place(tmp_path: Path) -> None:
         by_code["section_structure_suspicious"] is not None
         and by_code["section_levels_not_found"] is None
     )
+
+
+def _window_data(tmp_path: Path, links: list[int], name: str = "w.pdf") -> dict[str, object]:
+    """Один этаж 3300 между отметками +9,900 и +6,600; звенья сверху вниз."""
+    return extract_sections(_pdf(tmp_path / name, [9900, 6600], links), None, None)
+
+
+def _dims(level: dict[str, object]) -> list[dict[str, object]]:
+    dims = _markup(level)["dims"]
+    assert isinstance(dims, list)
+    return [d for d in dims if isinstance(d, dict)]
+
+
+def _idx(window: dict[str, object]) -> list[int]:
+    raw = window["dims"]
+    assert isinstance(raw, list)
+    return [int(i) for i in raw]
+
+
+def _windows(level: dict[str, object]) -> list[dict[str, object]]:
+    windows = level["windows"]
+    assert isinstance(windows, list)
+    return [w for w in windows if isinstance(w, dict)]
+
+
+@pytest.mark.parametrize("links", [[300, 600, 1500, 900], [600, 1500, 900, 300]])
+def test_window_chain_with_slab(tmp_path: Path, links: list[int]) -> None:
+    """Плита — наименьшее звено, где бы ни стояло; снизу вверх — подоконник, окно, остаток."""
+    data = _window_data(tmp_path, links)
+    (level,) = _levels(data)
+    assert (level["clear_height_mm"], level["structure_mm"]) == (3000, 300)
+    assert data["issues"] == []
+    roles = {d["value_mm"]: d["role"] for d in _dims(level)}
+    assert roles == {300: "structure", 600: "above_window", 1500: "window", 900: "sill"}
+    (window,) = _windows(level)
+    assert (window["sill_mm"], window["height_mm"], window["head_mm"]) == (900, 1500, 2400)
+    assert window["source"] == "observed" and window["cut"] == level["cut"] == "1-1"
+    dims = _dims(level)
+    assert [dims[i]["role"] for i in _idx(window)] == ["sill", "window", "above_window"]
+    box = _rect(window["bbox"])
+    assert all(0 <= v <= 1 for v in box) and box[0] < box[2] and box[1] < box[3]
+    members = [_rect(dims[i]["bbox"]) for i in _idx(window)]
+    assert box == [
+        min(m[0] for m in members),
+        min(m[1] for m in members),
+        max(m[2] for m in members),
+        max(m[3] for m in members),
+    ]
+
+
+def test_window_chain_of_three_links_without_slab(tmp_path: Path) -> None:
+    data = _window_data(tmp_path, [600, 1500, 1200])
+    (level,) = _levels(data)
+    assert (level["clear_height_mm"], level["structure_mm"]) == (None, None)
+    assert [d["role"] for d in _dims(level)] == ["above_window", "window", "sill"]
+    (window,) = _windows(level)
+    assert (window["sill_mm"], window["height_mm"], window["head_mm"]) == (1200, 1500, 2700)
+    assert _codes(data) == ["section_no_slab_split"]
+
+
+def test_window_chain_sum_mismatch_is_unclear(tmp_path: Path) -> None:
+    data = _window_data(tmp_path, [600, 1500, 900, 400])  # сумма 3400 при этаже 3300
+    assert _levels(data) == []
+    assert _codes(data).count("section_window_chain_unclear") == 1
+    issue = next(i for i in _issues(data) if i["code"] == "section_window_chain_unclear")
+    assert 0 <= _rect(issue["bbox"])[0] < _rect(issue["bbox"])[2] <= 1
+
+
+def test_window_chain_without_clear_slab_is_other(tmp_path: Path) -> None:
+    """Три равных наименьших звена: плиту не найти — роли other, окон нет, замечание."""
+    data = _window_data(tmp_path, [800, 800, 900, 800])
+    (level,) = _levels(data)
+    assert [d["role"] for d in _dims(level)] == ["other"] * 4
+    assert _windows(level) == [] and level["clear_height_mm"] is None
+    assert _codes(data) == ["section_window_chain_unclear"]
+    (issue,) = _issues(data)
+    bbox = _rect(issue["bbox"])
+    assert bbox[0] < bbox[2] and bbox[1] < bbox[3]
+
+
+def test_window_chain_merges_into_main_chain_level(tmp_path: Path) -> None:
+    """Основная и оконная цепочки одного интервала — один уровень, индексы dims верны."""
+    pdf = _pdf(tmp_path / "m.pdf", [9900, 6600], [3000, 300])
+    with pymupdf.open(str(pdf)) as doc:
+        page = doc[2]
+        for i, mm in enumerate([300, 600, 1500, 900]):
+            _text(page, (400.0, 60 + LINK_STEP * i), _dim(mm), rotated=True)
+        for i, mm in enumerate([9900, 6600]):
+            _text(page, (500.0, 120 + MARK_STEP * i), _mark(mm))
+        doc.save(str(tmp_path / "m2.pdf"))
+    data = extract_sections(tmp_path / "m2.pdf", None, None)
+    (level,) = _levels(data)
+    (window,) = _windows(level)
+    dims = _dims(level)
+    assert [d["value_mm"] for d in dims[:2]] == [3000, 300]
+    assert [dims[i]["role"] for i in _idx(window)] == ["sill", "window", "above_window"]
+    assert [dims[i]["value_mm"] for i in _idx(window)] == [900, 1500, 600]
+
+
+def test_levels_without_window_chains_have_empty_windows(tmp_path: Path) -> None:
+    data = extract_sections(_pdf(tmp_path / "a.pdf", TYPICAL_MARKS, TYPICAL), None, None)
+    found = _levels(data)
+    assert len(found) == 4 and all(lv["windows"] == [] for lv in found)
+    assert data["issues"] == []
