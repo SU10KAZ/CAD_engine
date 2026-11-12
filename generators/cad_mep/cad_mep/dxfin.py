@@ -102,6 +102,29 @@ def hatch_polys(doc: Drawing, layers: set[str], shift: tuple[float, float]) -> l
     return out
 
 
+def fallback_wall_polys(
+    doc: Drawing,
+    params: Params,
+    shift: tuple[float, float],
+    bbox: tuple[float, float, float, float],
+) -> list[Polygon]:
+    """Резервный режим: стены из штриховок DXF по fallback_wall_layers внутри рамки плана.
+
+    Дополняют заливки стен PDF: на листах без марок «1-1/1» перегородки в PDF не закрашены.
+    """
+    x0, y0, x1, y1 = bbox
+    pad = params.num("plan_bbox_pad_mm")
+    layers = set(params.texts("fallback_wall_layers"))
+    return [
+        p
+        for p in hatch_polys(doc, layers, shift)
+        if p.bounds[0] > x0 - pad
+        and p.bounds[2] < x1 + pad
+        and p.bounds[1] > y0 - pad
+        and p.bounds[3] < y1 + pad
+    ]
+
+
 def _fit_circle(pts: Arr2) -> tuple[Arr2, float]:
     a = np.c_[2 * pts[:, 0], 2 * pts[:, 1], np.ones(len(pts))]
     b = (pts**2).sum(1)

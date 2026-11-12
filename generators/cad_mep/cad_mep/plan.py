@@ -177,6 +177,13 @@ def build_plan_model(plan: PlanInput) -> PlanModel:
     lab.apt_numbers = labels_mod.parse_apt_numbers(page.words, params)
     lab.elevation_marks_mm = labels_mod.parse_elevations(page.words, params)
 
+    if lab.fallback:  # перегородки в PDF не закрашены: добавляем штриховки стен из DXF вида
+        walls = [
+            *walls,
+            *dxfin.fallback_wall_polys(
+                plan.view_doc, params, (plan.fx0, plan.fy0), plan.bbox_local
+            ),
+        ]
     doors = dxfin.load_doors(plan.view_doc, params, (plan.fx0, plan.fy0))
     model = rooms.build(walls, lab, doors, plan.bbox_local, plan.extent, params)
     rooms.door_links(model, doors)

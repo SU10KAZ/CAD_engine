@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from ezdxf.filemanagement import new as new_dxf
 
-from cad_mep import plan
+from cad_mep import dxfin, plan
 from cad_mep.labels import (
     Word,
     fallback_room_labels,
@@ -273,3 +274,27 @@ def test_fallback_zones(tmp_path: Path) -> None:
     assert data["unmatched_marks"] == []
     assert any("не совпадает с экспликацией" in n for n in zones["11/2"]["notes"])
     assert not any("не совпадает с экспликацией" in n for n in zones["14/2"]["notes"])
+
+
+def test_fallback_wall_polys_take_hatches_of_wall_layers(tmp_path: Path) -> None:
+    doc = new_dxf()
+    msp = doc.modelspace()
+    ring = [(0.0, 0.0), (1000.0, 0.0), (1000.0, 100.0), (0.0, 100.0)]
+    for layer, shift in (
+        ("01_КЛАДКА_80", 0.0),
+        ("02_МОНОЛИТ", 500.0),
+        ("05_УТЕПЛИТЕЛЬ", 1000.0),  # утеплитель — не стена
+        ("01_КЛАДКА_100", 99999.0),  # вне рамки плана
+    ):
+        hatch = msp.add_hatch(dxfattribs={"layer": layer})
+        hatch.paths.add_polyline_path([(x + 1500.0, y + shift) for x, y in ring], is_closed=True)
+    polys = dxfin.fallback_wall_polys(doc, PARAMS, (1000.0, 0.0), (0.0, 0.0, 5000.0, 5000.0))
+    assert sorted(p.bounds[1] for p in polys) == [0.0, 500.0]
+    assert all(p.bounds[0] == 500.0 for p in polys)  # сдвиг в локальные координаты
+
+
+def test_regular_marks_get_pdf_walls_only(tmp_path: Path) -> None:
+    files = synth.write_inputs(synth.build_floor(hall=True), tmp_path)
+    pl = plan.open_plan(files["pdf"], 0, files["dxf"], files["scale"], files["preview"], None)
+    pm = plan.build_plan_model(pl)
+    assert len(pm.wall_polys) == len(plan.wall_polys(pl.page, pl.frame, pl.zone))
