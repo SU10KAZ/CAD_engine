@@ -12,6 +12,9 @@
       "masonry_hatch_gray": [0.408],
       "concrete_hatch_gray": [0.306],
       "alternate_boundary_gray": [0.668],
+      "door_pen_max_width": 0.4,
+      "door_stitch_segments": false,
+      "door_grid_tolerance": false,
       "masonry_acceptance": {
         "min_area_mm2": 3000, "min_effective_width_mm": 35, "min_hatch_lines": 2,
         "min_hatch_density": 0.002, "min_boundary_fraction": 0.45, "max_effective_width_mm": null
@@ -27,6 +30,9 @@
       "masonry_hatch_gray": [0.5, 0.492],
       "concrete_hatch_gray": [],
       "alternate_boundary_gray": [0.668],
+      "door_pen_max_width": 0.5,
+      "door_stitch_segments": true,
+      "door_grid_tolerance": true,
       "masonry_acceptance": {
         "min_area_mm2": 3000, "min_effective_width_mm": 35, "min_hatch_lines": 2,
         "min_hatch_density": 0.0009, "min_boundary_fraction": 0.45, "max_effective_width_mm": 300

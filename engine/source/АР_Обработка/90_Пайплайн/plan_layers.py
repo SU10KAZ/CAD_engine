@@ -376,7 +376,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     print(f'full plan: masonry fills {len(masonry)}, unresolved hatch pieces {len(unresolved_hatches)}; doors',flush=True)
     # Reapply the door template on this full calibrated plan.
     import door_detector as dd
-    elements=dd.extract_elements(page,drawings,p.fitz.Rect(view['crop_pdf_display_pt']),scale)
+    elements=dd.extract_elements(page,drawings,p.fitz.Rect(view['crop_pdf_display_pt']),scale,profile)
     from shapely.affinity import scale as scale_geometry
     linear_hosts=scale_geometry(wall_region,xfact=scale,yfact=-scale,origin=(0,0))
     proposals=dd.detect(elements,linear_leaf_hosts=linear_hosts)
@@ -440,10 +440,13 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     door_lines=[];door_keys=set()
     for door in doors:
         for component in door['components']:
-            key=tuple(component['source']);element=lookup[key];door_keys.add(key)
-            door_lines.append({'points':[(x/scale,-y/scale)for x,y in element.points],
-                               'door_id':door['id'],'opening_id':door['opening_id'],'source_path':key[0],'part':key[1],'role':component['role'],
-                               **({'source_clip_evidence':element.source_clip_evidence}if element.source_clip_evidence else{})})
+            key=tuple(component['source']);element=lookup[key]
+            # A swing arc joined from exported fragments is drawn, and kept out of wall contours, fragment by fragment.
+            for part_key,part_points in element.fragments or((key,element.points),):
+                door_keys.add(part_key)
+                door_lines.append({'points':[(x/scale,-y/scale)for x,y in part_points],
+                                   'door_id':door['id'],'opening_id':door['opening_id'],'source_path':part_key[0],'part':part_key[1],'role':component['role'],
+                                   **({'source_clip_evidence':element.source_clip_evidence}if element.source_clip_evidence else{})})
     wall_contours=[item for item in wall_contours if(item['source_path'],item['part'])not in door_keys]
     # Source contour candidates 4..40 mm outside a recognized wall face.
     print('full plan: ambiguous thin contours and coverage',flush=True)

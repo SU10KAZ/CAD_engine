@@ -26,6 +26,10 @@ def load_template(path=TEMPLATE):
         for field in GRAY_FIELDS:
             if not isinstance(profile.get(field),list)or any(not isinstance(v,(int,float))for v in profile[field]):
                 raise ValueError(f'Material profile {profile["id"]}: {field} must be a list of grays')
+        pen=profile.get('door_pen_max_width')
+        if isinstance(pen,bool)or not isinstance(pen,(int,float))or pen<=0:raise ValueError(f'Material profile {profile["id"]}: door_pen_max_width must be a positive number')
+        for flag in('door_stitch_segments','door_grid_tolerance'):
+            if not isinstance(profile.get(flag),bool):raise ValueError(f'Material profile {profile["id"]}: {flag} must be a boolean')
         acceptance=profile.get('masonry_acceptance')or{}
         if set(acceptance)!=set(ACCEPTANCE_FIELDS):raise ValueError(f'Material profile {profile["id"]}: masonry_acceptance fields')
     return template
@@ -34,6 +38,13 @@ def load_template(path=TEMPLATE):
 def default_profile(template=None):
     template=template or load_template()
     return profile_by_id(template['default_profile'],template)
+
+
+def door_settings(profile=None):
+    """(max source pen width, stitch arc fragments, widen door tolerances by the source vertex grid) for door strokes;
+    no profile means the default one."""
+    profile=profile or default_profile()
+    return float(profile['door_pen_max_width']),bool(profile['door_stitch_segments']),bool(profile['door_grid_tolerance'])
 
 
 def profile_by_id(profile_id,template=None):
