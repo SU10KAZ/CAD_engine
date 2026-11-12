@@ -10,11 +10,15 @@ def reference_regions(page_number,source_sha,entries):
 
 
 def structural_fill_region(page,drawings):
+    from material_profiles import select_profile
+    # Scale is unknown while the region is located: the shaft size rule is skipped, labels and sheet-wide rules decide.
+    profile,_=select_profile(drawings,page.get_text('words'),page,page.rect,None)
+    structural_grays=[*profile['monolith_fill_gray'],*profile['shaft_fill_gray']]
     spans=p.native_spans(page,page.rect)
     legends=[q for q in spans if 'условные обозначения'in q['text'].lower()]
     solids=[];excluded=[]
     for sid,drawing in enumerate(drawings):
-        if drawing['type']not in('f','fs')or not p.isgray(drawing.get('fill'),.753):continue
+        if drawing['type']not in('f','fs')or not any(p.isgray(drawing.get('fill'),value)for value in structural_grays):continue
         rect=p.displayed_rect(page,drawing['rect'])
         if rect.width<=0 or rect.height<=0:continue
         # The symbol column sits left of its text heading. This is an

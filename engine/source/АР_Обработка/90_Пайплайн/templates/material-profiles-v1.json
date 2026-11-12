@@ -1,0 +1,42 @@
+{
+  "id": "material-profiles-v1", "version": 1,
+  "title": "Профили графического оформления материалов плана: оттенки серого заливок и штриховок, пороги приёмки кладки",
+  "default_profile": "gray753-monolith-v1",
+  "gray_tolerance": 0.018,
+  "profiles": [
+    {
+      "id": "gray753-monolith-v1",
+      "title": "Монолит — заливка серым 0.753, кладка — штриховка серым 0.408 (первый проект, поведение движка до профилей)",
+      "monolith_fill_gray": [0.753],
+      "shaft_fill_gray": [],
+      "masonry_hatch_gray": [0.408],
+      "concrete_hatch_gray": [0.306],
+      "alternate_boundary_gray": [0.668],
+      "masonry_acceptance": {
+        "min_area_mm2": 3000, "min_effective_width_mm": 35, "min_hatch_lines": 2,
+        "min_hatch_density": 0.002, "min_boundary_fraction": 0.45, "max_effective_width_mm": null
+      },
+      "shaft_labels": [],
+      "selection": null
+    },
+    {
+      "id": "dark-monolith-shaft754-v1",
+      "title": "Монолит — заливка серым 0.5, шахты — заливка серым 0.754, кладка и перегородки — штриховка серым 0.5 / 0.492 (проект «Остров 14»)",
+      "monolith_fill_gray": [0.5],
+      "shaft_fill_gray": [0.753],
+      "masonry_hatch_gray": [0.5, 0.492],
+      "concrete_hatch_gray": [],
+      "alternate_boundary_gray": [0.668],
+      "masonry_acceptance": {
+        "min_area_mm2": 3000, "min_effective_width_mm": 35, "min_hatch_lines": 2,
+        "min_hatch_density": 0.0009, "min_boundary_fraction": 0.45, "max_effective_width_mm": 300
+      },
+      "shaft_labels": ["ОВ", "ВК", "ВВ", "ЭОМ", "КДУ", "ДУ", "ПД", "К2", "гвс", "хвс"],
+      "selection": {
+        "shaft_small_side_mm": 1500, "shaft_small_fraction": 0.7,
+        "shaft_label_fraction": 0.6, "label_touch_tolerance_pt": 3,
+        "min_monolith_fills": 10, "forbidden_masonry_hatch_gray": [0.408]
+      }
+    }
+  ]
+}

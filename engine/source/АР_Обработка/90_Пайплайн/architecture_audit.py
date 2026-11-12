@@ -54,8 +54,10 @@ def read_accepted():
     return data,payload
 
 
-def source_inventory(page,drawings,crop,scale):
+def source_inventory(page,drawings,crop,scale,profile=None):
     from pdf_graphics_state import fill_region as clipped_fill,clip_strokes
+    from material_profiles import default_profile
+    hatch_grays=(profile or default_profile())['masonry_hatch_gray']
     fills=[];hatches=[];errors=[]
     for sid,d in enumerate(drawings):
         if not p.overlaps(crop,p.displayed_rect(page,d['rect'])):continue
@@ -68,7 +70,7 @@ def source_inventory(page,drawings,crop,scale):
             except ValueError as error:errors.append({'source_path':sid,'error':str(error)});continue
             if not region.is_empty:fills.append({'source_path':sid,'fill':list(d['fill']),'geometry':mapping(region),
                 **({'source_clip_evidence':evidence}if evidence else{})})
-        if d['type']in ('s','fs')and p.isgray(d.get('color'),.408):
+        if d['type']in ('s','fs')and any(p.isgray(d.get('color'),value)for value in hatch_grays):
             if parts is None:parts=[[(v.x,-v.y)for v in path.flattening(.2/scale,segments=3)]for path in p.path_parts(page,d,1,(0,0))]
             for row in clip_strokes(page,sid,[{'part':part,'points':points,'closed':False}for part,points in enumerate(parts)],mm_scale=scale):
                 part=row['part'];points=row['points']
@@ -80,7 +82,9 @@ def source_inventory(page,drawings,crop,scale):
 
 def fill_coverage(data,fills,hatches):
     scale=data['summary']['mm_per_pdf_point']
-    raw_concrete={q['source_path']for q in fills if p.isgray(q['fill'],.753)}
+    from material_profiles import profile_for_data
+    monolith_grays=profile_for_data(data)['monolith_fill_gray']
+    raw_concrete={q['source_path']for q in fills if any(p.isgray(q['fill'],value)for value in monolith_grays)}
     concrete={q['source_path']for q in data['monolith']}
     claimed={q['source_path']for key in ('monolith','masonry','insulation','cladding')for q in data[key]}
     claimed.update(q['source_fill']for q in data['compound_stacks'])
@@ -349,7 +353,8 @@ def main():
             crop=p.fitz.Rect(record['views'][0]['crop_pdf_display_pt'])
             scale_report=scale_validation.analyze(page,drawings,crop,scale_validation.native_spans(page,crop),
                 record['scale_labels'],data['summary']['mm_per_pdf_point'])
-            fills,hatches,errors=source_inventory(page,drawings,p.fitz.Rect(data['summary']['crop_pdf_display_pt']),data['summary']['mm_per_pdf_point'])
+            from material_profiles import profile_for_data
+            fills,hatches,errors=source_inventory(page,drawings,p.fitz.Rect(data['summary']['crop_pdf_display_pt']),data['summary']['mm_per_pdf_point'],profile_for_data(data))
             fill_report=fill_coverage(data,fills,hatches);hatch_report=hatch_coverage(data,hatches)
             door_report=door_arc_coverage(page,drawings,data)
             context=PDFContext(source_strokes(page,data['summary']['crop_pdf_display_pt']),p.native_spans(page,page.rect),data['summary']['mm_per_pdf_point'])

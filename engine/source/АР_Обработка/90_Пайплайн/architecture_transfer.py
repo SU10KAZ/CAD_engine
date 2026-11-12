@@ -489,7 +489,8 @@ def run_view(page,drawings,record,region,view,run,root):
             native_swing_enabled=run.get('view_capabilities',{}).get(f"{record['pdf_page']}:{view}",{}).get('whole_native_swing_review',False)
             data=enrich_from_page(data,page,drawings,record['title'],data['summary']['source_sha256'],view,enabled=native_swing_enabled)
         with stage('checks'),recognition_only():
-            fills,hatches,errors=audit.source_inventory(page,drawings,p.fitz.Rect(crop),scale)
+            from material_profiles import profile_for_data
+            fills,hatches,errors=audit.source_inventory(page,drawings,p.fitz.Rect(crop),scale,profile_for_data(data))
             fill_check=audit.fill_coverage(data,fills,hatches)
             arc_check=audit.door_arc_coverage(page,drawings,data)
             parts=[(q['source_path'],q['part'])for q in data['door_lines']]

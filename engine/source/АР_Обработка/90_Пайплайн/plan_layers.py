@@ -165,6 +165,10 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         view=context
     scale=view['calibration']['mm_per_pdf_point']
     if not math.isfinite(scale) or scale<=0:raise ValueError('A positive source-bound scale is required')
+    from material_profiles import select_profile,shaft_labels
+    words=page.get_text('words');profile,profile_evidence=select_profile(drawings,words,page,crop,scale)
+    def gray_in(color,values):return any(p.isgray(color,value)for value in values)
+    hatch_grays=profile['masonry_hatch_gray'];concrete_hatch_grays=profile['concrete_hatch_gray'];alternate_grays=profile['alternate_boundary_gray']
     from pdf_graphics_state import fill_region as clipped_fill,clip_strokes
     fills=[];errors=[];hatches=[];concrete_hatches=[];wall_strokes=[];black_strokes=[];alternate_boundary_strokes=[];winding_resolved=[];fill_clip_corrections=[]
     geometry={}
@@ -196,21 +200,25 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             except ValueError as error:errors.append({'source_path':sid,'error':str(error)})
         if d['type']not in('s','fs'):continue
         color=d.get('color');width=d.get('width')or 0
-        if not any(p.isgray(color,value)for value in(0,.408,.306,.668)):continue
+        if not gray_in(color,(0,*hatch_grays,*concrete_hatch_grays,*alternate_grays)):continue
         for part in clip_strokes(page,sid,paths(sid),mm_scale=scale):
             if len(part['points'])<2:continue
             item={'source_path':sid,'part':part['part'],'points':part['points'],'closed':part['closed'],'width_pdf_pt':width,
                 **{k:part[k]for k in('source_clip_evidence','native_part')if k in part}}
-            if p.isgray(color,.408):hatches.append(item)
-            elif p.isgray(color,.306):concrete_hatches.append(item)
-            elif p.isgray(color,.668):alternate_boundary_strokes.append(item)
+            if gray_in(color,hatch_grays):hatches.append(item)
+            elif gray_in(color,concrete_hatch_grays):concrete_hatches.append(item)
+            elif gray_in(color,alternate_grays):alternate_boundary_strokes.append(item)
             elif p.isgray(color,0):
                 black_strokes.append(item)
                 if .27<=width<=1 and d.get('dashes')in(None,'[] 0','[ ] 0'):wall_strokes.append(item)
     hatch_index=StrokeIndex(hatches);wall_index=StrokeIndex(wall_strokes)
     white=[item for item in fills if p.isgray(item['fill'],1)]
-    concrete=[item for item in fills if p.isgray(item['fill'],.753)]
-    opaque=[item for item in fills if .05<max(item['fill'])<.65]
+    concrete=[item for item in fills if gray_in(item['fill'],profile['monolith_fill_gray'])]
+    shaft_items=[item for item in fills if gray_in(item['fill'],profile['shaft_fill_gray'])and not gray_in(item['fill'],profile['monolith_fill_gray'])]
+    # Monolith and shaft fills are structure/service marks, never facade cladding or insulation candidates.
+    structural_ids={id(item)for item in concrete}|{id(item)for item in shaft_items}
+    opaque=[item for item in fills if .05<max(item['fill'])<.65 and id(item)not in structural_ids]
+    shafts=[{**item,'labels':shaft_labels(shape(item['geometry']).bounds,words,page,profile)}for item in shaft_items]
     concrete_union=unary_union([shape(item['geometry'])for item in concrete])
     print(f'full plan: {len(white)} white underlays; {len(concrete)} monolith fills; facade classification',flush=True)
     insulation=select_insulation(white,opaque,hatch_index,scale)
@@ -258,7 +266,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     pdf_context=PDFContext(black_strokes,spans,scale)
     assemblies,stack_keys=detect_stacks(white,hatch_index,pdf_context,scale)
     stack_fill_ids={assembly['source_fill']for assembly in assemblies}
-    ins_ids={item['source_path']for item in insulation};masonry=[];white_rejected=[]
+    ins_ids={item['source_path']for item in insulation};masonry=[];white_rejected=[];acceptance=profile['masonry_acceptance']
     for white_index,item in enumerate(white,1):
         if white_index%100==0:report_progress('Перегородки и штриховки',white_index,len(white))
         if item['source_path']in ins_ids or item['source_path']in stack_fill_ids:continue
@@ -271,7 +279,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         support=wall_index.support(region.boundary,.004)
         boundary_fraction=min(1,support/max(region.length,1e-9))
         density=length_mm/max(area_mm2,1e-9)
-        accepted=(area_mm2>=3000 and effective_width>=35 and len(lines)>=2 and density>=.002 and boundary_fraction>=.45)
+        accepted=(area_mm2>=acceptance['min_area_mm2'] and effective_width>=acceptance['min_effective_width_mm']
+                  and(acceptance['max_effective_width_mm']is None or effective_width<=acceptance['max_effective_width_mm'])and len(lines)>=acceptance['min_hatch_lines']
+                  and density>=acceptance['min_hatch_density'] and boundary_fraction>=acceptance['min_boundary_fraction'])
         fragment=None
         if not accepted:
             from wall_fragments import supported_remainder
@@ -485,7 +495,8 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     summary={'pdf_page':page_number,'printed_sheet':context.get('printed_sheet','9'),'source_sha256':source_sha,'crop_pdf_display_pt':list(crop_values),
              'mm_per_pdf_point':scale,'source_fill_errors':errors,
              'cladding_symbol_references':len(references),'cladding_matches':len(cladding),'cladding_unmatched_source_paths':cladding_missing,
-             'insulation_underlays':len(insulation),'monolith_source_fills':len(concrete),'masonry_source_fills':len(masonry),
+             'insulation_underlays':len(insulation),'monolith_source_fills':len(concrete),'shaft_fills':len(shafts),'masonry_source_fills':len(masonry),
+             'material_profile':{'id':profile['id'],'evidence':profile_evidence},
              'masonry_width_counts':dict(collections.Counter(str(item['nominal_width_mm'])for item in masonry)),
              'white_hatched_underlays_requiring_review':len(white_rejected),
              'wall_hatch_total_length_mm':all_hatch_union.length*scale,
@@ -525,7 +536,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     glazing_excluded=door_keys|{(q['source_path'],q['part'])for q in gate_lines}
     glazing_excluded|=source_keys_from_rows([*screens.values(),*shared.values(),*cladding])
     stepped_glazing=detect_stepped_glazing(black_strokes,fills,hatches,scale,glazing_excluded)
-    data={'summary':summary,'cladding':cladding,'cladding_reference':references,'insulation':insulation,'monolith':concrete,
+    data={'summary':summary,'cladding':cladding,'cladding_reference':references,'insulation':insulation,'monolith':concrete,'shafts':shafts,
           'masonry':masonry,'masonry_underlays_requiring_review':white_rejected,'wall_contours':wall_contours,
           'profiles':list(profiles.values()),'screens':list(screens.values()),'shared':list(shared.values()),
           'doors':doors,'unmatched_door_arcs':unmatched_door_arcs,'door_lines':door_lines,'openings':openings,
