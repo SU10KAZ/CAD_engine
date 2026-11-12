@@ -12,6 +12,17 @@ ROUTE_LAYERS: dict[str, tuple[str, int]] = {
     "M-VK-T3": ("water", 40),
     "M-VK-T4": ("water", 150),
     "M-VK-K1": ("sewer", 2),
+    "M-VK-K2": ("storm", 130),
+    "M-VK-K4": ("drain", 54),
+    "M-KV-DR": ("drain", 132),
+    "M-OV-VZH": ("vent", 94),
+    "M-OV-MO": ("vent", 52),
+    "M-OV-VMOP": ("vent", 114),
+    "M-OV-PMOP": ("vent", 142),
+    "M-OV-TR": ("vent", 8),
+    "M-PD-DU": ("smoke", 10),
+    "M-PD-KDU": ("smoke", 210),
+    "M-PD-DP": ("smoke", 170),
 }
 MARK_LAYERS: dict[str, int] = {"M-NODE": 4, "M-RISER": 7}
 WALL_LAYER = "A-WALL"
@@ -19,4 +30,4 @@ WALL_PDF_LAYER = "A-WALL-PDF"
 ANNO_LAYER = "M-ANNO"
 
 SYSTEM_OF_LAYER: dict[str, str] = {k: v[0] for k, v in ROUTE_LAYERS.items()}
-SYSTEMS = ("heating", "fire", "water", "sewer")
+SYSTEMS = ("heating", "fire", "water", "sewer", "vent", "smoke", "storm", "drain", "cooling")

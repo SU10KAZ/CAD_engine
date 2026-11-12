@@ -24,7 +24,7 @@ class Line3D:
 @dataclass
 class NodeMark:
     layer: str  # M-NODE | M-RISER
-    kind: str  # collector | device | meter | riser | cabinet | pk
+    kind: str  # collector | device | meter | riser | cabinet | pk | valve_nz | valve_no
     xy: Pt
     z: float
     apt: int | None = None

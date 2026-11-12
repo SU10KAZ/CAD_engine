@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
+from ezdxf.entities.circle import Circle
 from ezdxf.entities.text import Text
 from ezdxf.filemanagement import readfile
 
@@ -134,7 +135,7 @@ def two_vk(tmp_path_factory: pytest.TempPathFactory) -> Built:
 def test_provenance_and_registry_in_candidate(full: Built) -> None:
     prov = _dict(full.data["provenance"])
     assert full.reg_path is not None
-    assert prov["generator_version"] == "cad_mep.v9"
+    assert prov["generator_version"] == "cad_mep.v10"
     assert prov["risers_sha256"] == hashlib.sha256(full.reg_path.read_bytes()).hexdigest()
     assert full.data["risers_registry"] == {"schema": "cad_risers.v1", "risers": FULL}
     assert full.issues("risers_registry_missing") == []
@@ -262,3 +263,146 @@ def test_missing_shafts_are_reported(tmp_path: Path) -> None:
     assert all(not built.marks(sid) for sid in built.shafts())
     assert built.by_layer("M-VK-V1")["polylines"] == 0
     assert built.by_layer("M-PT-VPV")["polylines"] == 0
+
+
+# ---------- остальные системы реестра: вентиляция, дымоудаление, подпор, канализация (cad_mep.v10)
+BASE = [_row("V1", "В1.1.1"), _row("T3", "Т3.1.1")]
+FLOOR_MM = 47600  # отметка этажа в синтетическом листе
+
+
+def _air(system: str, mark: str, **extra: object) -> JsonObj:
+    return {**_row(system, mark, dn_mm=None), **extra}
+
+
+def _valves(built: Built) -> list[float]:
+    """Высоты отметок клапанов над чистым полом: круги M-NODE на высотах клапанов."""
+    doc = readfile(str(built.dir / "mep_routes.dxf"))
+    zs = [
+        round(float(e.dxf.center[2]) - FLOOR_MM)
+        for e in doc.modelspace()
+        if isinstance(e, Circle) and e.dxf.layer == "M-NODE"
+    ]
+    return sorted(z for z in zs if z in (700, 2500, 2600, 2700))
+
+
+def _shaft_of(built: Built, mark: str) -> list[str]:
+    return [
+        sid
+        for sid, s in built.shafts().items()
+        if mark in [str(r["mark"]) for r in _list(s["risers"] or [])]
+    ]
+
+
+def _floor_with(*labels: str) -> synth.Floor:
+    return synth.build_floor(shaft_labels=labels)
+
+
+def test_du_in_du_shaft_with_nz_valve(tmp_path: Path) -> None:
+    floor = _floor_with("ДУ", "ПК", "ОВ", "ВК", "ПК", "ВК")
+    built = _build(tmp_path, [*BASE, _air("DU", "ДУ-1")], floor)
+    (sid,) = _shaft_of(built, "ДУ-1")
+    assert built.shafts()[sid]["systems"] == ["ДУ"]
+    assert _valves(built) == [2700]  # valve не задан — нормально закрытый
+    assert built.by_layer("M-PD-DU")["polylines"] == 1
+    assert built.by_layer("M-PD-DU")["plan_m"] == 0.0  # горизонтали нет, только вертикаль
+    assert built.issues("riser_shaft_missing") == []
+    assert checks_topology_ok(built.data)
+
+
+def test_valve_heights_per_system(tmp_path: Path) -> None:
+    floor = _floor_with("ДУ", "КДУ", "ОВ", "ВК", "ПК", "ВК")
+    rows = [
+        *BASE,
+        _air("DU", "ДУ-1", valve="NZ"),
+        _air("KDU", "КДУ-1"),
+        _air("DP", "ДП-1"),  # ПД нет — ОВ
+        _air("VZH", "ВЗ-1", valve="NO"),
+        _air("MO", "МО-1", valve="none"),  # без клапана
+        _air("VMOP", "ВМ-1"),  # valve не задан — НО-клапана нет
+        _air("PMOP", "ПМ-1", valve="NO"),  # НО-отметка только у VZH, MO, VMOP
+    ]
+    built = _build(tmp_path, rows, floor)
+    assert _valves(built) == [700, 2500, 2600, 2700]
+
+
+def test_dp_goes_to_pd_shaft_else_to_ov(tmp_path: Path) -> None:
+    rows = [*BASE, _air("DP", "ДП-1")]
+    with_pd = _build(tmp_path / "pd", rows, _floor_with("ПД", "ПК", "ОВ", "ВК", "ПК", "ВК"))
+    (sid,) = _shaft_of(with_pd, "ДП-1")
+    assert with_pd.shafts()[sid]["systems"] == ["ПД"]
+    no_pd = _build(tmp_path / "ov", rows)
+    (sid,) = _shaft_of(no_pd, "ДП-1")
+    assert no_pd.shafts()[sid]["systems"] == ["ОВ"]
+    assert _valves(no_pd) == [2500]
+
+
+def test_missing_shaft_is_reported_not_invented(tmp_path: Path) -> None:
+    systems = ("DU", "KDU", "DRK", "TRV")
+    rows = [*BASE, *(_air(s, f"{s}-1") for s in systems)]
+    built = _build(tmp_path, rows)  # подписей ДУ и КДУ на плане нет; ДРК и ТРВ — только по shaft_id
+    missing = built.issues("riser_shaft_missing")
+    assert len(missing) == 4
+    assert all(f"{s}-1 ({s})" in m for s, m in zip(systems, missing, strict=True))
+    for layer in ("M-PD-DU", "M-PD-KDU", "M-KV-DR", "M-OV-TR"):
+        assert built.by_layer(layer)["polylines"] == 0
+    assert _valves(built) == []
+
+
+def test_count_takes_next_free_shafts(tmp_path: Path) -> None:
+    built = _build(tmp_path / "a", [*BASE, _air("VZH", "ВЗ-1", count=2, valve="NO")])
+    ov = sorted(i for i, s in built.shafts().items() if s["systems"] == ["ОВ"])
+    assert len(ov) == 2 and sorted(_shaft_of(built, "ВЗ-1")) == ov
+    assert _valves(built) == [2600, 2600]
+    over = _build(tmp_path / "b", [*BASE, _air("VZH", "ВЗ-1", count=3)])
+    assert len(_shaft_of(over, "ВЗ-1")) == 2
+    (note,) = over.issues("riser_shaft_missing")
+    assert "ВЗ-1" in note and "2 из 3" in note
+    # другая марка той же системы может занять уже использованные шахты
+    two = _build(tmp_path / "c", [*BASE, _air("VZH", "ВЗ-1"), _air("VZH", "ВЗ-2")])
+    assert _shaft_of(two, "ВЗ-1") == _shaft_of(two, "ВЗ-2")
+    assert two.issues("riser_shaft_missing") == []
+
+
+def test_explicit_shaft_class_mismatch_and_invalid(tmp_path: Path) -> None:
+    probe = _build(tmp_path / "probe", BASE)
+    ov = sorted(i for i, s in probe.shafts().items() if s["systems"] == ["ОВ"])
+    rows = [
+        *BASE,
+        _air("DU", "ДУ-1", shaft_id=ov[0]),  # чужой класс: ставится, справка
+        _air("DU", "ДУ-2", shaft_id="S99"),  # такой шахты нет: замечание, автовыбор (ДУ нет)
+        _air("DRK", "ДРК-1", shaft_id=ov[1]),  # у дренажа класса нет: справки нет
+    ]
+    built = _build(tmp_path / "run", rows)
+    assert _shaft_of(built, "ДУ-1") == [ov[0]] and _shaft_of(built, "ДРК-1") == [ov[1]]
+    (mismatch,) = built.issues("riser_shaft_class_mismatch")
+    assert "ДУ-1" in mismatch and ov[0] in mismatch
+    (invalid,) = built.issues("riser_shaft_invalid")
+    assert "ДУ-2" in invalid and "S99" in invalid
+    assert [m for m in built.issues("riser_shaft_missing") if "ДУ-2" in m]
+
+
+def test_transit_has_riser_without_valve(tmp_path: Path) -> None:
+    floor = _floor_with("ДУ", "ПК", "ОВ", "ВК", "ПК", "ВК")
+    built = _build(tmp_path, [*BASE, _air("DU", "ДУ-1", role="transit")], floor)
+    assert len(_shaft_of(built, "ДУ-1")) == 1
+    assert _valves(built) == []
+
+
+def test_registry_k1_replaces_automatic_sewer(tmp_path: Path) -> None:
+    def k1_layer(built: Built) -> list[str]:
+        """Шахты, где есть вертикаль слоя К1."""
+        return [
+            sid
+            for sid, s in built.shafts().items()
+            if any(r["layer"] == "M-VK-K1" for r in _list(s["risers"] or []))
+        ]
+
+    auto = _build(tmp_path / "auto", BASE)  # К1 нет в реестре: по подписи ВК в квартире, как v9
+    (apt_shaft,) = k1_layer(auto)
+    assert auto.shafts()[apt_shaft]["place"] == "apartment"
+    reg = _build(tmp_path / "reg", [*BASE, _air("K1", "К1-1")])
+    (mop_shaft,) = k1_layer(reg)
+    assert reg.shafts()[mop_shaft]["place"] == "mop"
+    assert reg.shafts()[mop_shaft]["systems"] == ["ВК"]
+    assert _shaft_of(reg, "К1-1") == [mop_shaft]
+    assert reg.by_layer("M-VK-K1")["polylines"] == 1

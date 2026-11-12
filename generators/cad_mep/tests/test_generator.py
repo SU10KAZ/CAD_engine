@@ -332,7 +332,7 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
     assert candidate["schema"] == "quantor.cad_mep.candidate.v1"
     prov = candidate["provenance"]
     assert isinstance(prov, dict)
-    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v9"
+    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v10"
     assert prov["pdf_sha256"] == _sha(inputs["pdf"])
     assert prov["view_dxf_sha256"] == _sha(inputs["dxf"])
     params = load_params(None)
@@ -906,3 +906,59 @@ def test_heating_source_ov_shafts_keeps_stems_in_ov_shafts(
     assert {a["heat"]["shaft"] for a in apts} == {"S00", "S02"}
     assert issues == []
     assert checks_topology_ok(data)
+
+
+def test_registry_with_all_new_systems_end_to_end(tmp_path: Path) -> None:
+    """Реестр со всеми системами этажа: DXF без ошибок, слои, превью, routes3d, кандидат."""
+    labels = ("ДУ", "КДУ", "ОВ", "ВК", "ПД", "ВК")
+    files = synth.write_inputs(synth.build_floor(shaft_labels=labels), tmp_path / "in")
+
+    def row(system: str, mark: str, **extra: object) -> dict[str, object]:
+        return {"system": system, "mark": mark, "role": "own", **extra}
+
+    rows = [
+        row("V1", "В1.1.1", dn_mm=50),
+        row("T3", "Т3.1.1", dn_mm=50),
+        row("DU", "ДУ-1", section_mm=[600, 400], floors=[2, 25], serves="corridor", ei="EI 150"),
+        row("KDU", "КДУ-1", d_mm=400, valve="NZ"),
+        row("DP", "ДП-1", section_mm=[500, 500], serves="lift", valve="NZ"),
+        row("VZH", "ВЗ-1", d_mm=250, valve="NO", serves="apartments"),
+        row("MO", "МО-1", section_mm=[300, 200]),
+        row("VMOP", "ВМ-1", section_mm=[300, 200], valve="none"),
+        row("PMOP", "ПМ-1", d_mm=200),
+        row("TRV", "ТРВ-1", d_mm=300, shaft_id="S02", serves="parking"),
+        row("K1", "К1-1", dn_mm=100),
+        row("K2", "К2-1", dn_mm=100),
+        row("K4", "К4-1", dn_mm=50),
+        row("DRK", "ДРК-1", dn_mm=50, shaft_id="S03"),
+    ]
+    reg = tmp_path / "risers.json"
+    reg.write_text(json.dumps({"schema": "cad_risers.v1", "risers": rows}), encoding="utf-8")
+    proc = _run(files, tmp_path / "out", risers=reg)
+    assert proc.returncode == 0, proc.stderr
+    out = tmp_path / "out" / "views" / FOLDER
+    doc = readfile(str(out / "mep_routes.dxf"))
+    assert not doc.audit().errors
+    layers = {e.dxf.layer for e in doc.modelspace() if isinstance(e, Polyline)}
+    assert {
+        "M-OV-VZH",
+        "M-OV-MO",
+        "M-OV-VMOP",
+        "M-OV-PMOP",
+        "M-OV-TR",
+        "M-PD-DU",
+        "M-PD-KDU",
+        "M-PD-DP",
+        "M-VK-K1",
+        "M-VK-K2",
+        "M-VK-K4",
+        "M-KV-DR",
+    } <= layers
+    data = json.loads((out / "candidate.json").read_text(encoding="utf-8"))
+    assert data["risers_registry"]["risers"][2]["section_mm"] == [600, 400]
+    assert data["risers_registry"]["risers"][2]["ei"] == "EI 150"
+    assert {"M-OV-VZH", "M-PD-DU", "M-KV-DR"} <= set(data["routes"]["by_layer"])
+    assert data["provenance"]["generator_version"] == "cad_mep.v10"
+    preview = json.loads((out / "preview.json").read_text(encoding="utf-8"))
+    assert {"M-NODE", "M-RISER"} <= set(preview["layers"])  # вертикали стояков в плане — точки
+    assert {r["layer"] for r in _routes3d(out)["polylines"]} >= {"M-PD-DU", "M-KV-DR", "M-OV-TR"}

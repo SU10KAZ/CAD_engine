@@ -8,7 +8,7 @@ from __future__ import annotations
 import numpy as np
 from shapely.geometry import LineString
 
-from cad_mep import facade, fire, heating, heatsrc, levels, riserplan
+from cad_mep import facade, fire, heating, heatsrc, levels, riserplan, riserplan_air
 from cad_mep.dxfin import Door
 from cad_mep.issues import Issue
 from cad_mep.labels import Labels
@@ -44,6 +44,8 @@ class Planner:
         # место стояка по умолчанию называется слоем; в реестре — слой и номер записи
         self.slot_layer: dict[tuple[str, str], str] = {}
         self.slot_tag: dict[tuple[str, str], RiserEntry] = {}
+        # клапан у стояка: (шахта, место) -> (вид отметки, ключ высоты в valve_z_mm)
+        self.slot_valve: dict[tuple[str, str], tuple[str, str]] = {}
         self._leadins: list[tuple[Line3D, str, str]] = []
         self.cabinet_shaft: dict[str, Shaft] = {}  # секция -> шахта ВК этажного шкафа
         self.expl = labels.expl
@@ -343,6 +345,13 @@ class Planner:
                         label=tag.label() if tag else None,
                     )
                 )
+                valve = self.slot_valve.get((sid, key))
+                if valve is not None:
+                    kind, z_key = valve
+                    z_mm = self.zf + self.p.num_map("valve_z_mm")[z_key]
+                    self.res.nodes.append(
+                        NodeMark("M-NODE", kind, (x, y), z_mm, None, SYSTEM_OF_LAYER.get(lay))
+                    )
                 for ln, lead_sid, lead_key in self._leadins:
                     if lead_sid == sid and lead_key == key:
                         ln.pts[0] = (x, y, ln.pts[0][2])
@@ -371,6 +380,9 @@ class Planner:
         else:
             riserplan.place_water(self, self.registry)
             riserplan.place_fire(self, self.registry)
-        self.sewer()
+            riserplan_air.place_extra(self, self.registry)
+        # канализация К1 из реестра заменяет автоматическую по подписям ВК
+        if self.registry is None or not any(e.system == "K1" for e in self.registry):
+            self.sewer()
         self.finalize_risers()
         return self.res

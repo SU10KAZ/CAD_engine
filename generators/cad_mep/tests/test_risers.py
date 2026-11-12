@@ -77,13 +77,13 @@ def test_invalid_document_is_rejected() -> None:
         [],
         {"schema": "cad_risers.v2", "risers": []},
         {"schema": "cad_risers.v1", "risers": {}},
-        _doc(*([ROW] * 41)),
+        _doc(*([ROW] * 121)),
     ]
     for doc in docs:
         with pytest.raises(MepError) as err:
             parse_risers(doc)
         assert err.value.code == "risers_invalid"
-    assert len(parse_risers(_doc(*([ROW] * 40)))) == 40
+    assert len(parse_risers(_doc(*([ROW] * 120)))) == 120
 
 
 def test_load_errors(tmp_path: Path) -> None:
@@ -98,3 +98,74 @@ def test_load_errors(tmp_path: Path) -> None:
     ok = tmp_path / "ok.json"
     ok.write_text(json.dumps(_doc(ROW), ensure_ascii=False), encoding="utf-8")
     assert len(load_risers(ok)) == 1
+
+
+AIR: dict[str, object] = {
+    "system": "VZH",
+    "mark": "ВЗЖ-1",
+    "dn_mm": None,
+    "role": "own",
+    "count": 1,
+    "shaft_id": None,
+    "source": "ИОС4.2",
+    "note": None,
+    "section_mm": [400, 300],
+    "d_mm": None,
+    "floors": [2, 25],
+    "serves": "apartments",
+    "valve": "NO",
+    "ei": "EI 150",
+}
+
+
+def test_new_systems_and_fields_roundtrip() -> None:
+    systems = ("K1", "K2", "K4", "DRK", "VZH", "MO", "VMOP", "PMOP", "DU", "KDU", "DP", "TRV")
+    rows: list[dict[str, object]] = [
+        {"system": s, "mark": f"М-{s}", "role": "own"} for s in systems
+    ]
+    assert [e.system for e in parse_risers(_doc(*rows))] == list(systems)
+    (entry,) = parse_risers(_doc(AIR))
+    assert entry.section_mm == (400, 300) and entry.d_mm is None and entry.floors == (2, 25)
+    assert (entry.serves, entry.valve, entry.ei) == ("apartments", "NO", "EI 150")
+    # в кандидат поля уходят как есть; незаданные необязательные поля в вывод не попадают
+    out = registry_json([entry])["risers"]
+    assert isinstance(out, list) and out[0]["section_mm"] == [400, 300] and out[0]["ei"] == "EI 150"
+    round_d = {**AIR, "section_mm": None, "d_mm": 250, "valve": "none"}
+    assert parse_risers(_doc(round_d))[0].d_mm == 250
+
+
+def test_old_file_has_no_new_fields_in_output() -> None:
+    (entry,) = parse_risers(_doc(ROW))
+    assert (entry.section_mm, entry.d_mm, entry.floors) == (None, None, None)
+    assert (entry.serves, entry.valve, entry.ei) == (None, None, None)
+    assert registry_json([entry]) == _doc(ROW)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {**AIR, "d_mm": 250},  # section_mm и d_mm вместе
+        {**AIR, "dn_mm": 50},  # у воздушной системы dn_mm должен быть null
+        {**ROW, "section_mm": [100, 100]},  # у трубной системы сечения нет
+        {**ROW, "d_mm": 100},
+        {**AIR, "section_mm": [49, 300]},
+        {**AIR, "section_mm": [400, 3001]},
+        {**AIR, "section_mm": [400]},
+        {**AIR, "section_mm": [400, True]},
+        {**AIR, "section_mm": [400.5, 300]},
+        {**AIR, "section_mm": None, "d_mm": 49},
+        {**AIR, "section_mm": None, "d_mm": 2001},
+        {**AIR, "floors": [5, 4]},
+        {**AIR, "floors": [-11, 4]},
+        {**AIR, "floors": [1, 201]},
+        {**AIR, "floors": [1]},
+        {**AIR, "serves": "roof"},
+        {**AIR, "valve": "nz"},
+        {**AIR, "ei": "x" * 17},
+        {**AIR, "ei": 150},
+    ],
+)
+def test_invalid_new_fields_are_rejected(bad: object) -> None:
+    with pytest.raises(MepError) as err:
+        parse_risers({"schema": "cad_risers.v1", "risers": [bad]})
+    assert err.value.code == "risers_invalid"

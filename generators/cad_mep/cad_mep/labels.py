@@ -63,6 +63,9 @@ class Labels:
     elevation_marks_mm: list[int] = field(default_factory=list)
 
 
+WHOLE_PART_CODES = ("ПД",)  # шифр только целым токеном: «ПД», «ПД/ОВ»; не «ПД-3», «ПДx», «ОВПД»
+
+
 def split_shaft_text(text: str, codes: tuple[str, ...]) -> list[str] | None:
     """«ОВВК» -> [ОВ, ВК]; «ЭО/СС» -> [ЭО, СС]; не шифр — None. Длинные коды — раньше коротких."""
     out: list[str] = []
@@ -70,7 +73,7 @@ def split_shaft_text(text: str, codes: tuple[str, ...]) -> list[str] | None:
         rest = part
         while rest:
             for c in codes:
-                if rest.startswith(c):
+                if rest.startswith(c) and (c not in WHOLE_PART_CODES or part == c):
                     out.append(c)
                     rest = rest[len(c) :]
                     break
