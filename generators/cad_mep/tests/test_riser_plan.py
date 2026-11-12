@@ -302,9 +302,10 @@ def test_du_in_du_shaft_with_nz_valve(tmp_path: Path) -> None:
     built = _build(tmp_path, [*BASE, _air("DU", "ДУ-1")], floor)
     (sid,) = _shaft_of(built, "ДУ-1")
     assert built.shafts()[sid]["systems"] == ["ДУ"]
-    assert _valves(built) == [2700]  # valve не задан — нормально закрытый
-    assert built.by_layer("M-PD-DU")["polylines"] == 1
-    assert built.by_layer("M-PD-DU")["plan_m"] == 0.0  # горизонтали нет, только вертикаль
+    # valve не задан — нормально закрытый; v12: плюс узел патрубка клапана на той же отметке
+    assert _valves(built) == [2700, 2700]
+    assert built.by_layer("M-PD-DU")["polylines"] == 2  # стояк и патрубок клапана в стене шахты
+    assert built.by_layer("M-PD-DU")["plan_m"] > 0.0
     assert built.issues("riser_shaft_missing") == []
     assert checks_topology_ok(built.data)
 
@@ -322,7 +323,7 @@ def test_valve_heights_per_system(tmp_path: Path) -> None:
         _air("PMOP", "ПМ-1", valve="NO"),  # НО-отметка только у VZH, MO, VMOP
     ]
     built = _build(tmp_path, rows, floor)
-    assert _valves(built) == [700, 2500, 2600, 2700]
+    assert _valves(built) == [700, 2500, 2600, 2700, 2700]  # v12: ДУ — ещё и узел патрубка
 
 
 def test_dp_goes_to_pd_shaft_else_to_ov(tmp_path: Path) -> None:
