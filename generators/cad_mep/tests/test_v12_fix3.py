@@ -192,7 +192,14 @@ def test_k1_risers_in_apartment_shafts_without_registry_k1(
     ]
     assert tagged and all(r["role"] == "own" for r in tagged)
     risers = [ln for ln in b.lines("M-VK-K1") if ln.kind == "riser"]
-    assert len(risers) == len(tagged)  # стояк только там, где есть приборы
+    assert len(risers) == len(tagged)
+    # стояк — в каждой шахте ВК, лежащей в квартире (с приборами или без)
+    apt_shafts = [
+        s
+        for s in b.pl.m.shafts
+        if "ВК" in s.systems and s.place == "apartment" and s.contour_status == "found"
+    ]
+    assert apt_shafts and len(tagged) == len(apt_shafts)
     assert b.issues("k1_apt_unreachable") == []
 
 

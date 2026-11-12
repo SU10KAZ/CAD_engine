@@ -86,17 +86,35 @@ def _assign(
 
 
 def place_risers(pl: Planner) -> None:
-    """Стояки К1 в шахтах ВК квартир (place = apartment), когда в реестре стояков К1 нет.
+    """Стояки К1 в каждой шахте ВК квартир (place = apartment), когда в реестре стояков К1 нет.
 
-    Каждый прибор уходит к ближайшей по пути шахте ВК своей квартиры; шахта без приборов остаётся
-    без стояка. Марка автоматическая «Ст К1-<номер квартиры>-<n>». Вызывать до finalize_risers.
+    Стояк ставится в каждую такую шахту независимо от приборов; каждый прибор уходит к ближайшей
+    по пути шахте своей квартиры (назначение нужно только для отводов). Марка автоматическая
+    «Ст К1-<номер квартиры>-<n>». Вызывать до finalize_risers.
     """
-    placed = skipped = apts = 0
+    placed = apts = 0
     for ap in sorted(pl.m.apts.values(), key=lambda a: a.idx):
-        fxs = list(fixtures.of(pl, ap.idx))
         shafts = sorted(
             (s for s in fixtures.k1_shafts(pl, ap) if s.place == "apartment"), key=lambda s: s.id
         )
+        if not shafts:
+            continue
+        number = re.sub(r"\D", "", ap.number) or str(ap.idx)
+        for n, sh in enumerate(shafts, 1):
+            tag = RiserEntry(
+                "K1",
+                f"Ст К1-{number}-{n}",
+                None,
+                "own",
+                1,
+                sh.id,
+                SOURCE_APT_SHAFT,
+                "автоматически: стояк в каждой шахте ВК квартиры; диаметр не задан",
+            )
+            pl.riser(sh, LAYER, tag)
+        placed += len(shafts)
+        apts += 1
+        fxs = list(fixtures.of(pl, ap.idx))
         cands: list[Cand] = []
         owner: list[Shaft] = []
         for sh in shafts:
@@ -104,34 +122,14 @@ def place_risers(pl: Planner) -> None:
             if node is not None:
                 cands.append((sh.centroid, node, sh.id))
                 owner.append(sh)
-        if not fxs or not cands:
-            skipped += len(shafts)
-            continue
-        got = _assign(pl, ap, fxs, cands)
-        used = sorted(set(got.values()))
-        number = re.sub(r"\D", "", ap.number) or str(ap.idx)
-        for n, k in enumerate(used, 1):
-            tag = RiserEntry(
-                "K1",
-                f"Ст К1-{number}-{n}",
-                None,
-                "own",
-                1,
-                owner[k].id,
-                SOURCE_APT_SHAFT,
-                "автоматически: к ближайшей по пути шахте ВК квартиры; диаметр не задан",
-            )
-            pl.riser(owner[k], LAYER, tag)
-        _ASSIGN.setdefault(pl, {})[ap.idx] = {i: owner[k].id for i, k in got.items()}
-        placed += len(used)
-        skipped += len(shafts) - len(used)
-        apts += 1
+        if fxs and cands:
+            got = _assign(pl, ap, fxs, cands)
+            _ASSIGN.setdefault(pl, {})[ap.idx] = {i: owner[k].id for i, k in got.items()}
     if placed:
         pl.issue(
             FROM_APT_SHAFTS,
             f"справка: в реестре нет стояков К1 — поставлено {placed} в шахтах ВК квартир "
-            f"({apts} кв.; марки автоматические «Ст К1-<кв>-<n>»), шахт ВК без приборов "
-            f"оставлено без стояка: {skipped}",
+            f"({apts} кв.; в каждой шахте; марки автоматические «Ст К1-<кв>-<n>»)",
         )
 
 
@@ -141,8 +139,9 @@ class _Cfg:
     dn_wc: int
     dn_other: int
     slope: dict[int, float]
-    z_in: float
+    z_in: float  # вход в стояк по умолчанию (k1apt_inlet_above_floor_mm), абсолютная отметка
     max_run: float
+    finish_mm: float  # конструкция пола: ниже её низа труба не опускается
 
 
 def route(pl: Planner) -> None:
@@ -158,6 +157,9 @@ def route(pl: Planner) -> None:
         },
         pl.zf + p.num("k1apt_inlet_above_floor_mm"),
         p.num("k1apt_max_run_mm"),
+        pl.levels.floor_finish_mm
+        if pl.levels.floor_finish_mm is not None
+        else p.num("floor_finish_mm"),
     )
     for ap in sorted(pl.m.apts.values(), key=lambda a: a.idx):
         fxs = list(fixtures.of(pl, ap.idx))
@@ -212,17 +214,26 @@ def _branch(
             paths[i] = path
     if not paths:
         return
-    dn_wc, dn_other, z_in = cfg.dn_wc, cfg.dn_other, cfg.z_in
+    dn_wc, dn_other = cfg.dn_wc, cfg.dn_other
     # участки, выше по течению которых подключён унитаз, — Ø110
     wc_edges = {e for i, path in paths.items() if fxs[i].cls == WC for e in pairwise(path)}
-    z: dict[int, float] = {r_node: z_in}
+    rise: dict[int, float] = {r_node: 0.0}  # подъём трубы по уклону от входа в стояк
     for path in paths.values():
         for a, b in pairwise(path):
-            if b not in z:
+            if b not in rise:
                 dn = dn_wc if (a, b) in wc_edges else dn_other
-                z[b] = z[a] + cfg.slope[dn] * rg.step
+                rise[b] = rise[a] + cfg.slope[dn] * rg.step
     has_wc = any(fxs[i].cls == WC for i in paths)
     lead_dn = dn_wc if has_wc else dn_other
+    # вход в стояк — не выше обычного и так низко, чтобы труба по уклону дошла до выпуска каждого
+    # прибора ветки; ниже низа конструкции пола (до оси: D/2) не опускается
+    need = [
+        pl.zf + cfg.outlet[fxs[i].cls] - rise[node]
+        for i in paths
+        if (node := fxs[i].node) is not None
+    ]
+    z_in = max(min([cfg.z_in, *need]), pl.zf - (cfg.finish_mm - lead_dn / 2))
+    z = {n: z_in + r for n, r in rise.items()}
     nx, ny = pl.node_xy(r_node)
     if math.hypot(nx - r_xy[0], ny - r_xy[1]) > 1.0:
         res.lines.append(

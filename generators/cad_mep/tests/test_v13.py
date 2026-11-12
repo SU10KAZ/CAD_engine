@@ -11,6 +11,7 @@ from shapely import affinity
 from shapely.geometry import Point, Polygon, box
 
 from cad_mep import shaftlayout
+from cad_mep.params import load_params
 from cad_mep.result import NodeMark
 from tests.test_generator import ELEVATION, SLAB_BOTTOM, TIER2
 from tests.test_vent_smoke import REGISTRY, Built, _build
@@ -184,3 +185,50 @@ def test_shaft_risers_inside_contour_and_overfill_issue(
         else:
             assert all(contour.buffer(1).contains(Point(n.xy)) for n in nodes), sid
     assert len(by_shaft["S03"]) == 4 and len({round(n.xy[1]) for n in by_shaft["S03"]}) == 2
+
+
+# ---------- 6. К1: стояк в каждой шахте ВК квартиры, вход в стояк по уклону
+def test_k1_riser_in_every_apartment_vk_shaft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch, hall=True)
+    apt_shafts = [
+        s
+        for s in b.pl.m.shafts
+        if "ВК" in s.systems and s.place == "apartment" and s.contour_status == "found"
+    ]
+    assert apt_shafts
+    for s in apt_shafts:
+        assert "M-VK-K1" in b.res.shaft_use[s.id], s.id
+    (note,) = b.issues("k1_risers_from_apt_shafts")
+    assert "без приборов" not in note
+
+
+def _k1_z(b: Built) -> list[float]:
+    """Отметки входа К1 в стояк (начало подводки в квартире) над чистым полом."""
+    return [
+        ln.pts[0][2] - b.pl.zf
+        for ln in b.res.lines
+        if ln.layer == "M-VK-K1" and ln.kind == "leadin" and ln.apt is not None
+    ]
+
+
+def test_k1_inlet_follows_branch_slope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = _build(tmp_path, monkeypatch, hall=True)
+    inlet = b.pl.p.num("k1apt_inlet_above_floor_mm")
+    zs = _k1_z(b)
+    assert zs and all(z < inlet for z in zs)  # вход опущен по уклону ветки, ниже обычных +50
+    finish = b.pl.p.num("floor_finish_mm")
+    assert all(z >= -(finish - 110 / 2) - 0.5 for z in zs)  # труба остаётся в пироге пола
+    assert b.issues("k1_apt_slope_insufficient") == []
+
+
+def test_k1_inlet_stops_at_floor_pie_and_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outlet = dict.fromkeys(load_params(None).num_map("fix_outlet_z_mm"), 0.0)
+    b = _build(tmp_path, monkeypatch, hall=True, overrides={"fix_outlet_z_mm": outlet})
+    finish = b.pl.p.num("floor_finish_mm")
+    zs = _k1_z(b)
+    assert zs and all(z == pytest.approx(-(finish - 110 / 2)) for z in zs)  # упёрлись в низ пола
+    assert b.issues("k1_apt_slope_insufficient")  # и этого не хватило — замечание
