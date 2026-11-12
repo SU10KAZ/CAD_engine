@@ -280,13 +280,15 @@ def read_gray_rects(
                 "page_out_of_range", f"страницы {page_index} нет (страниц: {doc.page_count})"
             )
         zx0, zy0, zx1, zy1 = zone
+        m = display_matrix(doc[page_index])  # зона и результат — в отображаемом виде (/Rotate)
         for dr in doc[page_index].get_drawings():
             r = dr["rect"]
-            if dr["type"] != "s" or r.x1 < zx0 or r.x0 > zx1 or r.y1 < zy0 or r.y0 > zy1:
+            box = _rect(m, float(r.x0), float(r.y0), float(r.x1), float(r.y1))
+            if dr["type"] != "s" or box[2] < zx0 or box[0] > zx1 or box[3] < zy0 or box[1] > zy1:
                 continue
             col = dr.get("color")
             if col and any(max(abs(float(c) - g) for c in col) < tol for g in grays):
-                rows.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+                rows.append(box)
     finally:
         doc.close()
     return np.array(rows, dtype=np.float64).reshape(-1, 4)

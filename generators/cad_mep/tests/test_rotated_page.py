@@ -110,3 +110,26 @@ def test_rotated_vertices_without_display_matrix_do_not_match(
     shown = pdfsrc.read_page(pdf, 0, params).vertices
     _, stats = frame_mod.find_frame(shown, tie, scale, params)
     assert stats.share_under_limit >= params.num("tie_min_share")
+
+
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_gray_rects_on_rotated_page_in_displayed_frame(tmp_path: Path, rotation: int) -> None:
+    """Серые рамки приборов (А4) на листе с /Rotate — в отображаемом виде, как остальное."""
+    src = tmp_path / "plain.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=400)
+    page.draw_rect(pymupdf.Rect(100, 50, 130, 90), color=(0.5, 0.5, 0.5), width=1)
+    page.draw_rect(pymupdf.Rect(300, 200, 340, 220), color=(0.5, 0.5, 0.5), width=1)
+    doc.save(str(src))
+    doc.close()
+    pdf = tmp_path / "r.pdf"
+    _rotated_pdf(src, pdf, rotation)
+    zone = (0.0, 0.0, 600.0, 400.0)
+    plain = pdfsrc.read_gray_rects(src, 0, zone, (0.5,), 0.05)
+    turned = pdfsrc.read_gray_rects(pdf, 0, zone, (0.5,), 0.05)
+    assert len(plain) == 2
+
+    def key(a: np.ndarray) -> list[tuple[float, ...]]:
+        return sorted(tuple(round(float(v)) for v in row) for row in a)
+
+    assert key(plain) == key(turned)
