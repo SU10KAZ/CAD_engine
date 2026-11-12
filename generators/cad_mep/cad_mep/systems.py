@@ -9,6 +9,7 @@ import numpy as np
 from shapely.geometry import LineString
 
 from cad_mep import (
+    aircond,
     aptsewer,
     aptvent,
     aptwater,
@@ -399,6 +400,7 @@ class Planner:
         aptwater.route(self)
         aptvent.route(self)
         smoke.route(self)
+        aircond.run(self)
         # канализация К1 из реестра заменяет автоматическую по подписям ВК
         if self.registry is None or not any(e.system == "K1" for e in self.registry):
             self.sewer()

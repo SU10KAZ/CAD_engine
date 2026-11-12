@@ -124,6 +124,7 @@ INFO_ISSUES = {
     "risers_registry_missing",
     "slab_thickness_assumed",
     *A4_ISSUES,
+    "ac_source_not_found",  # на плане нет технической ниши: фреон не строится
 }  # справка, не замечание: проверяется отдельно
 
 
@@ -364,12 +365,14 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
         "source": "derived",
         "evidence": "стр. 1 +47,600 → стр. 2 +50,900",
     }
-    # замечаний нет, только справки: шахты ОВ шкафом не используются, реестра стояков нет
+    # замечаний нет, только справки: шахты ОВ шкафом не используются, реестра стояков нет,
+    # технической ниши на плане нет
     issues = candidate["issues"]
     assert isinstance(issues, list)
     assert [i["code"] for i in issues if i["code"] not in A4_ISSUES] == [
         "heat_ov_shafts_unused",
         "risers_registry_missing",
+        "ac_source_not_found",
         "slab_thickness_assumed",
     ]
     assert checks_topology_ok(candidate)
