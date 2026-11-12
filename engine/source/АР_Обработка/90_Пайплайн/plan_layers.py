@@ -403,7 +403,11 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     claimed=unary_union([shape(row['geometry'])for row in masonry]);strips_added=0
     for row in face_strips:
         missing=shape(row['geometry']).difference(claimed)
-        if missing.area*scale*scale>=row.get('added_area_floor_mm2',3000)and is_thick_enough(missing,scale):
+        if row.get('junction_fill'):
+            # Proven through a face joined across a crossing wall: only pockets that touch claimed material and stay small.
+            missing=unary_union([part for part in get_parts(missing)if part.geom_type=='Polygon'
+                and part.area*scale*scale<=row['added_area_cap_mm2']and part.distance(claimed)*scale<=40])
+        if not missing.is_empty and missing.area*scale*scale>=row.get('added_area_floor_mm2',3000)and is_thick_enough(missing,scale):
             masonry.append({**row,'geometry':mapping(missing),'retained_existing_source_wall_geometry':True})
             claimed=claimed.union(missing);strips_added+=1
     source_cells_variant['hatched_face_strips']={**face_strip_variant,'added_after_claimed_difference':strips_added}

@@ -1,7 +1,7 @@
 import sys,math,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from shapely.geometry import box,shape
+from shapely.geometry import Point,box,shape
 from hatched_face_strips import detect,is_thick_enough,RULES
 
 BLACK=(0,0,0)
@@ -51,6 +51,34 @@ def marks_between(angle,width,length,count,offsets=(.1,.9),size=30,start=100,end
     return rows
 
 
+def hatch_ending_at(angle,width,ends):
+    """45-degree strokes from face 1 (offset 0) to face 2 (offset width), each one centred at the given position along the wall."""
+    u,n,at,_=frame(angle,width,1)
+    d=max([(math.sqrt(.5),math.sqrt(.5)),(-math.sqrt(.5),math.sqrt(.5))],key=lambda q:q[0]*n[0]+q[1]*n[1]);t=width/(d[0]*n[0]+d[1]*n[1])
+    run=t*(d[0]*u[0]+d[1]*u[1]);rows=[]
+    for i,e in enumerate(ends):
+        s=at(e-run/2,0);rows.append(stroke([s,(s[0]+d[0]*t,s[1]+d[1]*t)],10+i))
+    return rows
+
+
+def crossed_wall(angle,width=250,gap=250,cross_len=1500,break_at=1400,length=3000,ends=(700,1100)):
+    """A wall whose far face is broken by a crossing wall (T junction): two long faces through the ends of the gap."""
+    u,n,at,_=frame(angle,width,length)
+    rows=[stroke([at(0,0),at(length,0)],1),stroke([at(0,width),at(break_at,width)],2),stroke([at(break_at+gap,width),at(length,width)],3)]
+    if cross_len:
+        rows+=[stroke([at(break_at,width),at(break_at,width+cross_len)],4),stroke([at(break_at+gap,width),at(break_at+gap,width+cross_len)],5)]
+    return rows+hatch_ending_at(angle,width,ends),at
+
+
+def corner_wall(angle,width=250,near=1500,cross_len=1500,ends=(700,1100),cross_width=250):
+    """A wall whose near face stops at a crossing wall (L corner) while its far face runs on to the crossing wall's far face."""
+    u,n,at,_=frame(angle,width,1)
+    rows=[stroke([at(0,0),at(near,0)],1),stroke([at(0,width),at(near+width,width)],2)]
+    if cross_len:
+        rows+=[stroke([at(near,0),at(near,-cross_len)],4),stroke([at(near+cross_width,0),at(near+cross_width,-cross_len)],5)]
+    return rows+hatch_ending_at(angle,width,ends),at
+
+
 class HatchedFaceStripsTests(unittest.TestCase):
     def test_tilted_wall_with_open_ends_is_one_strip(self):
         for angle in(18,63,153):
@@ -58,10 +86,12 @@ class HatchedFaceStripsTests(unittest.TestCase):
             self.assertEqual(len(result),1,angle)
             row=result[0];self.assertAlmostEqual(row['measured_short_side_mm'],250,delta=.5)
             self.assertAlmostEqual(row['strip_angle_deg'],angle,delta=.1)
-            # The body reaches past the first and last stroke (a tail of two strokes' steps on each side).
+            # The faces go on far past the strokes (open ends): the body reaches past the first and last stroke only by
+            # tail_open_spacings of a step on each side.
             along=[x*math.cos(math.radians(angle))+y*math.sin(math.radians(angle))for r in rows[2:]for x,y in r['points']]
             span=max(along)-min(along);step=span/(len(rows)-3)
-            self.assertAlmostEqual(row['strip_length_mm'],min(3000,max(along)+2*step)-max(0,min(along)-2*step),delta=1)
+            tail=RULES['tail_open_spacings']*step
+            self.assertAlmostEqual(row['strip_length_mm'],min(3000,max(along)+tail)-max(0,min(along)-tail),delta=1)
             self.assertGreater(row['strip_length_mm'],span)
             self.assertAlmostEqual(shape(row['geometry']).area,250*row['strip_length_mm'],delta=5)
             self.assertEqual(len(row['hatch_lines']),len(rows)-2)
@@ -111,11 +141,12 @@ class HatchedFaceStripsTests(unittest.TestCase):
         # The tail up to two steps is part of the strip: it ends exactly where the faces do on the far side.
         self.assertAlmostEqual(row['strip_length_mm'],min(1000,hi2+2*step)-max(0,lo2-2*step),delta=1)
         self.assertGreater(row['strip_length_mm'],hi2-lo2)
-        # Faces that run far past the strokes (an open door) are not taken: only the capped tail is.
+        # Faces that run far past the strokes (an open door) are not taken: such an end gets a fraction of one step only.
         rows=strokes_between(18,250,3000,[300,450,600],gap=0);lo2,hi2=span_of(rows);step=(hi2-lo2)/2
-        row=detect(rows,1,box(0,0,0,0))[0][0]
-        self.assertAlmostEqual(row['strip_length_mm'],min(3000,hi2+2*step)-max(0,lo2-2*step),delta=1)
-        self.assertLess(row['strip_length_mm'],hi2-lo2+4*step+1)
+        row=detect(rows,1,box(0,0,0,0))[0][0];tail=RULES['tail_open_spacings']*step
+        # The near end (faces end within two steps of the first stroke) keeps its whole tail, the open end only the short one.
+        self.assertAlmostEqual(row['strip_length_mm'],min(3000,hi2+tail)-(0 if lo2<=2*step else lo2-tail),delta=1)
+        self.assertLess(tail,step)
         # The step of the strokes is still judged on the strokes themselves.
         self.assertEqual(detect(tilted_wall(18,step=1500,length=9000),1,box(0,0,0,0))[0],[])
 
@@ -210,6 +241,46 @@ class HatchedFaceStripsTests(unittest.TestCase):
         self.assertEqual(detect(marks_between(18,250,2000,40,size=200),1,box(0,0,0,0))[0],[])
         rows=marks_between(18,250,2000,40);full=shape(detect(rows,1,box(0,0,0,0))[0][0]['geometry'])
         self.assertEqual(detect(rows,1,full.buffer(10))[0],[])
+
+    def covers(self,rows,point,junction=None):
+        result=detect(rows,1,box(0,0,0,0))[0]
+        return[r for r in result if shape(r['geometry']).buffer(.01).contains(Point(point))and(junction is None or bool(r.get('junction_fill'))==junction)]
+
+    def test_t_junction_gap_in_a_face_is_bridged_when_a_crossing_wall_stands_in_it(self):
+        for angle in(18,63,153):
+            rows,at=crossed_wall(angle);centre=at(1525,125)
+            found=self.covers(rows,centre);self.assertTrue(found,angle)
+            for row in found:
+                self.assertTrue(row['junction_fill']);self.assertEqual(row['added_area_cap_mm2'],RULES['junction_max_added_area_mm2'])
+                self.assertEqual(row['hatch_strokes'],2);self.assertAlmostEqual(row['measured_short_side_mm'],250,delta=.5)
+                self.assertFalse(row['quantity_release_allowed'])
+            # Without the crossing wall the gap is only a gap: no strip reaches over it.
+            self.assertEqual(self.covers(crossed_wall(angle,cross_len=0)[0],centre),[],angle)
+
+    def test_a_gap_that_is_not_a_walls_width_or_a_short_crossing_wall_is_not_bridged(self):
+        for angle in(18,63):
+            for kwargs in({'gap':100},{'gap':400},{'cross_len':400}):
+                rows,at=crossed_wall(angle,**kwargs);gap=kwargs.get('gap',250)
+                self.assertEqual(self.covers(rows,at(1400+gap/2,125)),[],(angle,kwargs))
+
+    def test_face_that_stops_at_a_crossing_wall_runs_on_to_its_far_face(self):
+        for angle in(18,63,153):
+            rows,at=corner_wall(angle);centre=at(1625,125)
+            found=self.covers(rows,centre);self.assertTrue(found,angle)
+            self.assertTrue(found[0]['junction_fill'])
+            # The strip reaches the far face of the crossing wall (1750 along the wall) and not past it.
+            self.assertTrue(shape(found[0]['geometry']).buffer(.01).contains(Point(at(1740,125))))
+            self.assertFalse(shape(found[0]['geometry']).buffer(.01).contains(Point(at(1800,125))))
+            self.assertEqual(self.covers(corner_wall(angle,cross_len=0)[0],centre),[],angle)
+            # A crossing wall as thin as a door leaf (50 mm) is no wall: the face stays where it stopped.
+            self.assertEqual(self.covers(corner_wall(angle,cross_width=50)[0],centre),[],angle)
+
+    def test_junction_strips_need_a_wall_wide_enough_and_never_dots(self):
+        rows,at=crossed_wall(18,width=150,gap=150);self.assertEqual(self.covers(rows,at(1475,75)),[])
+        self.assertEqual(self.covers(crossed_wall(18,ends=(700,))[0],at(1525,125)),[])
+        self.assertEqual(self.covers(crossed_wall(18,ends=(700,700))[0],at(1525,125)),[])
+        # Two strokes ending 60 mm short of the faces are still inside the junction touch (60 mm), but not 80 mm.
+        self.assertEqual(RULES['face_touch_tolerance_junction_mm'],60)
 
 
 if __name__=='__main__':unittest.main()
