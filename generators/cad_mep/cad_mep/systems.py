@@ -213,14 +213,10 @@ class Planner:
     def _prepare(self) -> None:
         m, rg = self.m, self.rg
         self.ov_mop = [
-            s
-            for s in m.shafts
-            if "ОВ" in s.systems and s.place == "mop" and s.contour_status == "found"
+            s for s in m.shafts if "ОВ" in s.systems and s.place == "mop" and s.has_contour
         ]
         self.vk_mop = [
-            s
-            for s in m.shafts
-            if "ВК" in s.systems and s.place == "mop" and s.contour_status == "found"
+            s for s in m.shafts if "ВК" in s.systems and s.place == "mop" and s.has_contour
         ]
         for ap in m.apts.values():
             if ap.entry_door is None:
@@ -329,7 +325,7 @@ class Planner:
     # ---------- канализация
     def sewer(self) -> None:
         for sh in self.m.shafts:
-            if "ВК" in sh.systems and sh.place == "apartment" and sh.contour_status == "found":
+            if "ВК" in sh.systems and sh.place == "apartment" and sh.has_contour:
                 self.riser(sh, "M-VK-K1")
 
     # ---------- стояки (вертикали на весь этаж) с разносом

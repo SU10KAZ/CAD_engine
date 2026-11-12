@@ -185,7 +185,8 @@ def build_plan_model(plan: PlanInput) -> PlanModel:
             ),
         ]
     doors = dxfin.load_doors(plan.view_doc, params, (plan.fx0, plan.fy0))
-    model = rooms.build(walls, lab, doors, plan.bbox_local, plan.extent, params)
+    dxf_shafts = dxfin.shaft_polys(plan.view_doc, params, (plan.fx0, plan.fy0))
+    model = rooms.build(walls, lab, doors, plan.bbox_local, plan.extent, params, dxf_shafts)
     rooms.door_links(model, doors)
     rooms.build_apartments(model, lab, params)
     if not model.apts:

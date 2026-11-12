@@ -18,12 +18,16 @@ from ezdxf.lldxf.const import DXFError
 from ezdxf.math import Matrix44
 from numpy.typing import NDArray
 from shapely.geometry import LineString, Polygon
+from shapely.geometry.base import BaseGeometry
 
 from cad_mep.errors import MepError
 from cad_mep.frame import MIN_TIE_POINTS
 from cad_mep.params import Params
 
 Arr2 = NDArray[np.float64]
+
+SHAFT_APPID = "AR_PLAN_PASS"  # приложение XDATA контуров шахт движка
+SHAFT_LABEL_PREFIX = "label="
 
 
 @dataclass
@@ -73,17 +77,98 @@ def wall_points(doc: Drawing, params: Params) -> tuple[Arr2, bool]:
     Сначала — слои контуров стен из параметров (имена всех известных версий движка). Если таких
     слоёв в DXF нет (движок переименовал слои), берутся все полилинии модели: геометрия DXF вида
     получена из векторов того же PDF, а саму привязку find_frame проверяет по совпадению вершин.
+    Слои dxf_tie_exclude_layers (контуры шахт) не участвуют ни в том, ни в другом режиме.
     """
     layers = set(params.texts("dxf_wall_layers"))
+    skip = set(params.texts("dxf_tie_exclude_layers"))
     named: list[tuple[float, float]] = []
     other: list[tuple[float, float]] = []
     for e in doc.modelspace():
-        if isinstance(e, LWPolyline):
+        if isinstance(e, LWPolyline) and e.dxf.layer not in skip:
             target = named if e.dxf.layer in layers else other
             target += [(float(p[0]), float(p[1])) for p in e.get_points()]
     by_name = len(named) >= MIN_TIE_POINTS
     pts = named if by_name else [*named, *other]
     return np.array(pts, dtype=np.float64).reshape(-1, 2), by_name
+
+
+@dataclass(frozen=True)
+class DxfShaft:
+    """Контур шахты из слоя шахт DXF (локальные координаты) и слова метки службы («ОВ», «ВК»)."""
+
+    poly: Polygon
+    labels: tuple[str, ...]
+
+
+def _shaft_xdata(e: LWPolyline) -> tuple[str, tuple[str, ...]]:
+    """Роль контура и слова метки из XDATA AR_PLAN_PASS; без XDATA — внешний контур без меток."""
+    if not e.has_xdata(SHAFT_APPID):
+        return "shafts", ()
+    role = "shafts"
+    words: list[str] = []
+    for k, tag in enumerate(e.get_xdata(SHAFT_APPID)):
+        if tag.code != 1000 or not isinstance(tag.value, str):
+            continue
+        if tag.value.startswith(SHAFT_LABEL_PREFIX):
+            word = tag.value[len(SHAFT_LABEL_PREFIX) :].strip()
+            if word:
+                words.append(word)
+        elif k == 0:
+            role = tag.value
+    return role, tuple(words)
+
+
+def _largest_polygon(geom: BaseGeometry) -> Polygon | None:
+    """Многоугольник как есть; у составной геометрии — наибольшая часть; пустое — None."""
+    if isinstance(geom, Polygon):
+        return None if geom.is_empty else geom
+    parts = [g for g in getattr(geom, "geoms", []) if isinstance(g, Polygon) and not g.is_empty]
+    return max(parts, key=lambda g: g.area) if parts else None
+
+
+def _ring_polygon(e: LWPolyline, shift: tuple[float, float]) -> Polygon | None:
+    ring = [(float(p[0]) - shift[0], float(p[1]) - shift[1]) for p in e.get_points()]
+    if len(ring) < 3:
+        return None
+    poly = Polygon(ring)
+    return _largest_polygon(poly if poly.is_valid else poly.buffer(0))
+
+
+def shaft_polys(doc: Drawing, params: Params, shift: tuple[float, float]) -> list[DxfShaft]:
+    """Контуры шахт слоя dxf_shaft_layer: внешние контуры с метками, отверстия вычтены.
+
+    Роль и метки — из XDATA AR_PLAN_PASS (нет XDATA — внешний контур без меток). Отверстие
+    вычитается из наименьшего внешнего контура, который его содержит. Координаты локальные.
+    """
+    layer = params.text("dxf_shaft_layer")
+    shells: list[tuple[Polygon, tuple[str, ...]]] = []
+    holes: list[Polygon] = []
+    for e in doc.modelspace():
+        if not isinstance(e, LWPolyline) or e.dxf.layer != layer:
+            continue
+        poly = _ring_polygon(e, shift)
+        if poly is None:
+            continue
+        role, words = _shaft_xdata(e)
+        if role == "hole":
+            holes.append(poly)
+        else:
+            shells.append((poly, words))
+    cut: list[list[Polygon]] = [[] for _ in shells]
+    for hole in holes:
+        pt = hole.representative_point()
+        owners = [k for k, (sh, _w) in enumerate(shells) if sh.contains(pt)]
+        if owners:
+            cut[min(owners, key=lambda k: shells[k][0].area)].append(hole)
+    out: list[DxfShaft] = []
+    for (shell, words), hs in zip(shells, cut, strict=True):
+        geom: BaseGeometry = shell
+        for hole in hs:
+            geom = geom.difference(hole)
+        poly = _largest_polygon(geom)
+        if poly is not None:
+            out.append(DxfShaft(poly, words))
+    return out
 
 
 def hatch_polys(doc: Drawing, layers: set[str], shift: tuple[float, float]) -> list[Polygon]:

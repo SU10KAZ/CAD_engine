@@ -123,7 +123,7 @@ def k1_shafts(pl: Planner, ap: Apartment) -> list[Shaft]:
         s
         for s in pl.m.shafts
         if "ВК" in s.systems
-        and s.contour_status == "found"
+        and s.has_contour
         and ((s.place == "apartment" and s.apt == ap.idx) or s.comp in ap.comps)
     ]
 
@@ -179,9 +179,7 @@ def simplify_collinear(pts: list[Pt3]) -> list[Pt3]:
 def _anchor(pl: Planner, ap: Apartment, cid: int) -> Pt:
     """Куда тянуть приборы: стояк К1 квартиры, иначе ближайшая шахта ВК, иначе центр помещения."""
     c = pl.m.comps[cid].centroid
-    shafts = k1_shafts(pl, ap) or [
-        s for s in pl.m.shafts if "ВК" in s.systems and s.contour_status == "found"
-    ]
+    shafts = k1_shafts(pl, ap) or [s for s in pl.m.shafts if "ВК" in s.systems and s.has_contour]
     if not shafts:
         return c
     sh = min(shafts, key=lambda s: math.hypot(s.centroid[0] - c[0], s.centroid[1] - c[1]))

@@ -225,11 +225,7 @@ def _circulation(
 def fire_niches(pl: Planner) -> list[Shaft]:
     """Ниши ПК в МОП с найденным контуром: по (x, y)."""
     return sorted(
-        (
-            s
-            for s in pl.m.shafts
-            if "ПК" in s.systems and s.place == "mop" and s.contour_status == "found"
-        ),
+        (s for s in pl.m.shafts if "ПК" in s.systems and s.place == "mop" and s.has_contour),
         key=lambda s: (s.centroid[0], s.centroid[1], s.id),
     )
 

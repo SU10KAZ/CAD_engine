@@ -84,11 +84,7 @@ def _pool(pl: Planner, code: str) -> list[Shaft]:
     elif code == "ВК":
         found = pl.vk_mop
     else:
-        found = [
-            s
-            for s in pl.m.shafts
-            if code in s.systems and s.place == "mop" and s.contour_status == "found"
-        ]
+        found = [s for s in pl.m.shafts if code in s.systems and s.place == "mop" and s.has_contour]
     return sorted(found, key=lambda s: _number(s.id))
 
 
@@ -169,7 +165,7 @@ def _explicit(pl: Planner, e: RiserEntry, by_id: dict[str, Shaft]) -> Shaft | No
     if e.shaft_id is None:
         return None
     sh = by_id.get(e.shaft_id)
-    if sh is None or sh.contour_status != "found":
+    if sh is None or not sh.has_contour:
         pl.issue(
             "riser_shaft_invalid",
             f"стояк {e.mark}: шахта {e.shaft_id} "

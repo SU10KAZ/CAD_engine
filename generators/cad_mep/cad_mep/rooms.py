@@ -5,10 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from shapely.geometry import Polygon
+from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
-from cad_mep.dxfin import Door
+from cad_mep.dxfin import Door, DxfShaft
 from cad_mep.labels import Labels, RoomLabel, ShaftLabel, is_apartment_word_mark
 from cad_mep.params import Params
 from cad_mep.raster import (
@@ -25,6 +25,8 @@ from cad_mep.raster import (
     nearest_true,
     raster_polys,
 )
+
+CONTOUR_FOUND = ("found", "dxf")  # значения contour_status шахты с найденным контуром
 
 
 @dataclass
@@ -48,10 +50,15 @@ class Shaft:
     centroid: tuple[float, float]
     contour: Polygon | None
     area_m2: float
-    contour_status: str  # found | not_found
+    contour_status: str  # found (растр) | dxf (контур слоя шахт DXF) | not_found
     place: str = ""  # mop | apartment | unknown
     mop_exit: tuple[float, float] | None = None  # клетка МОП у шахты
     apt: int | None = None
+
+    @property
+    def has_contour(self) -> bool:
+        """Контур найден: габарит области растра («found») или контур DXF («dxf»)."""
+        return self.contour_status in CONTOUR_FOUND
 
 
 @dataclass
@@ -117,6 +124,7 @@ def build(
     bbox: tuple[float, float, float, float],
     extent: tuple[float, float],
     params: Params,
+    dxf_shafts: list[DxfShaft] | None = None,
 ) -> Model:
     step = params.num("grid_room_mm")
     gr = make_grid(step, extent[0], extent[1])
@@ -166,7 +174,7 @@ def build(
         hit = comp_at(*rl.word.c)
         if hit in comps:
             comps[hit].room_labels.append(rl)
-    shafts = _link_shafts(labels, comps, lab, gr, params)
+    shafts = _link_shafts(labels, comps, lab, gr, params, dxf_shafts or [])
     for c in comps.values():
         if c.room_labels:
             c.kind = "mop" if any(r.mop for r in c.room_labels) else "room"
@@ -179,13 +187,57 @@ def build(
     return Model(gr, walls, foot, lab, comps, shafts, {}, [], hull, edist)
 
 
+def _assign_dxf_contours(
+    labels: Labels, dxf_shafts: list[DxfShaft], params: Params
+) -> dict[int, Polygon]:
+    """Подпись шахты (номер) -> контур слоя шахт DXF.
+
+    Подпись берёт контур, внутри которого стоит (при нескольких — наименьший), иначе ближайший в
+    пределах shaft_label_snap_mm. Контуры крупнее shaft_max_area_m2 не берутся. Подписи внутри
+    одного контура делят его (ОВ и ВК одной шахты). Подпись снаружи отдаёт контур подписям внутри;
+    между подписями снаружи контур достаётся ближайшей, остальные остаются на растре.
+    """
+    snap = params.num("shaft_label_snap_mm")
+    max_area = params.num("shaft_max_area_m2") * 1e6
+    cands = [k for k, d in enumerate(dxf_shafts) if d.poly.area <= max_area]
+    best: dict[int, tuple[int, float]] = {}  # подпись -> (контур, расстояние)
+    for i, sl in enumerate(labels.shafts):
+        pt = Point(sl.word.c)
+        inside = [k for k in cands if dxf_shafts[k].poly.contains(pt)]
+        if inside:
+            best[i] = (min(inside, key=lambda k: dxf_shafts[k].poly.area), 0.0)
+            continue
+        near = [(dxf_shafts[k].poly.distance(pt), k) for k in cands]
+        near = [(d, k) for d, k in near if d <= snap]
+        if near:
+            d, k = min(near)
+            best[i] = (k, d)
+    out: dict[int, Polygon] = {}
+    for k in {c for c, _d in best.values()}:
+        claim = {i: d for i, (c, d) in best.items() if c == k}
+        keep = [i for i, d in claim.items() if d == 0.0] or [min(claim, key=lambda i: claim[i])]
+        for i in keep:
+            out[i] = dxf_shafts[k].poly
+    return out
+
+
 def _link_shafts(
-    labels: Labels, comps: dict[int, Comp], lab: IntArr, gr: Grid, params: Params
+    labels: Labels,
+    comps: dict[int, Comp],
+    lab: IntArr,
+    gr: Grid,
+    params: Params,
+    dxf_shafts: list[DxfShaft],
 ) -> list[Shaft]:
-    """Подпись шахты -> ближайший малый замкнутый контур."""
+    """Подпись шахты -> контур: слой шахт DXF, иначе ближайший малый замкнутый контур растра.
+
+    Область растра (comp) нужна и при контуре DXF: от неё считаются помещение и выход в МОП.
+    Шахты без подписи PDF из DXF не создаются.
+    """
     step = gr.step
     max_area = params.num("shaft_max_area_m2")
     r = int(params.num("shaft_label_snap_mm") // step)
+    dxf_by_label = _assign_dxf_contours(labels, dxf_shafts, params) if dxf_shafts else {}
     shafts: list[Shaft] = []
     for k, sl in enumerate(labels.shafts):
         x, y = sl.word.c
@@ -208,7 +260,17 @@ def _link_shafts(
                     if d < bd:
                         best, bd = int(cc), d
                 cid = best
-        if cid is not None:
+        poly = dxf_by_label.get(k)
+        if poly is not None and cid is None:
+            cid = _comp_in_polygon(poly, comps, lab, gr, max_area)
+        if poly is not None:
+            c = comps[cid].centroid if cid is not None else (poly.centroid.x, poly.centroid.y)
+            shafts.append(
+                Shaft(f"S{k:02d}", cid, sl.systems, sl.word.c, c, poly, poly.area / 1e6, "dxf")
+            )
+            if cid is not None:
+                comps[cid].shaft_labels.append(sl)
+        elif cid is not None:
             ys, xs = np.nonzero(lab == cid)
             pts = [
                 (xs.min() * step, ys.min() * step),
@@ -235,6 +297,20 @@ def _link_shafts(
                 Shaft(f"S{k:02d}", None, sl.systems, sl.word.c, sl.word.c, None, 0.0, "not_found")
             )
     return shafts
+
+
+def _comp_in_polygon(
+    poly: Polygon, comps: dict[int, Comp], lab: IntArr, gr: Grid, max_area: float
+) -> int | None:
+    """Малая область растра под внутренней точкой контура DXF (подпись стоит вне области)."""
+    p = poly.representative_point()
+    iy, ix = gr.ij(p.x, p.y)
+    if not gr.inside(iy, ix):
+        return None
+    here = int(lab[iy, ix])
+    if here and here in comps and comps[here].area_m2 <= max_area:
+        return here
+    return None
 
 
 def door_links(m: Model, doors: list[Door]) -> list[DoorLink]:

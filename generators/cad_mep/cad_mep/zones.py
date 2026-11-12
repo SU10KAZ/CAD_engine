@@ -22,6 +22,7 @@ from cad_mep.errors import EXIT_NO_ROUTES, MepError
 from cad_mep.labels import ExplRow, RoomLabel, is_apartment_word_mark
 from cad_mep.params import Params
 from cad_mep.parking import find_parking
+from cad_mep.parking_legend import Zone
 from cad_mep.plan import PlanInput, PlanModel, build_plan_model, open_plan, read_scale
 from cad_mep.version import GENERATOR_VERSION
 from cad_mep.zones_gaps import gap_notes
@@ -285,19 +286,20 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
             raise
         # контуры PDF и DXF не совпали: квартиры без привязки рамки не строим, места — по странице
         scale = read_scale(args.scale)
-        parking = find_parking(args.pdf, args.page_index, None, scale)
+        parking, warnings = _parking_or_empty(args.pdf, args.page_index, None, scale)
         if not parking["parking_spaces"]:
-            raise
-        return _output(args, scale, [], [], parking)
+            raise  # сбой поиска мест не маскирует исходную ошибку frame_mismatch
+        return _output(args, scale, [], [], parking, warnings)
     pm = build_plan_model(plan)
     marks, extra = _apartment_marks(pm, plan.params)
     mop_marks = _expl_marks(pm, plan.params, mop=True)
     # поиск мест читает пути до поворота листа, а рамка плана — в отображаемом виде
     park_zone = pdfsrc.zone_to_page(plan.page.rotation, plan.zone)
-    parking = find_parking(args.pdf, args.page_index, park_zone, plan.frame.scale)
+    parking, warnings = _parking_or_empty(args.pdf, args.page_index, park_zone, plan.frame.scale)
     if not marks:
         if parking["parking_spaces"]:
-            return _output(args, plan.frame.scale, [], [], parking)  # автостоянка: только места
+            # автостоянка: только места
+            return _output(args, plan.frame.scale, [], [], parking, warnings)
         if not mop_marks:
             raise MepError(
                 "no_explication",
@@ -366,7 +368,28 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
                 "reason": "нет в экспликации",
             }
         )
-    return _output(args, scale, zones, unmatched, parking)
+    return _output(args, scale, zones, unmatched, parking, warnings)
+
+
+def _parking_or_empty(
+    pdf: Path, page_index: int, zone: Zone | None, scale: float
+) -> tuple[dict[str, object], list[str]]:
+    """Поиск машино-мест, не роняющий задание: сбой -> пустой результат и предупреждение.
+
+    MepError (ошибка входа) идёт дальше как есть; прочие исключения — это сбой самого поиска,
+    квартиры и МОП строятся без мест.
+    """
+    try:
+        return find_parking(pdf, page_index, zone, scale), []
+    except MepError:
+        raise
+    except Exception as exc:  # сбой поиска мест не должен ронять зоны
+        empty: dict[str, object] = {
+            "parking_spaces": [],
+            "parking_legend": [],
+            "parking_summary": [],
+        }
+        return empty, [f"поиск машино-мест не выполнен: {type(exc).__name__}: {exc}"]
 
 
 def _output(
@@ -375,6 +398,7 @@ def _output(
     zones: list[_Zone],
     unmatched: list[dict[str, object]],
     parking: dict[str, object],
+    warnings: list[str],
 ) -> dict[str, object]:
     return {
         "schema": SCHEMA,
@@ -385,6 +409,7 @@ def _output(
         "unmatched_marks": unmatched,
         "summary": _summary(zones),
         "summary_mop": _mop_summary(zones),
+        "warnings": warnings,
         **parking,
     }
 

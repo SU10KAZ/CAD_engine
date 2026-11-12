@@ -219,11 +219,7 @@ def build_candidate(
             by_place[f"{sys_}/{s.place}"] += 1
     label_counts = Counter(sy for s in labels.shafts for sy in s.systems)
     mop_shafts = {
-        k: sum(
-            1
-            for s in m.shafts
-            if k in s.systems and s.place == "mop" and s.contour_status == "found"
-        )
+        k: sum(1 for s in m.shafts if k in s.systems and s.place == "mop" and s.has_contour)
         for k in ("ОВ", "ВК", "ПК")
     }
     by_layer = lengths_by_layer(res)

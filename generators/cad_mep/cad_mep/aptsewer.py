@@ -39,7 +39,7 @@ def _key(p: Pt) -> tuple[int, int]:
 
 def _risers(pl: Planner) -> list[tuple[Pt, str]]:
     """Стояки К1 после finalize_risers: позиция вертикали и шахта ВК (ближайшая по центру)."""
-    shafts = [s for s in pl.m.shafts if "ВК" in s.systems and s.contour_status == "found"]
+    shafts = [s for s in pl.m.shafts if "ВК" in s.systems and s.has_contour]
     out: list[tuple[Pt, str]] = []
     for ln in pl.res.lines:
         if ln.kind != "riser" or ln.layer != LAYER or not shafts:
