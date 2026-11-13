@@ -97,11 +97,15 @@ def resolve_roles(pl: Planner, reg: list[RiserEntry]) -> list[RiserEntry]:
             continue
         span = f"{e.floors[0]}–{e.floors[1]}"
         if role is None:
+            where = (
+                "ниже диапазона"
+                if floor_no < e.floors[0]
+                else "выше диапазона без выброса на кровлю"
+            )
             pl.issue(
                 ROLE_MISMATCH,
-                f"справка: стояк {e.mark} ({e.system}): floors {span}, этаж {floor_no} вне "
-                f"диапазона и без выброса на кровлю — стояка на этаже быть не должно; "
-                f"оставлена роль {e.role} из реестра",
+                f"справка: стояк {e.mark} ({e.system}): floors {span}, этаж {floor_no} — {where}: "
+                f"стояка на этаже быть не должно; оставлена роль {e.role} из реестра",
             )
             out.append(e)
             continue
