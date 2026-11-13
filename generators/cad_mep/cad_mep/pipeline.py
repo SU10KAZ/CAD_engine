@@ -21,13 +21,16 @@ from cad_mep import (
     rooms,
     route,
     routes3d,
+    sleeves3d,
     topology,
+    valves3d,
 )
 from cad_mep.errors import EXIT_NO_ROUTES, MepError
 from cad_mep.issues import Issue
 from cad_mep.plan import build_plan_model, open_plan
 from cad_mep.raster import raster_polys
 from cad_mep.result import Result
+from cad_mep.routes3d_types import Element
 from cad_mep.systems import Planner
 from cad_mep.version import GENERATOR_VERSION
 
@@ -204,6 +207,18 @@ def generate(args: Args) -> dict[str, object]:
     _topology_issues(res, topo)
     vertical = clearance.vertical_clearance(res, params, (fx0, fy0), planner.zf)
     res.issues.extend(clearance.issues(vertical))
+    # routes3d.v2: арматура (valve) и гильзы (sleeve) — в кадре вида DXF, как полилинии; замечания
+    # гильз попадают в candidate.json, поэтому элементы строятся до него
+    lines3d = routes3d.polylines_of(res, (fx0, fy0), planner.levels, params)
+    contours = [sh.contour for sh in model.shafts if sh.has_contour and sh.contour is not None]
+    sleeves, sleeve_issues = sleeves3d.build_sleeves(
+        lines3d, wall_polys, (fx0, fy0), planner.levels, params
+    )
+    res.issues.extend(sleeve_issues)
+    extra_elements: list[Element] = [
+        *valves3d.build_valves(res, lines3d, (fx0, fy0), planner.levels, params, contours),
+        *sleeves,
+    ]
     folder = args.out / "views" / args.view_folder
     folder.mkdir(parents=True, exist_ok=True)
     dxf_path = folder / "mep_routes.dxf"
@@ -259,7 +274,7 @@ def generate(args: Args) -> dict[str, object]:
     _dump(folder / "preview.json", preview)
     routes3d.write(
         folder / "routes3d.json",
-        routes3d.build(res, (fx0, fy0), planner.levels),
+        routes3d.build(res, (fx0, fy0), planner.levels, params, extra_elements, lines3d),
     )
     _dump(folder / "candidate.json", cand)
     return {

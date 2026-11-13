@@ -636,7 +636,7 @@ def _drain(pl: Planner, g: Grid2, niche: Niche, unit_nodes: list[int]) -> list[L
         pts3: list[Pt3] = [
             (x, y, z_stack + slope * dist.get((round(x), round(y)), 0.0)) for x, y in ch
         ]
-        out.append(Line3D(DR, pts3, None, "route", dn))
+        out.append(Line3D(DR, pts3, None, "route", dn, slope=slope))
     return out
 
 

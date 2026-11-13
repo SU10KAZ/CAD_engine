@@ -248,7 +248,14 @@ def _branch(
         pts3: list[Pt3] = [(x, y, z[xy_node[_key((x, y))]]) for x, y in ch]
         if len(pts3) >= 2:
             res.lines.append(
-                Line3D(LAYER, fixtures.simplify_collinear(pts3), ap.idx, "route", dn)
+                Line3D(
+                    LAYER,
+                    fixtures.simplify_collinear(pts3),
+                    ap.idx,
+                    "route",
+                    dn,
+                    slope=cfg.slope[dn],
+                )
             )
     for i, path in paths.items():
         f = fxs[i]

@@ -458,7 +458,13 @@ class Planner:
                 # горизонталь стыковались; остальные — от чистого пола
                 z_low = self.z_heat if SYSTEM_OF_LAYER.get(lay) == "heating" else self.zf
                 self.res.lines.append(
-                    Line3D(lay, [(x, y, z_low), (x, y, self.zf + self.h)], None, "riser")
+                    Line3D(
+                        lay,
+                        [(x, y, z_low), (x, y, self.zf + self.h)],
+                        None,
+                        "riser",
+                        stack_dn_mm=tag.dn_mm if tag else None,
+                    )
                 )
                 self.res.nodes.append(
                     NodeMark(
