@@ -520,18 +520,43 @@ def _is_k4_drain(pl: Planner, slot: tuple[str, str], layer: str, rx: re.Pattern[
     return layer == K4 and tag is not None and rx.search(f"{tag.mark} {tag.note or ''}") is not None
 
 
+def _niche_dist_mm(pl: Planner, niche: Niche, xy: Pt) -> float:
+    """Расстояние от точки до контура ниши, мм; внутри ниши — 0."""
+    gr = pl.m.gr
+    ys, xs = np.nonzero(pl.m.lab == niche.comp)
+    if len(xs) == 0:
+        return math.inf
+    d = np.hypot((xs + 0.5) * gr.step - xy[0], (ys + 0.5) * gr.step - xy[1]) - gr.step / 2
+    return max(float(d.min()), 0.0)
+
+
 def _registry_stack(pl: Planner, g: Grid2, niche: Niche) -> tuple[int, Shaft, str, int] | None:
     """Ближайший по пути стояк дренажа реестра: (узел второй сетки, шахта, место, узел основной).
 
     Стояк дренажа — запись DRK (слой M-KV-DR) или К4, у которой в марке или примечании «дренаж»
-    (дренаж техбалкона/ниши): отдельный «ДК (допущ.)» при таком стояке не создаётся.
+    (дренаж техбалкона/ниши): отдельный «ДК (допущ.)» при таком стояке не создаётся. К4 принимается,
+    только если он в нише или не дальше ac_drain_k4_max_dist_mm от её контура; дальше — не
+    принимается (замечание ac_drain_registry_far), дренаж идёт к «ДК (допущ.)». DRK — как прежде.
     """
     by_id = {s.id: s for s in pl.m.shafts}
     cands: dict[int, tuple[Shaft, str, int]] = {}
     k4_rx = re.compile(pl.p.text("ac_drain_k4_regex"), re.IGNORECASE)
+    max_dist = pl.p.num("ac_drain_k4_max_dist_mm")
     for (sid, key), lay in sorted(pl.slot_layer.items()):
         if sid not in by_id or not (lay == DR or _is_k4_drain(pl, (sid, key), lay, k4_rx)):
             continue
+        if lay != DR:
+            dist = _niche_dist_mm(pl, niche, by_id[sid].centroid)
+            if dist > max_dist:
+                tag = pl.slot_tag[(sid, key)]
+                pl.issue(
+                    "ac_drain_registry_far",
+                    f"справка: стояк {tag.mark} (К4, шахта {sid}) с «дренаж» в реестре в "
+                    f"{dist / 1000:.1f} м от «{niche.label}» (допустимо до "
+                    f"{max_dist / 1000:.1f} м) — не принят как стояк дренажа ниши, дренаж идёт "
+                    "к «ДК (допущ.)»; уточнить по ИОС",
+                )
+                continue
         n_pl = pl.shaft_node(by_id[sid])
         if n_pl is None:
             continue

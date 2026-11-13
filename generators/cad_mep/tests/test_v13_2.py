@@ -146,14 +146,46 @@ def _niche_rows(k4_mark: str) -> list[JsonObj]:
 def test_k4_drain_riser_replaces_assumed_dk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = _build_floor(
-        tmp_path, monkeypatch, synth.build_floor(niche=True), _niche_rows("К4 дренаж техбалкона")
+    """К4 «дренаж» близко к нише (в пределах ac_drain_k4_max_dist_mm) — принят, ДК не создаётся."""
+    floor = synth.build_floor(niche=True)
+    rows = _niche_rows("К4 дренаж техбалкона")
+    far = _build_floor(tmp_path / "far", monkeypatch, floor, rows)
+    dist = _k4_dist(far)
+    near = _build_floor(
+        tmp_path / "near", monkeypatch, floor, rows, {"ac_drain_k4_max_dist_mm": dist + 100}
     )
-    assert b.issues("ac_drain_riser_assumed") == []
-    assert not [n for n in b.res.nodes if n.label == "ДК (допущ.)"]
-    drain = b.lines("M-KV-DR")
+    assert near.issues("ac_drain_riser_assumed") == []
+    assert near.issues("ac_drain_registry_far") == []
+    assert not [n for n in near.res.nodes if n.label == "ДК (допущ.)"]
+    drain = near.lines("M-KV-DR")
     assert [ln for ln in drain if ln.kind == "leadin"]  # дренаж идёт к стояку К4
     assert not [ln for ln in drain if ln.kind == "riser"]  # своего вертикального стояка нет
+
+
+def _k4_dist(b: Built) -> float:
+    niche = aircond._find_niches(b.pl)[0]
+    sid = next(sid for (sid, _k), lay in b.pl.slot_layer.items() if lay == "M-VK-K4")
+    sh = next(s for s in b.pl.m.shafts if s.id == sid)
+    shaft_niche = aircond.Niche(niche[0], niche[1], 0, niche[2])
+    return aircond._niche_dist_mm(b.pl, shaft_niche, sh.centroid)
+
+
+def test_k4_drain_far_from_niche_keeps_assumed_dk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """К4 «дренаж» дальше допуска: ДК в нише и замечание ac_drain_registry_far (марка, шахта)."""
+    floor = synth.build_floor(niche=True)
+    rows = _niche_rows("К4 дренаж техбалкона")
+    probe = _build_floor(tmp_path / "probe", monkeypatch, floor, rows)
+    dist = _k4_dist(probe)
+    assert dist > 0
+    b = _build_floor(
+        tmp_path / "far", monkeypatch, floor, rows, {"ac_drain_k4_max_dist_mm": dist - 100}
+    )
+    assert len(b.issues("ac_drain_riser_assumed")) == 1
+    far = b.issues("ac_drain_registry_far")
+    assert len(far) == 1 and "К4 дренаж техбалкона" in far[0] and "шахта S" in far[0]
+    assert [n for n in b.res.nodes if n.label == "ДК (допущ.)"]
 
 
 def test_k4_without_drain_word_keeps_assumed_dk(
