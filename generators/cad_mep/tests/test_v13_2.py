@@ -11,10 +11,10 @@ from typing import cast
 
 import pytest
 
-from cad_mep import fire, fixtures, heatsrc, pipeline, riserplan_air
+from cad_mep import checks, fire, fixtures, heatsrc, pipeline, riserplan_air
 from cad_mep.issues import Issue
 from cad_mep.params import DEFAULT_PARAMS_PATH, load_params
-from cad_mep.result import Result
+from cad_mep.result import Line3D, Result
 from cad_mep.risers import RiserEntry
 from cad_mep.systems import Planner
 from tests import synth
@@ -288,3 +288,38 @@ def test_collector_is_in_room_with_bath(tmp_path: Path, monkeypatch: pytest.Monk
     for ai, room_id in b.pl.coll_room.items():
         rooms = {f.room_id for f in fixtures.of(b.pl, ai) if f.cls in heatsrc.BATH_CLASSES}
         assert room_id in rooms, (ai, room_id)
+
+
+# ---------- A12. вытяжка через ЛХ/ПБЗ: замечание, трассировка не меняется
+def test_vent_through_hall_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = _build(tmp_path, monkeypatch, hall=True)
+    m, p = b.pl.m, b.pl.p
+    hall = next(
+        c
+        for c in m.comps.values()
+        if any("лифтов" in b.pl.expl[rl.room_id].name.lower() for rl in c.room_labels)
+    )
+    corridor = next(c for c in m.comps.values() if c.kind == "mop" and c.id != hall.id)
+    (hx, hy), (cx, cy) = hall.centroid, corridor.centroid
+    z = 2850.0
+    net = "S03|M-OV-VZH|0.0"
+    through = Result(lines=[Line3D("M-OV-VZH", [(cx, cy, z), (hx, hy, z)], None, "route", net=net)])
+    marks = {net: "В-1"}
+    issues = checks.vent_through_rooms(m, through, b.pl.expl, p, (10.0, 20.0), marks)
+    assert [i.code for i in issues] == ["vent_through_pbz"]
+    assert "В-1" in issues[0].message and "Лифтовой холл" in issues[0].message
+    assert "bbox" in issues[0].message and " м; " in issues[0].message
+    clean = Result(lines=[Line3D("M-OV-VZH", [(cx, cy, z), (cx + 500, cy, z)], None, "route")])
+    assert checks.vent_through_rooms(m, clean, b.pl.expl, p, (0.0, 0.0), {}) == []
+    other = Result(lines=[Line3D("M-VK-V1", [(cx, cy, z), (hx, hy, z)], None, "route")])
+    assert checks.vent_through_rooms(m, other, b.pl.expl, p, (0.0, 0.0), {}) == []  # не вытяжка
+
+
+def test_vent_through_rooms_not_reported_on_ordinary_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch, hall=False)
+    assert b.issues("vent_through_pbz") == []
+    issues = b.cand["issues"]
+    assert isinstance(issues, list)
+    assert not [i for i in issues if i["code"] == "vent_through_pbz"]

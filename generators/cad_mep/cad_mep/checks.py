@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import math
+import re
 from itertools import pairwise
 
 from shapely.geometry import LineString
 from shapely.ops import polygonize, unary_union
 
 from cad_mep.dxfin import Door
+from cad_mep.issues import Issue
+from cad_mep.labels import ExplRow
 from cad_mep.layers import SYSTEM_OF_LAYER
 from cad_mep.params import Params
 from cad_mep.raster import dilate, erode, raster_polys
@@ -63,6 +66,75 @@ def wall_crossings(
             d["lines_with_crossing"] = int(str(d["lines_with_crossing"])) + 1
             d["first_dxf_mm"] = d["first_dxf_mm"] or first
     return per_layer
+
+
+VENT_APT_LAYERS = ("M-OV-VZH", "M-OV-MO")  # вытяжка квартир: общая и местный отсос
+
+
+def vent_through_rooms(
+    m: Model,
+    res: Result,
+    expl: dict[str, ExplRow],
+    params: Params,
+    shift: tuple[float, float],
+    marks: dict[str, str],
+) -> list[Issue]:
+    """Трасса вытяжки квартир по помещению ЛХ/ПБЗ/тамбура/лестницы — замечание vent_through_pbz.
+
+    Помещения — по названию из экспликации (vent_forbidden_room_regex). Группа — сеть стояка
+    (net, марка по marks) в слое; замечание: система, длина в таких помещениях, их названия и
+    bbox точек в них (мм DXF). Трассировку проверка не меняет.
+    """
+    rx = re.compile(params.text("vent_forbidden_room_regex"), re.IGNORECASE)
+    banned: dict[int, str] = {}
+    for c in m.comps.values():
+        for rl in c.room_labels:
+            row = expl.get(rl.room_id)
+            if row is not None and rx.search(row.name):
+                banned[c.id] = row.name
+                break
+    if not banned:
+        return []
+    gr = m.gr
+    sample = params.num("check_sample_mm")
+    found: dict[tuple[str, str | None], dict[str, object]] = {}
+    for ln in res.lines:
+        if ln.layer not in VENT_APT_LAYERS or ln.kind not in ("route", "leadin"):
+            continue
+        for (x0, y0, _), (x1, y1, _) in pairwise(ln.pts):
+            length = math.hypot(x1 - x0, y1 - y0)
+            n = max(1, int(length // sample))
+            for k in range(n):
+                x, y = x0 + (x1 - x0) * (k + 0.5) / n, y0 + (y1 - y0) * (k + 0.5) / n
+                iy, ix = gr.ij(x, y)
+                cid = int(m.lab[iy, ix]) if gr.inside(iy, ix) else 0
+                if cid not in banned:
+                    continue
+                d = found.setdefault((ln.layer, ln.net), {"len": 0.0, "names": set(), "pts": []})
+                d["len"] = float(str(d["len"])) + length / n
+                names = d["names"]
+                pts = d["pts"]
+                if isinstance(names, set) and isinstance(pts, list):
+                    names.add(banned[cid])
+                    pts.append((x + shift[0], y + shift[1]))
+    out: list[Issue] = []
+    for (layer, net), d in sorted(found.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
+        pts = d["pts"]
+        names = d["names"]
+        if not isinstance(pts, list) or not isinstance(names, set):
+            continue
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        mark = marks.get(net or "", net or layer)
+        out.append(
+            Issue(
+                "vent_through_pbz",
+                f"{layer} {mark}: трасса вытяжки квартир проходит через "
+                f"{', '.join(sorted(names))} — {float(str(d['len'])) / 1000:.1f} м; "
+                f"bbox (мм DXF): [{min(xs):.0f}, {min(ys):.0f}, {max(xs):.0f}, {max(ys):.0f}] "
+                "(ЛХ, ПБЗ, тамбур, лестница — не для коллекторов вытяжки)",
+            )
+        )
+    return out
 
 
 def beam_trees(m: Model, res: Result) -> dict[str, object]:

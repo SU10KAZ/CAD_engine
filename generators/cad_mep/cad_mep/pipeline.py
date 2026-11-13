@@ -188,6 +188,8 @@ def generate(args: Args) -> dict[str, object]:
                     f"первая (мм DXF): {info['first_dxf_mm']}",
                 )
             )
+    marks = {f"{sid}|{key}": tag.mark for (sid, key), tag in planner.slot_tag.items()}
+    res.issues.extend(checks.vent_through_rooms(model, res, lab.expl, params, (fx0, fy0), marks))
     beams = checks.beam_trees(model, res)
     if not beams["passed"]:
         res.issues.append(
