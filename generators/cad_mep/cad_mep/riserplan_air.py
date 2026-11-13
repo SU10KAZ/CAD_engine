@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 from cad_mep.aptvent import floor_number
 from cad_mep.riserplan import WATER_LAYER
-from cad_mep.risers import RiserEntry
+from cad_mep.risers import AIR_SYSTEMS, RiserEntry
 from cad_mep.rooms import Shaft
 
 if TYPE_CHECKING:
@@ -78,15 +78,17 @@ def role_on_floor(e: RiserEntry, floor_no: int) -> str | None:
 def resolve_roles(pl: Planner, reg: list[RiserEntry]) -> list[RiserEntry]:
     """Роль записи с floors берётся для этажа листа из floors; расхождение с role — замечание.
 
-    Номер этажа неизвестен или floors не задан — запись как есть. Стояка на этаже нет по floors —
-    запись остаётся с заданной ролью (стояк не убирается), расхождение идёт замечанием.
+    Только воздушные системы (канальные: floors задаёт этажи участка вертикали); у трубных
+    стояков воды и пожаротушения роль — как в реестре (нижний диапазон зоны идёт транзитом
+    снизу). Номер этажа неизвестен или floors не задан — запись как есть. Стояка на этаже нет по
+    floors — запись остаётся с заданной ролью (стояк не убирается), расхождение идёт замечанием.
     """
     floor_no = floor_number(pl)
     if floor_no is None:
         return reg
     out: list[RiserEntry] = []
     for e in reg:
-        if e.floors is None:
+        if e.floors is None or e.system not in AIR_SYSTEMS:
             out.append(e)
             continue
         role = role_on_floor(e, floor_no)
