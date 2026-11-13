@@ -1,0 +1,526 @@
+{
+ "eo_below_slab_mm": {
+  "value": 120,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "ось трасс ЭО в МОП (питающие ЩЭ→ЩМк, группа освещения МОП) за подвесным потолком: низ плиты − 120. Разнос с механикой: ярус АУП −100, ярус воды −200, ось воздуховодов −150 (cad_mep levels)"
+ },
+ "ss_tray_below_slab_mm": {
+  "value": 170,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "центр лотка СС в МОП: низ плиты − 170; низ лотка выше подвесного потолка (проверка ceiling_space)"
+ },
+ "apt_feeder_below_slab_mm": {
+  "value": 25,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "ось трубы питающей линии в квартире «без отделки» — по плите (половина наружного Ø40 + зазор); квартирного подвесного потолка нет"
+ },
+ "apt_conduit_below_slab_mm": {
+  "value": 10,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "ось гофры П16 (временное освещение, уравнивание потенциалов) по плите в квартире"
+ },
+ "apt_ss_tube_below_slab_mm": {
+  "value": 15,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "ось труб СС (ПП внутр. Ø20) по плите в квартире"
+ },
+ "eo_lane_mm": {
+  "value": 250,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "трассы ЭО тянутся к полосе на этом расстоянии от стены (своя копия весов сетки cad_mep: механика держится оси коридора)"
+ },
+ "ss_lane_mm": {
+  "value": 450,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "лоток и трубы СС тянутся к полосе на этом расстоянии от стены"
+ },
+ "lane_wall_clear_mm": {
+  "value": 100,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "ближе к стене — штраф lane_wall_penalty (трасса не прижимается к стене вплотную)"
+ },
+ "lane_wall_penalty": {
+  "value": 12.0,
+  "unit": "",
+  "source": "algorithm",
+  "note": "штраф клетки у самой стены, как wall_penalty cad_mep"
+ },
+ "lane_weight_mop": {
+  "value": 1.0,
+  "unit": "",
+  "source": "algorithm",
+  "note": "вес отклонения от своей полосы в МОП: |d − полоса| / полоса, не более lane_dev_cap"
+ },
+ "lane_weight_apt": {
+  "value": 0.3,
+  "unit": "",
+  "source": "algorithm",
+  "note": "то же в квартирах (по плите трасса идёт свободнее)"
+ },
+ "lane_dev_cap": {
+  "value": 1.5,
+  "unit": "",
+  "source": "algorithm",
+  "note": "предел относительного отклонения от полосы в весе клетки"
+ },
+ "chain_simplify_mm": {
+  "value": 60,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "допуск упрощения цепочек деревьев и путей (как chain_simplify_mm cad_mep)"
+ },
+ "door_side_mm": {
+  "value": 300,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "точки по обе стороны входной двери (МОП и квартира) на этом расстоянии от оси проёма"
+ },
+ "door_side_radius_mm": {
+  "value": 250,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "радиус поиска узла сетки у этих точек"
+ },
+ "panel_shaft_cluster_mm": {
+  "value": 1500,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "шахты ЭО в МОП ближе этого (по центрам) — одна ниша, один ЩЭ"
+ },
+ "panel_floor_bottom_mm": {
+  "value": 1200,
+  "unit": "мм",
+  "source": "observed",
+  "note": "низ ЩЭ от чистого пола (ИОС1.1 л.80, прим. 3)"
+ },
+ "panel_floor_h_mm": {
+  "value": 1400,
+  "unit": "мм",
+  "source": "observed",
+  "note": "высота ЩЭ (ИОС1.1 л.67–70)"
+ },
+ "panel_floor_d_mm": {
+  "value": 160,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "глубина ЩЭ — условно (families.py panel_floor)"
+ },
+ "panel_floor_width_by_apts": {
+  "value": {"4": 600, "5": 800, "6": 800},
+  "unit": "мм",
+  "source": "observed",
+  "note": "ширина ЩЭ по числу квартир: на 4 — 600, на 5–6 — 800 (ИОС1.1 л.67–70); иное число — замечание, ширина null"
+ },
+ "panel_floor_name": {
+  "value": "ЩЭ",
+  "unit": "",
+  "source": "observed",
+  "note": "обозначение этажного щита (ИОС1.1)"
+ },
+ "panel_shell_size_mm": {
+  "value": [220, 300, 100],
+  "unit": "мм",
+  "source": "assumed",
+  "note": "ЩМк навесной: ширина, высота, глубина — условно (ЩРН-П-12; в ИОС1.1 габарита нет; families.py panel_shell)"
+ },
+ "panel_shell_z_mm": {
+  "value": 1700,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "центр ЩМк от чистого пола (профиль ЭОМ place.panel_apt.height_mm: ЩК в прихожей, верх ~1,8 м)"
+ },
+ "panel_shell_hinge_gap_mm": {
+  "value": 300,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "ЩМк на стене входной двери со стороны петель: от откоса до края щита"
+ },
+ "panel_shell_handle_gap_mm": {
+  "value": 500,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "запасной вариант со стороны ручки: от откоса до края щита (место под вывод домофона)"
+ },
+ "panel_shell_max_from_door_mm": {
+  "value": 1500,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "ЩМк не дальше 1,5 м от входной двери (профиль ЭОМ place.panel_apt.max_from_door_mm)"
+ },
+ "wall_flat_tol_mm": {
+  "value": 40,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "прибор шириной w стоит на ровной стене: лицевая грань под его краями на той же глубине ± допуск"
+ },
+ "entry_wall_depth_max_mm": {
+  "value": 450,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "лицевая грань стены входной двери со стороны квартиры — не дальше этого от оси проёма"
+ },
+ "switch_z_mm": {
+  "value": 900,
+  "unit": "мм",
+  "source": "observed",
+  "note": "выключатель на 0,9 м (СП 256.1325800.2016 п.15.34, ПУЭ 7.1.51: до 1 м); у ЩМк — под щитом"
+ },
+ "switch_size_mm": {
+  "value": [70, 70, 35],
+  "unit": "мм",
+  "source": "assumed",
+  "note": "выключатель накладной: ширина, высота, глубина — условно (families.py switch_temp)"
+ },
+ "feeder_cable": {
+  "value": "ППГнг(А)-HF 5×6",
+  "unit": "",
+  "source": "observed",
+  "note": "питающая линия ЩЭ → ЩМк (ИОС1.1, решение проекта power_cable_mark)"
+ },
+ "feeder_pipe": {
+  "value": "Труба ПВХ Ø40 (питающая линия ЩЭ → квартирный щит)",
+  "unit": "",
+  "source": "observed",
+  "note": "труба питающей линии (ИОС1.1: «в трубе ПВХ∅40»)"
+ },
+ "feeder_pipe_od_mm": {
+  "value": 40,
+  "unit": "мм",
+  "source": "observed",
+  "note": "наружный Ø трубы питающей линии (ИОС1.1)"
+ },
+ "lt_cable": {
+  "value": "ППГнг(А)-HF 3×1.5",
+  "unit": "",
+  "source": "observed",
+  "note": "группа временного освещения квартиры (стандарт заказчика Shell & Core, ведомость-эталон)"
+ },
+ "conduit_p16": {
+  "value": "Труба гофрированная ПВХ П16",
+  "unit": "",
+  "source": "observed",
+  "note": "гофра групп в квартире и освещения МОП (внутр. 11,3 ≥ 1,15 × Ø кабеля 9,5 мм — practice_tender_eom R72; ИОС1.1 л.30 для МОП)"
+ },
+ "conduit_p16_od_mm": {
+  "value": 16,
+  "unit": "мм",
+  "source": "observed",
+  "note": "наружный Ø гофры П16"
+ },
+ "holders_per_m": {
+  "value": 3,
+  "unit": "шт/м",
+  "source": "observed",
+  "note": "держатели гофры П16 временного освещения: метры трубы × 3 (practice_tender_eom R71)"
+ },
+ "jbox_merge_mm": {
+  "value": 300,
+  "unit": "мм",
+  "source": "observed",
+  "note": "ответвления ближе 300 мм — одна распаечная коробка (профиль ЭОМ route.junction, practice R48)"
+ },
+ "jbox_size_mm": {
+  "value": [80, 80, 50],
+  "unit": "мм",
+  "source": "assumed",
+  "note": "коробка распаечная — условно (families.py junction_box)"
+ },
+ "light_temp_size_mm": {
+  "value": [170, 170, 65],
+  "unit": "мм",
+  "source": "assumed",
+  "note": "светильник временный Ø170×65 — по каталогу ДПО-1004-К, условно (families.py light_temp)"
+ },
+ "lt_storage_min_m2": {
+  "value": 2.0,
+  "unit": "м²",
+  "source": "assumed",
+  "note": "кладовые меньше 2 м² временным светильником не освещаются (как и мокрые помещения)"
+ },
+ "lt_unnamed_min_m2": {
+  "value": 3.0,
+  "unit": "м²",
+  "source": "assumed",
+  "note": "помещение квартиры без названия (марка не найдена) освещается, если не меньше 3 м²; иначе пропуск с замечанием"
+ },
+ "wet_room_words": {
+  "value": ["санузел", "с/у", "c/у", "ванн", "душ", "уборн", "туалет", "су"],
+  "unit": "",
+  "source": "observed",
+  "note": "мокрые помещения по названию экспликации (нижний регистр, без пробелов; «су» — только целым названием): КУП, без временного светильника"
+ },
+ "storage_room_words": {
+  "value": ["кладов", "гардероб", "хоз"],
+  "unit": "",
+  "source": "observed",
+  "note": "кладовые по названию экспликации"
+ },
+ "outdoor_room_words": {
+  "value": ["лоджи", "балкон", "террас", "техническаяниша", "ниша"],
+  "unit": "",
+  "source": "observed",
+  "note": "неотапливаемые и технические помещения квартиры: без светильника"
+ },
+ "mop_corridor_words": {
+  "value": ["коридор", "холл"],
+  "unit": "",
+  "source": "observed",
+  "note": "МОП с освещением по шагу: коридоры и холлы (в т.ч. лифтовые)"
+ },
+ "mop_stair_words": {
+  "value": ["лестн"],
+  "unit": "",
+  "source": "observed",
+  "note": "лестничная клетка: указатель «Выход» над дверью к ней"
+ },
+ "mop_airlock_words": {
+  "value": ["тамбур"],
+  "unit": "",
+  "source": "observed",
+  "note": "тамбур (тамбур-шлюз): указатель «Выход» над дверью к нему"
+ },
+ "kup_z_mm": {
+  "value": 300,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "центр КУП от чистого пола (задание: на 300 мм)"
+ },
+ "kup_size_mm": {
+  "value": [120, 120, 50],
+  "unit": "мм",
+  "source": "assumed",
+  "note": "КУП — условно (families.py bonding_box)"
+ },
+ "kup_riser_snap_mm": {
+  "value": 600,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "шахта ВК квартиры не дальше этого от мокрого помещения — КУП у её стены"
+ },
+ "pe_cable": {
+  "value": "ПУгВнг(А)-HF 1×6",
+  "unit": "",
+  "source": "observed",
+  "note": "проводник уравнивания потенциалов ЩМк → КУП (стандарт заказчика, ведомость-эталон)"
+ },
+ "mop_light_step_mm": {
+  "value": 6000,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "светильники МОП по коридорам и холлам с шагом не более 6 м (задание v0.1; светотехнический расчёт — позже)"
+ },
+ "mop_light_size_mm": {
+  "value": [300, 300, 80],
+  "unit": "мм",
+  "source": "assumed",
+  "note": "светильник МОП Ø300×80 — условно (families.py light_mop)"
+ },
+ "mop_spine_cover_mm": {
+  "value": 1500,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "ось помещения МОП: ветви добавляются, пока есть точки дальше этого (в весах пути) от уже взятой оси"
+ },
+ "exit_sign_z_mm": {
+  "value": 2200,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "центр указателя «Выход» над дверью (профиль ЭОМ design_mop)"
+ },
+ "exit_sign_size_mm": {
+  "value": [350, 150, 50],
+  "unit": "мм",
+  "source": "assumed",
+  "note": "указатель «Выход» — условно (families.py exit_sign)"
+ },
+ "cable_reserve": {
+  "value": 1.07,
+  "unit": "",
+  "source": "observed",
+  "note": "запас длины кабеля 7 %: длина = (подъём + линия + опуск + разделка) × 1,07 (practice_tender_eom R24, R27)"
+ },
+ "cable_termination_mm": {
+  "value": 3000,
+  "unit": "мм",
+  "source": "observed",
+  "note": "2 × 1,5 м на разделку концов каждой линии (practice_tender_eom R24); проводнику уравнивания потенциалов — не добавляется (профиль ЭОМ cable.power.termination_mm)"
+ },
+ "ss_cabinet_size_mm": {
+  "value": [600, 800, 250],
+  "unit": "мм",
+  "source": "assumed",
+  "note": "шкаф слаботочный этажный: ширина, высота, глубина — условно (families.py ss_floor_cabinet)"
+ },
+ "ss_cabinet_z_mm": {
+  "value": 1500,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "центр шкафа СС от чистого пола (lowcurrent.py)"
+ },
+ "ss_cabinet_gap_mm": {
+  "value": 100,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "зазор между ЩЭ и шкафом СС на одной стене"
+ },
+ "ss_cabinet_max_from_panel_mm": {
+  "value": 4000,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "шкаф СС не дальше 4 м от своего ЩЭ (профиль ЭОМ ss.cabinet_near_panel_mm)"
+ },
+ "ss_tray": {
+  "value": "Лоток СБ в запотолочном пространстве коридора",
+  "unit": "",
+  "source": "observed",
+  "note": "лоток СС по коридору (ПД ИОС5.1, ведомость-эталон)"
+ },
+ "ss_tray_size_mm": {
+  "value": [100, 50],
+  "unit": "мм",
+  "source": "assumed",
+  "note": "сечение лотка — условно 100×50 (размер по РД)"
+ },
+ "ss_sleeve_od_mm": {
+  "value": 32,
+  "unit": "мм",
+  "source": "observed",
+  "note": "гильза стальная Ø32 через стену у входа в квартиру (ПД ИОС5.1)"
+ },
+ "ss_sleeve_from_door_mid_mm": {
+  "value": 300,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "гильза над проёмом входной двери, сдвиг от оси проёма в сторону ЩМк (питающая линия проходит по оси проёма)"
+ },
+ "ss_sleeve_default_len_mm": {
+  "value": 250,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "длина гильзы, если толщину стены у проёма не удалось измерить по плану"
+ },
+ "ss_tube": {
+  "value": "Труба гофрированная ПП, не распространяющая горение, внутр. Ø20 мм",
+  "unit": "",
+  "source": "observed",
+  "note": "трубы СС в квартире: отдельная на каждую систему (ПД ИОС5.1, ведомость-эталон)"
+ },
+ "ss_tube_od_mm": {
+  "value": 25,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "наружный Ø трубы ПП внутр. Ø20 — внутр. + 5 мм, условно (families.py carrier_from_text)"
+ },
+ "ss_cables": {
+  "value": {
+   "optical": "Кабель оптический абонентский (дроп-кабель) нг(А)-HF",
+   "intercom": "Кабель витая пара UTP (домофон) нг(А)-HF",
+   "radio": "Кабель абонентский радиотрансляционный нг(А)-HF"
+  },
+  "unit": "",
+  "source": "observed",
+  "note": "кабели СС от шкафа до квартиры (СП 134 п.8.2, п.5.4; ведомость-эталон)"
+ },
+ "ss_heights_mm": {
+  "value": {"optical": 1800, "radio": 1500, "intercom": 1500, "doorbell": 2000},
+  "unit": "мм",
+  "source": "assumed",
+  "note": "центры вводных устройств СС «без отделки»: оптическая розетка у ЩМк 1,8 м, радиорозетка у ЩМк 1,5 м, вывод домофона у двери со стороны ручки 1,5 м, выводы звонка над дверью 2,0 м (профиль ЭОМ ss.shell.heights_mm; нормой не заданы)"
+ },
+ "ss_socket_from_panel_mm": {
+  "value": 220,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "оптическая и радиорозетка — по обе стороны ЩМк, центр на этом расстоянии от центра щита (радиорозетка не дальше 1 м — профиль ss.shell.radio_near_panel_mm)"
+ },
+ "ss_intercom_from_jamb_mm": {
+  "value": 200,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "вывод домофона — у откоса со стороны ручки (профиль ЭОМ place.switch.offset_mm)"
+ },
+ "ss_device_size_mm": {
+  "value": {"ss_optical_socket": [90, 120, 30], "ss_radio_socket": [80, 80, 30], "ss_intercom_outlet": [80, 80, 30], "doorbell_leads": [60, 60, 20], "ss_alert_speaker": [200, 250, 100]},
+  "unit": "мм",
+  "source": "assumed",
+  "note": "габариты приборов СС — условно (families.py)"
+ },
+ "ss_riser_sleeves": {
+  "value": 5,
+  "unit": "шт",
+  "source": "observed",
+  "note": "гильзы Ø50 через плиту в шахте СС на каждом перекрытии (СП 134.13330.2022 п.8.6: не менее 5 закладных труб)"
+ },
+ "ss_riser_sleeve_od_mm": {
+  "value": 50,
+  "unit": "мм",
+  "source": "observed",
+  "note": "гильза межэтажного перехода Ø50 (СП 134 п.8.6: внутр. Ø ≥ 40 мм; ведомость-эталон)"
+ },
+ "ss_riser_sleeve_pitch_mm": {
+  "value": 70,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "шаг гильз Ø50 в ряд по длинной стороне шахты"
+ },
+ "riser_pair_offset_mm": {
+  "value": 60,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "стояки ЭО и СС в одной шахте «ЭО/СС» — по разные стороны от её центра на это расстояние"
+ },
+ "speaker_z_mm": {
+  "value": 2400,
+  "unit": "мм",
+  "source": "observed",
+  "note": "громкоговоритель оповещения ГО и ЧС — один на этаж в коридоре (СП 134 п.5.4.4/5.9.9); на 2,4 м (как оповещатели, СП 3.13130 п.6.18.1)"
+ },
+ "mep_default_envelope_mm": {
+  "value": 60,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "габарит трассы механики, если для слоя нет layer_envelope_mm в параметрах cad_mep (воздуховоды — vent_duct_h_mm)"
+ },
+ "mep_vent_layers": {
+  "value": ["M-OV-VZH", "M-OV-MO", "M-OV-VMOP", "M-OV-PMOP", "M-OV-TR"],
+  "unit": "",
+  "source": "algorithm",
+  "note": "слои воздуховодов механики: габарит в проверке пересечений — высота воздуховода vent_duct_h_mm из параметров cad_mep"
+ },
+ "clash_samples": {
+  "value": 40,
+  "unit": "шт",
+  "source": "algorithm",
+  "note": "сколько пересечений перечислять в checks (подсчёт — все)"
+ },
+ "reference_per_apt": {
+  "value": {
+   "temp_light": 3.2,
+   "temp_light_cable_m": 15.2,
+   "jbox": 2.7,
+   "feeder_cable_m": 8.1,
+   "kup": 1.8,
+   "pe_cable_m": 12.3,
+   "optical_cable_m": 9.05,
+   "intercom_cable_m": 9.1,
+   "radio_cable_m": 9.26
+  },
+  "unit": "на квартиру",
+  "source": "observed",
+  "note": "удельные количества нашей итоговой ведомости ЭОМ/СС другого ЖК «без отделки» (1463 кв.) — эталон правдоподобия"
+ },
+ "reference_ratio_band": {
+  "value": [0.4, 2.5],
+  "unit": "",
+  "source": "algorithm",
+  "note": "среднее на квартиру этого листа к эталону: в этих пределах — правдоподобно"
+ }
+}
