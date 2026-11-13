@@ -91,6 +91,11 @@ def of(pl: Planner, apt: int) -> list[Fixture]:
     return _state(pl).fixtures.get(apt, [])
 
 
+def hobs_of(pl: Planner, apt: int) -> list[Fixture]:
+    """Варочные панели квартиры, найденные по векторам плана (узла сетки у них нет)."""
+    return _state(pl).hobs.get(apt, [])
+
+
 def kv(entries: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
     """Список «ключ=знач1,знач2» из параметров -> словарь."""
     out: dict[str, tuple[str, ...]] = {}

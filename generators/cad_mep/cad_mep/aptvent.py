@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from cad_mep import aptpos
+from cad_mep import aptpos, fixtures
 from cad_mep.result import Line3D, NodeMark, Pt
 from cad_mep.risers import RiserEntry
 from cad_mep.rooms import Apartment, Shaft
@@ -98,12 +98,18 @@ def note_floor_unknown(pl: Planner, systems: tuple[str, ...]) -> None:
 
 
 def _rooms(
-    pl: Planner, ap: Apartment, regex: re.Pattern[str], shift_mm: float = 0.0
+    pl: Planner,
+    ap: Apartment,
+    regex: re.Pattern[str],
+    shift_mm: float = 0.0,
+    over_hob: bool = False,
 ) -> list[Grille]:
     """Помещения квартиры по названию из экспликации: узел сетки у центра помещения.
 
     shift_mm — сдвиг решётки по x от центра (МО в кухне не совпадает с VZH); узел сдвинутой
     точки не найден — решётка остаётся у центра.
+    over_hob — решётка над варочной плитой помещения (fixtures считаются до вентиляции): узел у
+    центра плиты; плиты или узла нет — как без флага.
     """
     radius = pl.p.num("vent_grille_node_radius_mm")
     pts: dict[str, list[tuple[float, float]]] = {}
@@ -121,7 +127,18 @@ def _rooms(
         cx = sum(p[0] for p in pts[rid]) / len(pts[rid])
         cy = sum(p[1] for p in pts[rid]) / len(pts[rid])
         node = None
-        if shift_mm:
+        if over_hob:
+            hob = next(
+                (
+                    h
+                    for h in fixtures.hobs_of(pl, ap.idx)
+                    if h.room_id == rid and h.comp == comp_of[rid]
+                ),
+                None,
+            )
+            if hob is not None:
+                node = pl.rg.node(hob.xy[0], hob.xy[1], r_mm=radius, comp=comp_of[rid])
+        if node is None and shift_mm:
             node = pl.rg.node(cx + shift_mm, cy, r_mm=radius, comp=comp_of[rid])
         if node is None:
             node = pl.rg.node(cx, cy, r_mm=radius, comp=comp_of[rid])
@@ -324,10 +341,11 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
         pl.p.text("vent_mo_room_regex" if system == "MO" else "vent_exhaust_room_regex")
     )
     shift = pl.p.num("vent_mo_grille_shift_mm") if system == "MO" else 0.0
+    over_hob = system == "MO" and pl.p.count("vent_mo_over_hob") > 0
     # внутри квартиры — дерево от МОП-стороны входной двери до решёток
     inner: dict[int, tuple[list[Grille], list[list[int]]]] = {}
     for ap in pl.m.apts.values():
-        grilles = _rooms(pl, ap, regex, shift)
+        grilles = _rooms(pl, ap, regex, shift, over_hob)
         if ap.idx not in pl.entry:
             pl.issue(
                 "vent_no_path",
