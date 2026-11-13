@@ -49,6 +49,15 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--page", type=int, default=None, help="индекс страницы PDF, с нуля")
     p.add_argument("--zones", type=Path, default=None, help="зоны помещений листа, мм DXF (JSON)")
     p.add_argument(
+        "--control",
+        type=Path,
+        default=None,
+        help=(
+            "Контроль_CAD.json движка: сверка площадей классов кладки по толщине "
+            "(masonry_by_thickness.classes); без параметра гейт class_area_mismatch молчит"
+        ),
+    )
+    p.add_argument(
         "--view-zone",
         default=None,
         metavar="X0,Y0,X1,Y1",
@@ -78,6 +87,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 page=ns.page,
                 zones=ns.zones,
                 view_zone=view_zone,
+                control=ns.control,
             )
         )
     except WallsError as exc:

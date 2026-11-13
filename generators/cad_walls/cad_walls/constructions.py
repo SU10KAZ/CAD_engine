@@ -111,6 +111,24 @@ def _monolith_kind(poly: Polygon, t: float, p: Params) -> str:
     return "monolith_wall"
 
 
+def _small_column_side(poly: Polygon, p: Params) -> float | None:
+    """Меньшая сторона описанного прямоугольника у малого не-прямоугольного монолита (Т-колонна).
+
+    Площадь меньше `column_small_max_area_mm2`, обе стороны описанного прямоугольника не больше
+    `column_small_max_side_mm`, заполнение прямоугольника ниже `rect_fill_ratio`; иначе — None.
+    """
+    short, long_side, rect_area = min_rect_sides(poly)
+    if short <= 0 or rect_area <= 0:
+        return None
+    if poly.area / rect_area >= p.num("rect_fill_ratio"):
+        return None
+    if poly.area >= p.num("column_small_max_area_mm2"):
+        return None
+    if long_side > p.num("column_small_max_side_mm"):
+        return None
+    return short
+
+
 def _stable_id(c: Construction) -> str:
     nominal = "check" if c.thickness_nominal is None else f"{c.thickness_nominal:g}"
     cx, cy = c.polygon.centroid.x, c.polygon.centroid.y
@@ -148,6 +166,11 @@ def build_constructions(
                 if t <= 0:
                     continue
                 kind = family if family == "masonry" else _monolith_kind(raw.polygon, t, p)
+                if family == "monolith":
+                    side = _small_column_side(raw.polygon, p)
+                    if side is not None:
+                        # Т-образная колонна: толщина — меньшая сторона описанного прямоугольника
+                        kind, t = "monolith_column", side
                 axis, axis_parts = _axis(raw)
                 out.append(
                     Construction(

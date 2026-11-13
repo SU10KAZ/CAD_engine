@@ -13,6 +13,7 @@ from shapely.geometry.polygon import orient
 
 from cad_walls.axes import read_axes
 from cad_walls.constructions import Construction, build_constructions
+from cad_walls.control import class_area_issues
 from cad_walls.dxfin import read_dxf
 from cad_walls.errors import Issue
 from cad_walls.fill import build_fill
@@ -23,7 +24,7 @@ from cad_walls.openings import Opening, apply_windows, build_openings, lintel_ma
 from cad_walls.params import Params, load_params
 from cad_walls.slab import BASIS_ZONES, SlabData, build_slab, lintel_shell, rect_along
 from cad_walls.version import GENERATOR_VERSION, SCHEMA
-from cad_walls.zones import read_zones
+from cad_walls.zones import ZoneSet, read_zone_set
 
 KIND_ORDER = ("masonry", "monolith_wall", "monolith_pylon", "monolith_column")
 
@@ -48,6 +49,7 @@ class Args:
     page: int | None = None
     zones: Path | None = None
     view_zone: tuple[float, float, float, float] | None = None
+    control: Path | None = None
 
 
 def _r(x: float) -> float:
@@ -134,8 +136,23 @@ def _slab(data: SlabData) -> dict[str, object] | None:
     }
 
 
+def _lintel_polygons(openings: list[Opening]) -> list[Polygon]:
+    """Перемычки проёмов как полигоны: замыкают кольца стен при поиске шахт."""
+    out: list[Polygon] = []
+    for o in openings:
+        ring = _lintel(o)
+        if ring is None or len(ring) < 3:
+            continue
+        poly = Polygon(ring)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if isinstance(poly, Polygon) and not poly.is_empty:
+            out.append(poly)
+    return out
+
+
 def _slab_holes(data: SlabData) -> list[dict[str, object]]:
-    return [
+    items: list[dict[str, object]] = [
         {
             "id": f"h{i}",
             "shell": _ring(h.exterior.coords),
@@ -145,6 +162,19 @@ def _slab_holes(data: SlabData) -> list[dict[str, object]]:
         }
         for i, h in enumerate(data.holes, start=1)
     ]
+    # Кольца union(стены, перемычки): номера продолжают нумерацию, прежние h<N> не сдвигаются
+    for i, h in enumerate(data.lintel_holes, start=len(items) + 1):
+        items.append(
+            {
+                "id": f"h{i}",
+                "shell": _ring(h.exterior.coords),
+                "area_mm2": _r(h.area),
+                "status": "candidate",
+                "reason": "enclosed_by_lintels",
+                "source": "lintel_closed",
+            }
+        )
+    return items
 
 
 def _opening(o: Opening, leaf_mm: float, kinds: dict[str, str]) -> dict[str, object]:
@@ -224,8 +254,14 @@ def build(args: Args) -> Built:
     area_union = sum(p.area for polys in fill.polygons.values() for p in polys)
     area_cons = sum(c.polygon.area for c in cons)
     residue = abs(area_union - area_cons) / area_union if area_union > 0 else 0.0
-    zones = read_zones(args.zones) if args.zones is not None else []
-    slab = build_slab([p for polys in fill.polygons.values() for p in polys], params, zones)
+    zone_set = read_zone_set(args.zones) if args.zones is not None else ZoneSet()
+    slab = build_slab(
+        [p for polys in fill.polygons.values() for p in polys],
+        params,
+        zone_set.rooms,
+        _lintel_polygons(openings),
+        zone_set.stairs,
+    )
     issues: list[Issue] = [*fill.issues, *slab.issues, *window_issues]
     issues += [
         Issue(
@@ -235,6 +271,7 @@ def build(args: Args) -> Built:
         for o in openings
         if o.kind == "door" and o.status == "no_data"
     ]
+    issues += class_area_issues(cons, args.control, params.num("class_area_tol"))
     if residue > params.num("residue_tol"):
         issues.append(
             Issue(

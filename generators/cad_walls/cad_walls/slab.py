@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import shapely
 from shapely.geometry import Polygon
@@ -38,6 +38,8 @@ class SlabData:
     issues: list[Issue]
     # основа контура: `zones` — зоны вошли в контур, `walls_only` — зон нет, контур по стенам
     basis: str = BASIS_WALLS_ONLY
+    # отверстия по кольцам union(стены, перемычки) вне зон помещений; пусто без зон (v1.14)
+    lintel_holes: list[Polygon] = field(default_factory=list)
 
 
 def _union(polygons: list[Polygon]) -> BaseGeometry:
@@ -89,13 +91,58 @@ def _holes(union: BaseGeometry, shell: Polygon, p: Params) -> list[Polygon]:
     return out
 
 
-def build_slab(polygons: list[Polygon], p: Params, zones: Sequence[Polygon] = ()) -> SlabData:
+def _lintel_holes(
+    union: BaseGeometry,
+    lintels: Sequence[Polygon],
+    shell: Polygon,
+    p: Params,
+    rooms: Sequence[Polygon],
+    stairs: Sequence[Polygon],
+    existing: Sequence[Polygon],
+) -> list[Polygon]:
+    """Отверстия-кандидаты по кольцам union(стены, перемычки): шахты лифтов и другие глухие объёмы.
+
+    Перемычки замыкают проёмы, поэтому шахта с дверным разрывом даёт кольцо. Кольцо — отверстие,
+    если оно не пересекает по площади (> `slab_lintel_overlap_ratio`) ни одну зону помещения и не
+    захватывает зону лестницы, а также не повторяет уже найденное отверстие по стенам.
+    """
+    lo, hi = p.num("slab_hole_min_area_mm2"), p.num("slab_hole_max_area_mm2")
+    ratio = p.num("slab_lintel_overlap_ratio")
+    joined = _closed(_union([union, *lintels]), p.num("hole_join_radius_mm"))
+    rooms_all = shapely.union_all(list(rooms)) if rooms else None
+    known = shapely.union_all(list(existing)) if existing else None
+    out: list[Polygon] = []
+    for part in _parts(joined):
+        for ring in part.interiors:
+            hole = Polygon(ring)
+            if not (lo <= hole.area <= hi and shell.contains(hole)):
+                continue
+            if rooms_all is not None and hole.intersection(rooms_all).area > ratio * hole.area:
+                continue
+            if any(hole.intersection(st).area > ratio * min(hole.area, st.area) for st in stairs):
+                continue
+            if known is not None and hole.intersection(known).area > 0.5 * hole.area:
+                continue
+            out.append(_outline(hole))
+    out.sort(key=_sort_key)
+    return out
+
+
+def build_slab(
+    polygons: list[Polygon],
+    p: Params,
+    zones: Sequence[Polygon] = (),
+    lintels: Sequence[Polygon] = (),
+    stairs: Sequence[Polygon] = (),
+) -> SlabData:
     """Контур плиты и отверстия-кандидаты по полигонам стен (кладка и монолит вместе).
 
-    Зоны помещений расширяются на `slab_zone_buffer_mm` и входят только в контур плиты;
-    отверстия-кандидаты ищутся по стенам. Без зон контур строится только по стенам: он режет
-    комнаты у фасада, поэтому выход помечается `basis = walls_only` и предупреждением
-    `slab_without_zones`.
+    Зоны помещений расширяются на `slab_zone_buffer_mm` и входят в контур плиты. Отверстия-кандидаты
+    ищутся по стенам; при заданных зонах — ещё и по кольцам union(стены, перемычки) вне зон
+    помещений и лестниц (`SlabData.lintel_holes`, ссылки на них идут после отверстий по стенам).
+    Без зон контур строится только по стенам: он режет комнаты у фасада, поэтому выход помечается
+    `basis = walls_only` и предупреждением `slab_without_zones`, а отверстия по перемычкам не
+    ищутся.
     """
     radius = p.num("slab_close_radius_mm")
     if not polygons:
@@ -117,7 +164,11 @@ def build_slab(polygons: list[Polygon], p: Params, zones: Sequence[Polygon] = ()
             )
         )
     basis = BASIS_ZONES if grown else BASIS_WALLS_ONLY
-    return SlabData(shell, _holes(union, shell, p), radius, issues, basis)
+    holes = _holes(union, shell, p)
+    lintel_holes = (
+        _lintel_holes(union, lintels, shell, p, zones, stairs, holes) if grown and lintels else []
+    )
+    return SlabData(shell, holes, radius, issues, basis, lintel_holes)
 
 
 def _compactness(shell: Polygon | None, hull_area: float) -> float:

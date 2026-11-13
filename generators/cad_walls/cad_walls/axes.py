@@ -165,6 +165,40 @@ def _align(group: Sequence[Bubble], p: Params) -> list[Aligned]:
     return out
 
 
+def _absorb(
+    best: Sequence[Aligned], bubbles: Sequence[Bubble], best_d: float, p: Params
+) -> list[Aligned]:
+    """Кружки другого диаметра на уже найденных осевых линиях: 3.Б и 3.В крупнее остальных.
+
+    Кружок присоединяется, если его диаметр отличается от диаметра группы не более чем в
+    `axis_odd_diameter_ratio` раз, центр лежит на линии (в ряду или колонке) найденных кружков
+    с допуском `axis_align_tol_ratio` и такой марки в этой ориентации ещё нет. Новых рядов и
+    колонок присоединённые кружки не создают.
+    """
+    tol = p.num("axis_align_tol_ratio") * best_d
+    ratio = p.num("axis_odd_diameter_ratio")
+    used = {(a.bubble.label, a.orient) for a in best}
+    taken = {id(a.bubble) for a in best}
+    rows = [a.bubble.cy for a in best if a.orient == "vertical"]
+    cols = [a.bubble.cx for a in best if a.orient == "horizontal"]
+    row_y = sum(rows) / len(rows) if rows else None
+    col_x = sum(cols) / len(cols) if cols else None
+    out: list[Aligned] = []
+    for b in bubbles:
+        if id(b) in taken or not best_d / ratio <= b.d <= best_d * ratio:
+            continue
+        on_row = row_y is not None and abs(b.cy - row_y) <= tol
+        on_col = col_x is not None and abs(b.cx - col_x) <= tol
+        if on_row == on_col:
+            continue
+        orient = "vertical" if on_row else "horizontal"
+        if (b.label, orient) in used:
+            continue
+        used.add((b.label, orient))
+        out.append(Aligned(b, orient, b.cx if on_row else b.cy))
+    return out
+
+
 def _merge(aligned: Sequence[Aligned], tol: float) -> tuple[list[dict[str, object]], list[str]]:
     """Одна запись на (марка, ориентация); дубли дальше `tol` — конфликт, марка выпадает."""
     keyed: dict[tuple[str, str], list[Aligned]] = {}
@@ -228,8 +262,17 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
             best, best_d = aligned, sum(b.d for b in group) / len(group)
     if not best:
         return _missing("Кружки с марками есть, но не выстроены в ряды или колонки: оси не найдены")
+    tol = p.num("axis_align_tol_ratio") * best_d
+    items, conflicts = _merge(best, tol)
+    if items:
+        # Присоединяются только к осям, прошедшим слияние: конфликтные марки линию не задают
+        kept = {(str(it["label"]), str(it["orient"])) for it in items}
+        solid = [a for a in best if (a.bubble.label, a.orient) in kept]
+        extra = _absorb(solid, bubbles, best_d, p)
+        if extra:
+            best = [*best, *extra]
+            items, conflicts = _merge(best, tol)
     rejected = len(bubbles) - len(best)
-    items, conflicts = _merge(best, p.num("axis_align_tol_ratio") * best_d)
     n_v = sum(1 for it in items if it["orient"] == "vertical")
     n_h = len(items) - n_v
     message: str | None = None
