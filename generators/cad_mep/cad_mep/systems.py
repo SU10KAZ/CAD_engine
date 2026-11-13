@@ -464,6 +464,8 @@ class Planner:
                         None,
                         "riser",
                         stack_dn_mm=tag.dn_mm if tag else None,
+                        stack_size=aptvent.size_of(tag) if tag else None,
+                        mark=tag.mark if tag else None,
                     )
                 )
                 self.res.nodes.append(

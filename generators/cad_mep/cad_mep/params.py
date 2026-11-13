@@ -77,6 +77,25 @@ class Params:
             out[k] = float(x)
         return out
 
+    def nested_num_map(self, name: str) -> dict[str, dict[str, float]]:
+        """Словарь словарей чисел: {ключ: {поле: число}}."""
+        v = self._v(name)
+        if not isinstance(v, dict):
+            raise MepError("params_invalid", f"параметр {name}: ожидался словарь")
+        out: dict[str, dict[str, float]] = {}
+        for k, inner in v.items():
+            if not isinstance(inner, dict):
+                raise MepError("params_invalid", f"параметр {name}.{k}: ожидался словарь")
+            row: dict[str, float] = {}
+            for field, x in inner.items():
+                if isinstance(x, bool) or not isinstance(x, int | float):
+                    raise MepError(
+                        "params_invalid", f"параметр {name}.{k}.{field}: ожидалось число"
+                    )
+                row[field] = float(x)
+            out[k] = row
+        return out
+
     def colors(self, name: str) -> tuple[tuple[float, float, float], ...]:
         v = self._v(name)
         out: list[tuple[float, float, float]] = []

@@ -28,6 +28,8 @@ V2_KEYS = [
     "insulation_mm",
     "slope",
     "apt",
+    "dn_source",
+    "mark",
 ]
 
 
@@ -84,7 +86,7 @@ def test_v2_fields_by_layer(params: Params) -> None:
     # трубы — круглые, dn как в движке
     t3 = _row(r, "M-VK-T3", "route")
     assert (t3.shape, t3.dn_mm, t3.w_mm, t3.h_mm) == ("round", 20, None, None)
-    assert _row(r, "M-OV-T1", "route").dn_mm is None
+    assert _row(r, "M-OV-T1", "route").dn_mm == 16  # v15: умолчание по слою и роли (rule)
     # квартира — номер из сведений планировщика
     assert t3.apt == "12" and _row(r, "M-VK-V1", "route").apt is None
     assert _row(r, "M-VK-K1", "route").slope == 0.02 and t3.slope is None
@@ -220,7 +222,7 @@ def test_routes3d_v2_file(vector_run: tuple[Run, Path]) -> None:
     subtypes = {e["subtype"] for e in data["elements"]}
     assert "cleanout" in subtypes or "elbow" in subtypes
     for e in data["elements"]:
-        assert e["type"] in ("fitting", "valve", "sleeve")
+        assert e["type"] in ("fitting", "valve", "sleeve", "terminal")
         assert all(isinstance(v, int) for v in e["pos"] + e["axis"])
     kinds = {(e["type"], e["subtype"]) for e in data["elements"]}
     assert {
@@ -391,6 +393,7 @@ def test_extra_elements_are_merged_and_written(params: Params, tmp_path: Path) -
         "length_mm",
         "outer_d_mm",
         "apt",
+        "mark",
     ]
     assert data["elements"][0]["pos"] == [1000, 0, 100] and data["elements"][1]["dn_mm"] == 20
     assert routes3d.collect_elements([valve], [valve]) == [valve, valve]

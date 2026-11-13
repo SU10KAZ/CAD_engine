@@ -181,7 +181,9 @@ def apartment(pl: Planner, ap: Apartment, rooms: list[HeatRoom], feed: Feed | No
     if lead and feed is not None:
         for lane, layer in enumerate(LAYERS):
             pts = _feed_lane(pl, feed, lay, lane)
-            res.lines.append(Line3D(layer, [(x, y, pl.z_heat) for x, y in pts], ap.idx, "route"))
+            res.lines.append(
+                Line3D(layer, [(x, y, pl.z_heat) for x, y in pts], ap.idx, "route", part="feed")
+            )
     beams_mm = jumpers_mm = 0.0
     for n, item in enumerate(items):
         marks = [m for _, m in item.devices]

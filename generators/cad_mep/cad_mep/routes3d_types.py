@@ -21,11 +21,13 @@ class RoutePolyline:
     insulation_mm: int
     slope: float | None
     apt: str | None
+    dn_source: str | None = None  # line | registry | rule: откуда Ø или сечение
+    mark: str | None = None  # марка стояка из реестра (kind = riser)
 
 
 @dataclass(frozen=True)
 class Element:
-    """Элемент v2: type = fitting | valve | sleeve, subtype — по контракту."""
+    """Элемент v2: type = fitting | valve | sleeve | terminal, subtype — по контракту."""
 
     type: str
     subtype: str
@@ -38,3 +40,4 @@ class Element:
     length_mm: int | None = None
     outer_d_mm: int | None = None
     apt: str | None = None
+    mark: str | None = None  # марка прибора или ПК, если известна

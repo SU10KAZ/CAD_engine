@@ -128,7 +128,6 @@ INFO_ISSUES = {
     "water_transit_living_room",  # справка: СП 30.13330.2020 п. 8.13
     "vent_duct_crossing",  # воздуховоды разных сетей на одной отметке: на синтетике допускаются
     "slab_thickness_assumed",
-    "sleeve_pipe_dn_unknown",  # справка: у труб без Ø (вода в коридоре, отопление) гильз нет
     *A4_ISSUES,
     "ac_source_not_found",  # на плане нет технической ниши: фреон не строится
 }  # справка, не замечание: проверяется отдельно
@@ -352,7 +351,7 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
     assert candidate["schema"] == "quantor.cad_mep.candidate.v1"
     prov = candidate["provenance"]
     assert isinstance(prov, dict)
-    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v14"
+    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v15"
     assert prov["pdf_sha256"] == _sha(inputs["pdf"])
     assert prov["view_dxf_sha256"] == _sha(inputs["dxf"])
     params = load_params(None)
@@ -386,7 +385,6 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
         "riser_shaft_overfill",
         "slab_thickness_assumed",
         "route_vertical_clash",
-        "sleeve_pipe_dn_unknown",
     ]
     assert checks_topology_ok(candidate)
     assert isinstance(candidate["assumptions"], list) and candidate["assumptions"]
@@ -988,7 +986,7 @@ def test_registry_with_all_new_systems_end_to_end(tmp_path: Path) -> None:
     assert data["risers_registry"]["risers"][2]["section_mm"] == [600, 400]
     assert data["risers_registry"]["risers"][2]["ei"] == "EI 150"
     assert {"M-OV-VZH", "M-PD-DU", "M-KV-DR"} <= set(data["routes"]["by_layer"])
-    assert data["provenance"]["generator_version"] == "cad_mep.v14"
+    assert data["provenance"]["generator_version"] == "cad_mep.v15"
     preview = json.loads((out / "preview.json").read_text(encoding="utf-8"))
     assert {"M-NODE", "M-RISER"} <= set(preview["layers"])  # вертикали стояков в плане — точки
     assert {r["layer"] for r in _routes3d(out)["polylines"]} >= {"M-PD-DU", "M-KV-DR", "M-OV-TR"}

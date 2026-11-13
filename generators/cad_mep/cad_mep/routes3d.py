@@ -1,5 +1,6 @@
 """routes3d.json (cad_mep_routes3d.v2): 3D-полилинии трасс и стояков с сечением, уклоном и изоляцией
-и массив элементов (фасонина; арматура и гильзы добавляются через build(extra_elements))."""
+и массив элементов (фасонина и оконечные приборы; арматура и гильзы добавляются через
+build(extra_elements))."""
 
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cad_mep import fittings3d
+from cad_mep import fittings3d, terminals3d
 from cad_mep.layers import SYSTEM_OF_LAYER
 from cad_mep.levels import Levels
 from cad_mep.params import Params
@@ -21,6 +22,7 @@ ROUTES3D_FRAME = "view_dxf_mm"
 
 DUCT_SYSTEMS = ("vent", "smoke")  # воздуховоды: слои M-OV-VZH/MO/VMOP/PMOP/TR и M-PD-*
 VENT_SYSTEM = "vent"
+MARK_MAX = 32  # длина марки стояка и прибора в routes3d
 _RECT = re.compile(r"^\s*(\d+)\s*[xXхХ×]\s*(\d+)\s*$")  # «ШxВ» (ширина × высота)
 _ROUND = re.compile(r"^\s*[Øø]\s*(\d+)\s*$")  # «ØD»
 
@@ -56,22 +58,39 @@ def _apt_label(res: Result, idx: int | None) -> str | None:
     return str(number) if number else str(idx)
 
 
-def _section(ln: Line3D, params: Params) -> tuple[str, int | None, int | None, int | None]:
-    """shape, dn_mm, w_mm, h_mm линии."""
+def _default_dn(ln: Line3D, params: Params) -> int:
+    """Ø по умолчанию: слой -> роль участка (part или kind) -> route; нет — default_dn_mm."""
+    row = params.nested_num_map("default_dn_by_layer").get(ln.layer, {})
+    for key in (ln.part or ln.kind, "route"):
+        if key in row:
+            return round(row[key])
+    return params.count("default_dn_mm")
+
+
+def _section(ln: Line3D, params: Params) -> tuple[str, int | None, int | None, int | None, str]:
+    """shape, dn_mm, w_mm, h_mm и dn_source линии (line | registry | rule)."""
     system = SYSTEM_OF_LAYER.get(ln.layer)
     if system not in DUCT_SYSTEMS:
-        return "round", ln.dn_mm if ln.dn_mm is not None else ln.stack_dn_mm, None, None
+        if ln.dn_mm is not None:
+            return "round", ln.dn_mm, None, None, "line"
+        if ln.stack_dn_mm is not None:
+            return "round", ln.stack_dn_mm, None, None, "registry"
+        return "round", _default_dn(ln, params), None, None, "rule"
     # Ввод в квартиру — линии вентиляции с apt: aptvent строит их от МОП-стороны входной двери
     # до решёток (apt=None только у коридорных линий и подводки kind=leadin от стояка). Круглая
     # труба Ø vent_leadin_dn_mm; сечение коридорной магистрали и подводки (kind=leadin) — rect.
     if system == VENT_SYSTEM and ln.apt is not None and ln.kind != "riser":
-        return "round", params.count("vent_leadin_dn_mm"), None, None
-    parsed = parse_size(ln.size)
+        return "round", params.count("vent_leadin_dn_mm"), None, None, "rule"
+    # сечение линии (подводка от стояка) — «line», сечение стояка по реестру — «registry»
+    if ln.size is not None:
+        parsed, source = parse_size(ln.size), "line"
+    else:
+        parsed, source = parse_size(ln.stack_size), "registry"
     if parsed is not None and parsed[0] == "round":
-        return "round", parsed[1], None, None
+        return "round", parsed[1], None, None, source
     if parsed is not None and parsed[2] is not None:
-        return "rect", None, parsed[1], parsed[2]
-    return "rect", None, params.count("vent_duct_w_mm"), params.count("vent_duct_h_mm")
+        return "rect", None, parsed[1], parsed[2], source
+    return "rect", None, params.count("vent_duct_w_mm"), params.count("vent_duct_h_mm"), "rule"
 
 
 def _insulation(ln: Line3D, params: Params) -> int:
@@ -96,7 +115,7 @@ def polylines_of(
         pts: list[IPt3] = [
             (round(x + sx), round(y + sy), round(z - floor_elevation_mm)) for x, y, z in ln.pts
         ]
-        shape, dn, w, h = _section(ln, params)
+        shape, dn, w, h, dn_source = _section(ln, params)
         polylines.append(
             RoutePolyline(
                 ln.layer,
@@ -109,6 +128,8 @@ def polylines_of(
                 _insulation(ln, params),
                 ln.slope,
                 _apt_label(res, ln.apt),
+                dn_source,
+                ln.mark[:MARK_MAX] if ln.kind == "riser" and ln.mark else None,
             )
         )
     return polylines
@@ -124,19 +145,22 @@ def build(
 ) -> Routes3d:
     """Полилинии и элементы routes3d.v2.
 
+    Оконечные приборы (type = terminal) берутся из узлов res.nodes.
     extra_elements - точка расширения: элементы других источников (арматура, гильзы).
     polylines - уже построенные polylines_of (их используют valves3d и sleeves3d); нет - строятся.
     """
     floor_elevation_mm = levels.floor_mm
     lines = polylines if polylines is not None else polylines_of(res, shift, levels, params)
     fittings = fittings3d.build_fittings(lines, round(params.num("k1_cleanout_z_mm")))
+    ceiling = round(levels.ceiling_mm - floor_elevation_mm)
+    terminals = terminals3d.build_terminals(res, shift, floor_elevation_mm, ceiling, params, lines)
     return Routes3d(
         round(floor_elevation_mm),
         round(levels.height_mm),
         round(levels.slab_bottom_mm - floor_elevation_mm),
-        round(levels.ceiling_mm - floor_elevation_mm),
+        ceiling,
         lines,
-        collect_elements(fittings, extra_elements),
+        collect_elements(fittings, terminals, extra_elements),
     )
 
 
@@ -161,6 +185,8 @@ def _polyline_row(p: RoutePolyline) -> dict[str, object]:
         "insulation_mm": p.insulation_mm,
         "slope": p.slope,
         "apt": p.apt,
+        "dn_source": p.dn_source,
+        "mark": p.mark,
     }
 
 
@@ -177,6 +203,7 @@ def _element_row(e: Element) -> dict[str, object]:
         "length_mm": e.length_mm,
         "outer_d_mm": e.outer_d_mm,
         "apt": e.apt,
+        "mark": e.mark,
     }
 
 
