@@ -8,12 +8,22 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import pytest
 from ezdxf.document import Drawing
 from ezdxf.layouts.layout import Modelspace
-from shapely.geometry import Polygon
+from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
 
-from cad_walls.openings import Opening, _pick_cut, lintel_issues
+from cad_walls.constructions import Construction
+from cad_walls.openings import (
+    End,
+    Opening,
+    _is_jamb_pair,
+    _jamb_face_width,
+    _pick_cut,
+    lintel_issues,
+)
 from cad_walls.params import load_params
 from cad_walls.pipeline import Args, build
 from tests import synth
@@ -303,3 +313,54 @@ def test_lintel_short_warning_names_opening_and_shortfall() -> None:
     assert "gap-x" in issue.message and "50 мм" in issue.message
     op.lintel = [(0.0, 0.0), (1945.0, 0.0), (1945.0, 200.0), (0.0, 200.0)]
     assert lintel_issues([op], load_params(None)) == []
+
+
+def _wall(cid: str, polygon: Polygon) -> Construction:
+    return Construction(
+        id=cid,
+        kind="monolith_wall",
+        family="monolith",
+        polygon=polygon,
+        axis=[],
+        thickness_measured=200.0,
+        thickness_nominal=200.0,
+        length_axis=0.0,
+    )
+
+
+def _end(owner: int, x: float, y: float, dx: float) -> End:
+    return End(owner, np.array([x, y], dtype=np.float64), np.array([dx, 0.0], dtype=np.float64))
+
+
+def test_gap_between_corner_faces_is_not_jamb_pair() -> None:
+    """Торцы — углы обстройки соседних шахт (грань 700 мм при толщине 200): разрыв не проём."""
+    left = _wall("l", unary_union([box(0, 0, 2000, 200), box(1800, 0, 2000, 700)]))
+    right = _wall("r", unary_union([box(3500, 0, 5500, 200), box(3500, 0, 3700, 700)]))
+    assert not _is_jamb_pair([left, right], _end(0, 2000, 100, 1.0), _end(1, 3500, 100, -1.0))
+    assert _jamb_face_width(left, _end(0, 2000, 100, 1.0)) == pytest.approx(700, abs=1)
+
+
+def test_gap_between_straight_jambs_is_jamb_pair() -> None:
+    left = _wall("l", box(0, 0, 2000, 200))
+    right = _wall("r", box(3500, 0, 5500, 200))
+    assert _is_jamb_pair([left, right], _end(0, 2000, 100, 1.0), _end(1, 3500, 100, -1.0))
+    # одна сторона — угол: пара отбрасывается
+    corner = _wall("r", unary_union([box(3500, 0, 5500, 200), box(3500, 0, 3700, 700)]))
+    assert not _is_jamb_pair([left, corner], _end(0, 2000, 100, 1.0), _end(1, 3500, 100, -1.0))
+
+
+def test_masonry_corner_faces_are_not_checked() -> None:
+    """Кладка с углом у проёма-портала проверку граней не проходит: правило только для монолита."""
+    left = _wall("l", unary_union([box(0, 0, 2000, 200), box(1800, 0, 2000, 700)]))
+    right = _wall("r", unary_union([box(3500, 0, 5500, 200), box(3500, 0, 3700, 700)]))
+    left.family = right.family = "masonry"
+    assert _is_jamb_pair([left, right], _end(0, 2000, 100, 1.0), _end(1, 3500, 100, -1.0))
+
+
+def test_gap_between_straight_jambs_stays_opening(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    synth.add_rect(msp, synth.MASONRY, 0, 0, 2000, 100)
+    synth.add_rect(msp, synth.MASONRY, 3500, 0, 5500, 100)
+    out = synth.run(tmp_path, doc)
+    (gap,) = cast(list[Obj], out["openings"])
+    assert gap["kind"] == "gap" and gap["lintel"] is not None

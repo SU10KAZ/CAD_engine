@@ -776,6 +776,41 @@ def _door_without_gap(door: Door, cons: list[Construction], tree: STRtree, p: Pa
     )
 
 
+def _jamb_face_width(con: Construction, end: End) -> float | None:
+    """Ширина грани торца у самого торца: цельный кусок полигона поперёк оси, ближайший к оси."""
+    n = np.array([-end.direction[1], end.direction[0]], dtype=np.float64)
+    c = end.point - end.direction * SECTION_DEPTHS_MM[0]
+    line = LineString([c - n * SECTION_REACH_MM, c + n * SECTION_REACH_MM])
+    pieces: list[tuple[float, float]] = []
+    for g in shapely.get_parts(con.polygon.intersection(line)):
+        if g.geom_type != "LineString" or g.length < MIN_GAP_MM:
+            continue
+        us = sorted(float((np.asarray(xy, dtype=np.float64) - end.point) @ n) for xy in g.coords)
+        pieces.append((us[0], us[-1]))
+    if not pieces:
+        return None
+    lo, hi = min(pieces, key=lambda r: 0.0 if r[0] <= 0 <= r[1] else min(abs(r[0]), abs(r[1])))
+    return hi - lo
+
+
+def _is_jamb_pair(cons: list[Construction], a: End, b: End) -> bool:
+    """Торцы разрыва без двери — откосы стены, а не углы монолитной обстройки соседних шахт.
+
+    Монолитный торец с гранью шире `SECTION_MERGED_RATIO` толщин — угол Г-образной обстройки шахты
+    (стена поворачивает), и разрыв между двумя такими углами — коридор или ниша, а не проём в
+    стене: перемычки в нём нет. Кладка не проверяется: перегородка с проёмом-порталом тоже
+    упирается в угол соседней стены. Грань не нашлась — торец принимается.
+    """
+    for end in (a, b):
+        con = cons[end.owner]
+        if con.family != "monolith":
+            continue
+        width = _jamb_face_width(con, end)
+        if width is not None and width > SECTION_MERGED_RATIO * con.thickness:
+            return False
+    return True
+
+
 def _gap_openings(
     ends: list[End],
     cons: list[Construction],
@@ -810,6 +845,8 @@ def _gap_openings(
             continue
         a, b = ends[i], ends[j]
         if tree is not None and not _clear(a, b, tree):
+            continue
+        if not _is_jamb_pair(cons, a, b):
             continue
         mid = (a.point + b.point) / 2
         center = (float(mid[0]), float(mid[1]))
