@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 
+import numpy as np
 import pytest
 
 from cad_mep import aptvent, fixtures, fixvec
@@ -84,3 +85,52 @@ def test_mo_over_hob_param_is_flag() -> None:
     p = load_params(None)
     assert p.count("vent_mo_over_hob") == 1
     assert p.dump()["vent_mo_over_hob"]["source"] == "algorithm"
+
+
+# --- плита вплотную к соседнему модулю кухни (общая кромка 601 мм)
+def _hob_cell(x0: float) -> list[list[float]]:
+    """Плита 601×601: нижняя кромка, правая кромка и 24 внутренних пути (без левой и верхней)."""
+    rows = [[x0, 0.0, x0 + 601, 0.0], [x0 + 601, 0.0, x0 + 601, 601.0]]
+    for k in range(24):
+        x, y = x0 + 40 + (k % 6) * 100, 40.0 + (k // 6) * 100
+        rows.append([x, y, x + 20, y + 20])
+    return rows
+
+
+def _neighbour_cell(x0: float) -> list[list[float]]:
+    """Соседний модуль 601×601 с 70 внутренними путями: на плиту не похож."""
+    rows = [
+        [x0, 0.0, x0 + 601, 0.0],
+        [x0, 601.0, x0 + 601, 601.0],
+        [x0 + 601, 0.0, x0 + 601, 601.0],
+    ]
+    for k in range(70):
+        x, y = x0 + 80 + (k % 10) * 40, 100.0 + (k // 10) * 60
+        rows.append([x, y, x + 10, y + 10])
+    return rows
+
+
+def _groups(rows: list[list[float]], allowed: list[str]) -> list[fixvec.Group]:
+    rects = np.asarray(rows, dtype=np.float64)
+    comp_of = np.ones(len(rects), dtype=np.int64)
+    return fixvec.find_groups(load_params(None), rects, comp_of, {1: allowed}).get(1, [])
+
+
+def test_hob_touching_neighbour_module_is_split() -> None:
+    gs = _groups([*_hob_cell(0.0), *_neighbour_cell(601.0)], KITCHEN)
+    hobs = [g for g in gs if g.cls == "hob"]
+    assert len(hobs) == 1
+    assert abs(hobs[0].cx - 300.5) < 2 and abs(hobs[0].cy - 300.5) < 2
+    assert 590 <= hobs[0].long_mm <= 620 and 20 <= hobs[0].paths <= 40
+
+
+def test_neighbour_module_alone_is_not_hob() -> None:
+    assert [g for g in _groups(_neighbour_cell(0.0), KITCHEN) if g.cls == "hob"] == []
+    # без hob среди допустимых классов (санузел) группа не разбирается
+    both = _groups([*_hob_cell(0.0), *_neighbour_cell(601.0)], BATH)
+    assert [g for g in both if g.cls == "hob"] == []
+
+
+def test_detached_hob_found_as_before() -> None:
+    gs = _groups([*_hob_cell(0.0), *_neighbour_cell(1000.0)], KITCHEN)
+    assert [g.cls for g in gs if g.cls == "hob"] == ["hob"]
