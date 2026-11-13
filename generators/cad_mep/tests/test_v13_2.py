@@ -11,7 +11,7 @@ from typing import cast
 
 import pytest
 
-from cad_mep import fire, pipeline, riserplan_air
+from cad_mep import fire, fixtures, heatsrc, pipeline, riserplan_air
 from cad_mep.issues import Issue
 from cad_mep.params import DEFAULT_PARAMS_PATH, load_params
 from cad_mep.result import Result
@@ -259,3 +259,32 @@ def test_mo_has_no_throttle_or_kpr(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     rows = [_row("V1", "В1.1.1", dn_mm=50), _row("MO", "МО-1")]
     b = _build(tmp_path, monkeypatch, rows=rows)
     assert not [n for n in b.res.nodes if n.kind in ("throttle", "kpr")]
+
+
+# ---------- A10. коллектор отопления: комната с ванной или поддоном предпочтительнее
+def _fixture(comp: int, cls: str) -> fixtures.Fixture:
+    return fixtures.Fixture(1, "комната", f"1/{comp}", cls, (0.0, 0.0), "vector", comp, None)
+
+
+def test_bath_rooms_prefers_rooms_with_bath_or_tray(monkeypatch: pytest.MonkeyPatch) -> None:
+    wet = [(10, "1/10"), (11, "1/11"), (12, "1/12")]
+    placed = [
+        _fixture(10, "wc"),
+        _fixture(10, "basin"),
+        _fixture(11, "bath"),
+        _fixture(12, "shower_tray"),
+    ]
+    monkeypatch.setattr(heatsrc.fixtures, "of", lambda _pl, _apt: placed)
+    ap = cast(heatsrc.Apartment, SimpleNamespace(idx=1))
+    pl = cast(Planner, SimpleNamespace())
+    assert heatsrc._bath_rooms(pl, ap, wet) == [(11, "1/11"), (12, "1/12")]
+    monkeypatch.setattr(heatsrc.fixtures, "of", lambda _pl, _apt: [_fixture(10, "wc")])
+    assert heatsrc._bath_rooms(pl, ap, wet) == []  # ванн нет — прежнее правило
+
+
+def test_collector_is_in_room_with_bath(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = _build_floor(tmp_path, monkeypatch, synth.build_floor(fixtures=True), None)
+    assert b.pl.coll_room
+    for ai, room_id in b.pl.coll_room.items():
+        rooms = {f.room_id for f in fixtures.of(b.pl, ai) if f.cls in heatsrc.BATH_CLASSES}
+        assert room_id in rooms, (ai, room_id)

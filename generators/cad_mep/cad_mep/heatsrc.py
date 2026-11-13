@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from cad_mep import fixtures
 from cad_mep.result import Pt
 from cad_mep.rooms import Apartment, Shaft
 from cad_mep.route import spt
@@ -47,9 +48,23 @@ def _wet_rooms(pl: Planner, ap: Apartment) -> list[tuple[int, str]]:
     return out
 
 
-def wet_collector(pl: Planner, ap: Apartment, entry_node: int) -> Collector | None:
-    """Коллектор в влажной комнате, ближайшей ко входу по пути: у двери санузла, вне створки."""
-    wet = _wet_rooms(pl, ap)
+BATH_CLASSES = ("bath", "shower_tray")  # ванна, поддон душа
+
+
+def _bath_rooms(pl: Planner, ap: Apartment, wet: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Влажные комнаты, где есть ванна или поддон (приборы квартиры, fixtures)."""
+    with_bath = {f.comp for f in fixtures.of(pl, ap.idx) if f.cls in BATH_CLASSES}
+    return [w for w in wet if w[0] in with_bath]
+
+
+def wet_collector(
+    pl: Planner, ap: Apartment, entry_node: int, rooms: list[tuple[int, str]] | None = None
+) -> Collector | None:
+    """Коллектор в влажной комнате, ближайшей ко входу по пути: у двери санузла, вне створки.
+
+    rooms — подмножество влажных комнат (по умолчанию все по экспликации).
+    """
+    wet = _wet_rooms(pl, ap) if rooms is None else rooms
     if not wet:
         return None
     rg = pl.rg
@@ -116,7 +131,12 @@ def entry_collector(pl: Planner, ap: Apartment) -> Collector | None:
 def find_collector(pl: Planner, ap: Apartment) -> Collector | None:
     """Влажная комната по экспликации, иначе — прежнее правило с замечанием."""
     entry = pl.entry.get(ap.idx)
-    found = wet_collector(pl, ap, entry[0]) if entry is not None else None
+    found: Collector | None = None
+    if entry is not None:
+        # где есть ванна или поддон — там и коллектор; таких нет или не достижимы — прежнее правило
+        bath = _bath_rooms(pl, ap, _wet_rooms(pl, ap))
+        found = wet_collector(pl, ap, entry[0], bath) if bath else None
+        found = found or wet_collector(pl, ap, entry[0])
     if found is not None:
         return found
     found = entry_collector(pl, ap)

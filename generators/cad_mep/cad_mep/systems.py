@@ -309,6 +309,8 @@ class Planner:
                 )
                 continue
             self.entry[ap.idx] = (n_in, (float(rg.xy[n_in][0]), float(rg.xy[n_in][1])), n_mop)
+        # приборы нужны выбору комнаты коллектора (ванна, поддон); от отопления не зависят
+        fixtures.place(self)
         for ap in m.apts.values():
             col = heatsrc.find_collector(self, ap)
             if col is None:
@@ -515,7 +517,6 @@ class Planner:
             riserplan.place_fire(self, self.registry)
             riserplan_air.place_extra(self, self.registry)
         # v12: разводки по квартирам и помещениям (А4, этап Б) — вызовы модулей ниже
-        fixtures.place(self)
         aptwater.route(self)
         aptvent.route(self)
         smoke.route(self)
