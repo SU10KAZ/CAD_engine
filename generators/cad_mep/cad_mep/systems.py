@@ -509,6 +509,7 @@ class Planner:
                 "справка: реестр стояков не задан — стояки по подписям шахт АР",
             )
         else:
+            self.registry = riserplan_air.resolve_roles(self, self.registry)
             riserplan.place_water(self, self.registry)
             riserplan.place_fire(self, self.registry)
             riserplan_air.place_extra(self, self.registry)

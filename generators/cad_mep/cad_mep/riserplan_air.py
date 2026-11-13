@@ -12,8 +12,10 @@ riser_shaft_missing, стояк не ставится.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from cad_mep.aptvent import floor_number
 from cad_mep.riserplan import WATER_LAYER
 from cad_mep.risers import RiserEntry
 from cad_mep.rooms import Shaft
@@ -52,8 +54,62 @@ AUTO_CLASSES: dict[str, tuple[str, ...]] = {
     "DRK": (),
     "TRV": (),
 }
+# вытяжные системы с выбросом на кровлю: выше диапазона floors стояк идёт транзитом
+# (systems_distribution.md, §3.2); у остальных выше диапазона стояка нет
+ROOF_DISCHARGE_SYSTEMS = ("VZH", "MO", "VMOP", "PMOP", "DU", "KDU")
+ROLE_MISMATCH = "riser_role_floor_mismatch"
 VALVE_NZ_SYSTEMS = ("DU", "KDU", "DP")  # клапан нормально закрытый: valve = NZ или не задан
 VALVE_NO_SYSTEMS = ("VZH", "MO", "VMOP")  # клапан нормально открытый: только valve = NO
+
+
+def role_on_floor(e: RiserEntry, floor_no: int) -> str | None:
+    """Роль стояка на этаже по floors: в диапазоне — own, выше у систем с выбросом на кровлю —
+    transit, иначе стояка на этаже нет (None). У записи без floors не определяется."""
+    if e.floors is None:
+        return e.role
+    lo, hi = e.floors
+    if lo <= floor_no <= hi:
+        return "own"
+    if floor_no > hi and e.system in ROOF_DISCHARGE_SYSTEMS:
+        return "transit"
+    return None
+
+
+def resolve_roles(pl: Planner, reg: list[RiserEntry]) -> list[RiserEntry]:
+    """Роль записи с floors берётся для этажа листа из floors; расхождение с role — замечание.
+
+    Номер этажа неизвестен или floors не задан — запись как есть. Стояка на этаже нет по floors —
+    запись остаётся с заданной ролью (стояк не убирается), расхождение идёт замечанием.
+    """
+    floor_no = floor_number(pl)
+    if floor_no is None:
+        return reg
+    out: list[RiserEntry] = []
+    for e in reg:
+        if e.floors is None:
+            out.append(e)
+            continue
+        role = role_on_floor(e, floor_no)
+        if role == e.role:
+            out.append(e)
+            continue
+        span = f"{e.floors[0]}–{e.floors[1]}"
+        if role is None:
+            pl.issue(
+                ROLE_MISMATCH,
+                f"справка: стояк {e.mark} ({e.system}): floors {span}, этаж {floor_no} вне "
+                f"диапазона и без выброса на кровлю — стояка на этаже быть не должно; "
+                f"оставлена роль {e.role} из реестра",
+            )
+            out.append(e)
+            continue
+        pl.issue(
+            ROLE_MISMATCH,
+            f"справка: стояк {e.mark} ({e.system}): в реестре role={e.role}, по floors {span} "
+            f"на этаже {floor_no} роль {role} — принята роль по floors",
+        )
+        out.append(replace(e, role=role))
+    return out
 
 
 def valve_kind(e: RiserEntry) -> str | None:
