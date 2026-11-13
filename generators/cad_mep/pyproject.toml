@@ -39,6 +39,7 @@ ignore_missing_imports = true
 # Вызовы PyMuPDF не аннотированы (чтение страницы и текста, синтетический PDF в тестах).
 module = [
     "cad_mep.pdfsrc",
+    "cad_mep.glazing",
     "cad_mep.elevations",
     "cad_mep.sections",
     "tests.synth",

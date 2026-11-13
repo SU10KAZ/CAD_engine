@@ -18,6 +18,7 @@ from tests.test_generator import ELEVATION, FOLDER, SLAB_BOTTOM
 JsonObj = dict[str, object]
 
 AXIS_Z = ELEVATION + SLAB_BOTTOM - 150  # низ плиты минус vent_axis_below_slab_mm
+DIP_MM = 250  # утка: vent_duct_h_mm 200 + vent_tier_gap_mm 50
 # шахты синтетического этажа по порядку: ПД, ДУ — на северной стене у западного торца; ОВ — у
 # восточного торца; ВК, ОВ — на южной стене; последняя — канализационная в квартире
 LABELS = ("ПД", "ДУ", "ОВ", "ВК", "ОВ", "ВК")
@@ -170,7 +171,9 @@ def test_axis_height_and_sizes(built: Built) -> None:
         assert lines
         for ln in lines:
             if ln.kind in ("route", "leadin"):
-                assert {round(p[2]) for p in ln.pts} == {AXIS_Z}
+                # v16: на пересечениях коробов — «утка» вниз (ductlanes.dip_crossings)
+                assert {round(p[2]) for p in ln.pts} <= {AXIS_Z, AXIS_Z - DIP_MM}
+                assert round(ln.pts[0][2]) == round(ln.pts[-1][2]) == AXIS_Z
     used = {str(i["mark"]) for i in _info(built, "vent_vzh")}
     sizes = {ln.size for ln in built.lines("M-OV-VZH") if ln.kind == "leadin"}
     assert sizes == {{"В-1": "400x200", "В-2": "Ø250"}[m] for m in used}

@@ -102,6 +102,7 @@ class Layout:
         widths: Sequence[int],
         step: float,
         snap_mm: float,
+        manifold: bool = False,
     ) -> None:
         self.rg, self.step, self.snap = rg, step, snap_mm
         self.paths = [list(p) for p in paths]
@@ -153,6 +154,16 @@ class Layout:
                 if len(pts) >= 2
             ]
             self.start_fan = min([extent + step, *runs])
+        # гребёнка (v16): у корня — коллектор или этажный узел; полосы начинаются на своих выходах
+        # вдоль корпуса, поперёк первого ребра, без веера в точку (одно направление у корня)
+        self.header: tuple[Pt, Pt] | None = None
+        if manifold and len(first_edges) == 1 and self.paths and len(self.paths[0]) > 1:
+            firsts = [o for lanes in self.offs for ln in lanes for o in ln[:1]]
+            lo, hi = min(firsts) - step / 2, max(firsts) + step / 2
+            (x0, y0), d = self.xy(self.paths[0][0]), self.dirs[0][0]
+            nx, ny = -d[1], d[0]
+            self.header = ((x0 + nx * lo, y0 + ny * lo), (x0 + nx * hi, y0 + ny * hi))
+            self.start_fan = None
 
     def _cmp(self, x: int, y: int) -> int:
         cx, cy = self.paths[x], self.paths[y]
@@ -226,7 +237,8 @@ class Layout:
         a, b = self.xy(cells[0]), self.xy(cells[-1])
         offs = self.offs[i][j]
         o_start, o_end = (abs(offs[0]), abs(offs[-1])) if offs else (0.0, 0.0)
-        return fan(pts, idx, a, self.start_fan, b, o_end > self.snap, o_start > self.snap)
+        stub = o_start > self.snap and self.header is None  # у гребёнки — свой выход, не узел
+        return fan(pts, idx, a, self.start_fan, b, o_end > self.snap, stub)
 
 
 def fan(

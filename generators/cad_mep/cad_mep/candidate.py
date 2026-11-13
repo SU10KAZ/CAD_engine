@@ -43,6 +43,8 @@ class Provenance:
     floor_height: Value
     levels: Levels  # отметки под потолком: считает Planner (levels.py)
     risers_sha256: str | None = None  # sha256 файла реестра стояков; None — реестра не было
+    # sha256 проектных данных cad_design.v1 (v16); None — подбор Ø по проекту не выполнялся
+    design_sha256: str | None = None
 
 
 def _value_out(v: Value) -> JsonObj:
@@ -148,6 +150,9 @@ def build_candidate(
                 "device_dxf_mm": dxf_xy(d.xy),
                 "glazing_m": d.span_m,
                 "modules_assumed": d.assumed,
+                # v16: ось прибора вдоль окна (мм DXF) и длина по ней; device_dxf_mm — подключение
+                "axis_dxf_mm": [dxf_xy(q) for q in d.axis],
+                "length_mm": d.length_mm,
                 "path_from_collector_m": d.path_m,
             }
             for d in h.devices
@@ -185,7 +190,16 @@ def build_candidate(
                     "devices_count": len(heat_devices.get(ap.idx, [])),
                     "rooms": heat_rooms.get(ap.idx, []),
                     "devices": heat_devices.get(ap.idx, []),
+                    # v16: подводка по данным проекта и СП 60 прил. И (pipes.pick_feed)
+                    "load_w": info.get("heat_load_w"),
+                    "feed_pipe": info.get("heat_feed_pipe"),
+                    "feed_flow_kg_h": info.get("heat_feed_flow_kg_h"),
+                    "feed_velocity_m_s": info.get("heat_feed_velocity_m_s"),
+                    "feed_allowed_m_s": info.get("heat_feed_allowed_m_s"),
+                    "feed_basis": info.get("heat_feed_basis"),
+                    "feed_unsized": info.get("heat_feed_unsized"),
                 },
+                "cooling": {"pipes_mm": info.get("ac_pipes")},
                 "water": {
                     "shaft": info.get("water_shaft"),
                     "path_shaft_to_entry_m": info.get("water_path_m"),
@@ -310,6 +324,7 @@ def build_candidate(
         "approval_id": prov.approval_id,
         "view_folder": prov.view_folder,
         "risers_sha256": prov.risers_sha256,
+        "design_sha256": prov.design_sha256,
         "floor_elevation": _value_out(prov.floor_elevation),
         "floor_height": _value_out(prov.floor_height),
         "scale": {"mm_per_pt": frame.scale, "source": scale_source},

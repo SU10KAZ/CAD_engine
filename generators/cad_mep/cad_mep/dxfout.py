@@ -9,11 +9,13 @@ from ezdxf.document import Drawing
 from ezdxf.entities import Hatch, PolylinePath
 from ezdxf.entities.lwpolyline import LWPolyline
 from ezdxf.filemanagement import new, readfile
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Polygon
 
 from cad_mep import fixicons
 from cad_mep.layers import (
     ANNO_LAYER,
+    DEVICE_ACI,
+    DEVICE_LAYER,
     MARK_LAYERS,
     ROUTE_LAYERS,
     SAN_ACI,
@@ -53,6 +55,7 @@ def write(
     for name in SAN_LAYERS.values():
         doc.layers.new(name, dxfattribs={"color": SAN_ACI})
     doc.layers.new(ANNO_LAYER, dxfattribs={"color": 7})
+    doc.layers.new(DEVICE_LAYER, dxfattribs={"color": DEVICE_ACI})
     msp = doc.modelspace()
     wall_layers = set(params.texts("dxf_wall_layers"))
     hatch_layers = set(params.texts("dxf_underlay_hatch_layers"))
@@ -97,6 +100,21 @@ def write(
             continue  # прибор рисуется значком на своём слое M-SAN-* (ниже), не кружком M-NODE
         radius = 60 if nd.layer == "M-RISER" else (90 if nd.kind == "meter" else 70)
         msp.add_circle((nd.xy[0] + sx, nd.xy[1] + sy, nd.z), radius, dxfattribs={"layer": nd.layer})
+    bodies = params.nested_num_map("terminal_bodies")
+    for nd in res.nodes:  # прибор и гребёнка отопления: контур корпуса по оси
+        if nd.kind not in ("device", "collector", "cabinet") or len(nd.axis) < 2:
+            continue
+        if nd.kind == "device":
+            width = bodies["convector_floor" if nd.z - floor_mm < 0 else "convector"]["w"]
+        else:
+            width = params.num("heat_manifold_body_mm")
+        ring = device_ring(nd.axis, width)
+        if ring:
+            msp.add_lwpolyline(
+                [(x + sx, y + sy) for x, y in ring],
+                close=True,
+                dxfattribs={"layer": DEVICE_LAYER, "elevation": floor_mm},
+            )
     n_fixtures = 0
     for ic in fixicons.icons(res):  # один прибор — одна замкнутая фигура на слое класса
         attribs = {"layer": ic.layer, "elevation": floor_mm}
@@ -157,3 +175,12 @@ def write(
         "fixture_icons": n_fixtures,
         "entities_total": len(reread.modelspace()),
     }
+
+
+def device_ring(axis: tuple[tuple[float, float], ...], width: float) -> list[tuple[float, float]]:
+    """Контур прибора: ось, раздутая на половину ширины корпуса с плоскими торцами."""
+    # скруглённые стыки: на дуге радиусного прибора нет «шипов»
+    poly = LineString(axis).buffer(width / 2, cap_style="flat", join_style="round")
+    if not isinstance(poly, Polygon) or poly.is_empty:
+        return []
+    return [(round(x, 1), round(y, 1)) for x, y in list(poly.exterior.coords)[:-1]]

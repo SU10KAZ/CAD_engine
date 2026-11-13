@@ -14,10 +14,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from cad_mep import aup
+from cad_mep import aup, ductlanes
 from cad_mep.aptvent import Slot, active_slots, note_floor_unknown, size_of
 from cad_mep.result import Line3D, NodeMark
 from cad_mep.route import node_path, spt, tree_chains
+from cad_mep.treeoff import offset_tree
 
 if TYPE_CHECKING:
     from cad_mep.systems import Planner
@@ -194,7 +195,13 @@ def _dp(pl: Planner) -> None:
         _stub(pl, slot, z, node, size, z_valve)
         end = path[-1]
         if len(path) > 1:
-            for ch in tree_chains(pl.rg, [path], pl.simplify):
+            chains = tree_chains(pl.rg, [path], pl.simplify)
+            root = pl.node_xy(node)
+            width = ductlanes.duct_width(pl, _route(chains[0], z, size))
+            offs = ductlanes.candidates(pl, 0.0, width)
+            off = ductlanes.best_offset(pl, chains, root, width, z, offs, 0.0) or 0.0
+            shifted = offset_tree(chains, root, off, False) if abs(off) > 1e-6 else chains
+            for ch in shifted:
                 pl.res.lines.append(_route(ch, z, size))
         pl.res.nodes.append(NodeMark("M-NODE", "grille", pl.node_xy(end), z, None, "smoke"))
     if long_stubs:
@@ -248,3 +255,4 @@ def route(pl: Planner) -> None:
     _du(pl)
     _dp(pl)
     _vertical_only(pl)
+    ductlanes.dip_crossings(pl)  # v16: утки на пересечениях коробов вентиляции и ДП

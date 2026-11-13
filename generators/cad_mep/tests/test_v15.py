@@ -136,7 +136,8 @@ def test_duct_riser_takes_registry_section(params: Params) -> None:
     a, b, c = r.polylines
     assert (a.shape, a.w_mm, a.h_mm, a.dn_source) == ("rect", 600, 300, "registry")
     assert (b.shape, b.dn_mm, b.dn_source) == ("round", 160, "registry")
-    assert (c.shape, c.w_mm, c.h_mm, c.dn_source) == ("rect", 400, 200, "rule")
+    # v16: ширина по слою (vent_duct_w_by_layer_mm: В-МОП 200) × vent_duct_h_mm
+    assert (c.shape, c.w_mm, c.h_mm, c.dn_source) == ("rect", 200, 200, "rule")
 
 
 def test_leadin_section_is_line_source(params: Params) -> None:

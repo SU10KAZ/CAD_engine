@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 from shapely.geometry import LineString, Point
+from shapely.geometry.base import BaseGeometry
 
 from cad_mep import (
     aircond,
@@ -24,6 +25,7 @@ from cad_mep import (
     shaftlayout,
     smoke,
 )
+from cad_mep.design import Design
 from cad_mep.dxfin import Door
 from cad_mep.errors import MepError
 from cad_mep.issues import Issue
@@ -59,6 +61,8 @@ class Planner:
         self.m, self.L, self.doors, self.rg, self.p = m, labels, doors, rg, params
         self.prof = prof
         self.registry = registry  # None — реестра стояков нет: стояки по подписям шахт АР
+        # проектные данные cad_design.v1 для подбора Ø (ставит pipeline); None — данных нет
+        self.design: Design | None = None
         self.res = Result()
         self.floor_no: int | None = None  # номер этажа по заголовку плана (pipeline); нет — None
         self.riser_x: dict[str, dict[str, float]] = {}  # шахта -> место стояка -> порядок
@@ -497,6 +501,7 @@ class Planner:
                         ln.pts[0] = (x, y, z0)
                         if len(ln.pts) > 2 and ln.pts[1][:2] == (x0, y0):  # вертикаль у стояка
                             ln.pts[1] = (x, y, ln.pts[1][2])
+                        _square_leadin(ln, self.res.lines)
                 used.append(
                     {
                         "layer": lay,
@@ -537,3 +542,45 @@ class Planner:
         self.finalize_risers()
         aptsewer.route(self)  # К1 в квартирах: позиции стояков известны после finalize_risers
         return self.res
+
+
+def _square_leadin(ln: Line3D, others: list[Line3D]) -> None:
+    """Подводка от стояка без косого отрезка (v16).
+
+    Горизонталь от стояка до узла коридора шла прямой из точки стояка в шахте — под случайным
+    углом. Теперь излом: сначала по преобладающему направлению (выход из шахты поперёк её стены),
+    затем вдоль стены к узлу; если такой излом пересекает линии своего слоя — другой порядок; оба
+    пересекают — подводка остаётся прямой.
+    """
+    if len(ln.pts) < 2:
+        return
+    (ax, ay, az), (bx, by, bz) = ln.pts[-2], ln.pts[-1]
+    if abs(bx - ax) <= 1.0 or abs(by - ay) <= 1.0 or abs(az - bz) > 1e-6:
+        return
+    first, second = (bx, ay), (ax, by)
+    if abs(bx - ax) < abs(by - ay):
+        first, second = second, first
+    mine = [
+        LineString([(x, y) for x, y, _ in o.pts])
+        for o in others
+        if o is not ln and o.layer == ln.layer and o.kind != "riser" and len(o.pts) >= 2
+    ]
+    end, start = Point(bx, by), Point(ax, ay)
+    for cx, cy in (first, second):
+        path = LineString([(ax, ay), (cx, cy), (bx, by)])
+        if not any(_clashes(path.intersection(g), start, end) for g in mine):
+            ln.pts.insert(len(ln.pts) - 1, (cx, cy, az))
+            return
+
+
+def _clashes(hit: BaseGeometry, start: Point, end: Point) -> bool:
+    """Пересечение не только в концах подводки: общий участок или точка вдали от концов."""
+    parts = list(getattr(hit, "geoms", [hit])) if not hit.is_empty else []
+    for g in parts:
+        if g.geom_type != "Point":
+            if g.length > 1.0:
+                return True
+            continue
+        if g.distance(start) > 1.0 and g.distance(end) > 1.0:
+            return True
+    return False

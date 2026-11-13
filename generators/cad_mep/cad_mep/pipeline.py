@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cad_mep import (
     candidate,
     checks,
     clearance,
+    design,
     dxfin,
     dxfout,
     elevations,
     facade,
     fixtures,
+    glazing,
     levels,
     risers,
     rooms,
@@ -59,6 +61,8 @@ class Args:
     approval_id: str | None = None
     # реестр стояков cad_risers.v1 (None — стояки по подписям шахт АР)
     risers: Path | None = None
+    # проектные данные cad_design.v1 для подбора Ø (None — подбора по проекту нет, вопросы к ПД)
+    design: Path | None = None
 
 
 def sha256_file(path: Path) -> str:
@@ -85,6 +89,8 @@ def _validate(args: Args) -> None:
             raise MepError(code, f"нет файла {p.name}")
     if args.risers is not None and not args.risers.is_file():
         raise MepError("risers_unreadable", f"нет файла реестра стояков {args.risers.name}")
+    if args.design is not None and not args.design.is_file():
+        raise MepError("design_unreadable", f"нет файла проектных данных {args.design.name}")
     if not args.view_folder or "/" in args.view_folder or ".." in args.view_folder:
         raise MepError("view_folder_invalid", "view-folder: ожидалось имя вида вида pNNN_vNN")
 
@@ -141,6 +147,10 @@ def generate(args: Args) -> dict[str, object]:
     # простенки фасада: заливки стен PDF и штриховки сплошных конструкций DXF вида
     piers = dxfin.hatch_polys(view_doc, set(params.texts("dxf_pier_layers")), (fx0, fy0))
     prof = facade.build_profile(model, model.walls | raster_polys(model.gr, piers), params)
+    # дуги остекления по векторам PDF: радиусные приборы концентричны окну (v16)
+    prof = replace(
+        prof, arcs=glazing.read_arcs(args.pdf, args.page_index, plan.zone, frame, params)
+    )
     planner = Planner(
         model,
         lab,
@@ -155,6 +165,7 @@ def generate(args: Args) -> dict[str, object]:
         float(args.clear_height_mm) if args.clear_height_mm is not None else None,
     )
     planner.floor_no = resolved.floor_no
+    planner.design = design.load(args.design) if args.design is not None else None
     fixtures.attach(planner, fixtures.StrokeSource(args.pdf, args.page_index, plan.zone, frame))
     res = planner.run()
     res.issues[:0] = assigned
@@ -254,6 +265,7 @@ def generate(args: Args) -> dict[str, object]:
         resolved.height,
         planner.levels,
         sha256_file(args.risers) if args.risers is not None else None,
+        sha256_file(args.design) if args.design is not None else None,
     )
     cand = candidate.build_candidate(
         prov,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import heapq
 import math
 from collections.abc import Collection, Mapping, Sequence
@@ -11,7 +10,6 @@ from itertools import pairwise
 
 import numpy as np
 from numpy.typing import NDArray
-from shapely.errors import GEOSException
 from shapely.geometry import LineString
 
 from cad_mep.dxfin import Door
@@ -77,15 +75,24 @@ def build_grid(m: Model, doors: list[Door], params: Params) -> RouteGrid:
     ratio = round(step / fine)
     allowed = [c.id for c in m.comps.values() if c.kind == "mop" or c.apt]
     pas_f = lookup_mask(m.lab, allowed)
+    rooms_f = pas_f.copy()
     zone = raster_polys(m.gr, [d.barrier(0.0, params.num("door_zone_half_t_mm")) for d in doors])
     pas_f |= zone & m.foot
     m.virtual_openings = _virtual_openings(m, params, pas_f)
     ny, nx = (pas_f.shape[0] // ratio) * ratio, (pas_f.shape[1] // ratio) * ratio
-    p = pas_f[:ny, :nx]
-    pas = np.ones((ny // ratio, nx // ratio), dtype=np.bool_)
-    for oy in range(ratio):
-        for ox in range(ratio):
-            pas &= p[oy::ratio, ox::ratio]
+
+    def coarse(fine_mask: BoolArr) -> BoolArr:
+        p = fine_mask[:ny, :nx]
+        out = np.ones((ny // ratio, nx // ratio), dtype=np.bool_)
+        for oy in range(ratio):
+            for ox in range(ratio):
+                out &= p[oy::ratio, ox::ratio]
+        return out
+
+    pas = coarse(pas_f)
+    # клетки, проходимые только благодаря проёму двери: для оси коридора они — стена (иначе
+    # трасса «ныряет» в каждую дверную нишу, где до стен дальше); в самом проёме вес как раньше
+    doorway = pas & ~coarse(rooms_f)
     lab = m.lab[:ny, :nx][0::ratio, 0::ratio]
     comp_of = np.where(pas, lab, 0).astype(np.int32)
     mop = lookup_mask(comp_of, [c.id for c in m.comps.values() if c.kind == "mop"])
@@ -93,6 +100,8 @@ def build_grid(m: Model, doors: list[Door], params: Params) -> RouteGrid:
     clear = params.num("wall_clear_mm")
     rmax = math.ceil(max(pull, clear) / step) + 1
     d = dist_to_background(pas, rmax) * step
+    if doorway.any():
+        d = np.where(doorway, d, dist_to_background(pas & ~doorway, rmax) * step)
     idx = -np.ones(pas.shape, dtype=np.int64)
     ys, xs = np.nonzero(pas)
     idx[ys, xs] = np.arange(len(ys))
@@ -270,16 +279,80 @@ def tree_chains(
                 chain.append(nxt[0])
             seen.add((chain[-1], chain[-2]))
             pts = [(float(rg.xy[n][0]), float(rg.xy[n][1])) for n in chain]
-            line = LineString(pts)
-            if tol_mm and len(pts) > 2:
-                with contextlib.suppress(GEOSException):
-                    simple = line.simplify(tol_mm, preserve_topology=False)
-                    if isinstance(simple, LineString):
-                        line = simple
-            out = [(float(x), float(y)) for x, y in line.coords]
+            out = ortho_simplify(pts, tol_mm) if tol_mm and len(pts) > 2 else pts
             key = tuple((round(x), round(y)) for x, y in out)
             if key in shape or key[::-1] in shape:
                 continue  # параллельные пути с одинаковой формой — одна цепочка
             shape.add(key)
             chains.append(out)
     return chains
+
+
+def _collinear(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Без повторов и без промежуточных вершин на прямой (ход не разворачивается)."""
+    out: list[tuple[float, float]] = []
+    for p in pts:
+        if out and math.dist(p, out[-1]) < 1e-6:
+            continue
+        if len(out) >= 2:
+            a, b = out[-2], out[-1]
+            cross = (b[0] - a[0]) * (p[1] - b[1]) - (b[1] - a[1]) * (p[0] - b[0])
+            dot = (b[0] - a[0]) * (p[0] - b[0]) + (b[1] - a[1]) * (p[1] - b[1])
+            if abs(cross) < 1e-6 and dot > 0:
+                out[-1] = p
+                continue
+        out.append(p)
+    return out
+
+
+def _unit(a: tuple[float, float], b: tuple[float, float]) -> tuple[int, int]:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    return ((dx > 1e-6) - (dx < -1e-6), (dy > 1e-6) - (dy < -1e-6))
+
+
+def _trim_stubs(out: list[tuple[float, float]], tol_mm: float) -> list[tuple[float, float]]:
+    """Короткий (≤ tol_mm) первый или последний участок снимается: соседний участок сдвигается к
+    концу цепочки, конец остаётся на месте. Иначе такой «хвостик» в одну клетку вдоль родителя
+    смещение дерева (treeoff) склеивает с родителем внахлёст."""
+    if len(out) >= 4 and math.dist(out[0], out[1]) <= tol_mm:
+        sx, sy = out[1][0] - out[0][0], out[1][1] - out[0][1]
+        moved = (out[2][0] - sx, out[2][1] - sy)
+        if _unit(moved, out[3]) in ((0, 0), _unit(out[2], out[3])):
+            out = _collinear([out[0], moved, *out[3:]])
+    if len(out) >= 4 and math.dist(out[-1], out[-2]) <= tol_mm:
+        sx, sy = out[-2][0] - out[-1][0], out[-2][1] - out[-1][1]
+        moved = (out[-3][0] - sx, out[-3][1] - sy)
+        if _unit(out[-4], moved) in ((0, 0), _unit(out[-4], out[-3])):
+            out = _collinear([*out[:-3], moved, out[-1]])
+    return out
+
+
+def ortho_simplify(pts: list[tuple[float, float]], tol_mm: float) -> list[tuple[float, float]]:
+    """Упрощение осевого пути сетки без косых отрезков (v16; вместо Дугласа — Пекера).
+
+    Соосные отрезки сливаются. «Ступенька» A-B-C-D (AB и CD в одну сторону, BC поперёк не
+    длиннее tol_mm) снимается: соседний участок CD (или AB, если CD последний) сдвигается на BC,
+    концы цепочки (тройники и цели) остаются на месте. Путь остаётся ортогональным.
+    """
+    out = _trim_stubs(_collinear(pts), tol_mm)
+    changed = True
+    while changed and len(out) >= 4:
+        changed = False
+        for i in range(1, len(out) - 2):
+            a, b, c, d = out[i - 1], out[i], out[i + 1], out[i + 2]
+            if math.dist(b, c) > tol_mm or _unit(a, b) != _unit(c, d):
+                continue
+            sx, sy = c[0] - b[0], c[1] - b[1]
+            d2, a2 = (d[0] - sx, d[1] - sy), (a[0] + sx, a[1] + sy)
+            if i + 2 < len(out) - 1 and _unit(d2, out[i + 3]) in ((0, 0), _unit(d, out[i + 3])):
+                out[i + 2] = d2  # двигаем CD назад на BC: D' остаётся на линии DE
+                del out[i : i + 2]
+            elif i - 1 > 0 and _unit(out[i - 2], a2) in ((0, 0), _unit(out[i - 2], a)):
+                out[i - 1] = a2  # иначе двигаем AB вперёд на BC
+                del out[i : i + 2]
+            else:
+                continue
+            out = _collinear(out)
+            changed = True
+            break
+    return out

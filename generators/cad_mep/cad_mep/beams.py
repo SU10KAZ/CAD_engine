@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from cad_mep import pipes
 from cad_mep.bundle import Bundle
 from cad_mep.heatdev import Device, HeatRoom
 from cad_mep.lanes import Layout, fan, jog_shift
@@ -92,6 +93,7 @@ def _feed_lane(pl: Planner, feed: Feed, lay: Layout, lane: int) -> list[Pt]:
         jog[k] = -jog_shift(apt_off[n - 2 - k], apt_off[n - 1 - k])
     pts, idx = feed.layout.polyline(cells, offs, (), jog)
     snap = feed.layout.snap
+    # у гребёнки (этажный узел, квартирный коллектор) полоса начинается на своём выходе
     pts, idx = fan(
         pts,
         idx,
@@ -99,7 +101,7 @@ def _feed_lane(pl: Planner, feed: Feed, lay: Layout, lane: int) -> list[Pt]:
         feed.layout.start_fan,
         pl.node_xy(cells[-1]),
         False,
-        abs(offs[0]) > snap,
+        abs(offs[0]) > snap and feed.layout.header is None,
     )
     back, _ = fan(
         pts[::-1],
@@ -108,7 +110,7 @@ def _feed_lane(pl: Planner, feed: Feed, lay: Layout, lane: int) -> list[Pt]:
         lay.start_fan,
         feed.root_xy,
         False,
-        abs(offs[-1]) > snap,
+        abs(offs[-1]) > snap and lay.header is None,
     )
     return back[::-1]
 
@@ -118,11 +120,10 @@ def apartment(pl: Planner, ap: Apartment, rooms: list[HeatRoom], feed: Feed | No
     rg, res, p = pl.rg, pl.res, pl.p
     col, col_xy = pl.coll[ap.idx]
     info = pl.apt_info(ap)
-    res.nodes.append(
-        NodeMark(
-            "M-NODE", "collector", col_xy, pl.z_heat, ap.idx, "heating", pl.coll_room.get(ap.idx)
-        )
+    coll = NodeMark(
+        "M-NODE", "collector", col_xy, pl.z_heat, ap.idx, "heating", pl.coll_room.get(ap.idx)
     )
+    res.nodes.append(coll)
     seed = feed.cells[feed.edge :][::-1] if feed is not None else None
     bundle = Bundle(rg, col, p, seed)
     block = pl.foreign(ap.idx)
@@ -171,18 +172,48 @@ def apartment(pl: Planner, ap: Apartment, rooms: list[HeatRoom], feed: Feed | No
         for d in room.devices:
             d.path_m = round(bundle.along[d.node] / 1000, 2)
             res.nodes.append(
-                NodeMark("M-NODE", "device", d.xy, pl.z_heat, ap.idx, "heating", room.room_id)
+                NodeMark(
+                    "M-NODE",
+                    "device",
+                    d.xy,
+                    pl.z_heat,
+                    ap.idx,
+                    "heating",
+                    room.room_id,
+                    axis=d.axis,
+                    length_mm=d.length_mm,
+                )
             )
     step = p.num("bundle_beam_step_mm")
     snap = p.num("topo_terminal_radius_mm") - 5
     paths = ([seed] if seed is not None and len(seed) > 1 else []) + [i.cells for i in items]
-    lay = Layout(rg, paths, [2] * len(paths), step, snap)
+    lay = Layout(rg, paths, [2] * len(paths), step, snap, manifold=True)
+    if lay.header is not None:  # квартирный коллектор — гребёнка поперёк выхода лучей
+        coll.axis, coll.length_mm = lay.header, math.dist(*lay.header)
     lead = 1 if paths and paths[0] is seed else 0
+    got = pipes.pick_feed(ap.number, pl.design, p)
+    pick = got if isinstance(got, pipes.PipePick) else None
+    if pick is not None:
+        info["heat_load_w"] = round(pick.load_w)
+        info["heat_feed_pipe"] = pick.label
+        info["heat_feed_flow_kg_h"] = round(pick.flow_kg_h, 1)
+        info["heat_feed_velocity_m_s"] = round(pick.velocity_m_s, 2)
+        info["heat_feed_allowed_m_s"] = pick.allowed_m_s
+        info["heat_feed_basis"] = pick.basis
+    elif isinstance(got, str):
+        info["heat_feed_unsized"] = got
     if lead and feed is not None:
         for lane, layer in enumerate(LAYERS):
             pts = _feed_lane(pl, feed, lay, lane)
             res.lines.append(
-                Line3D(layer, [(x, y, pl.z_heat) for x, y in pts], ap.idx, "route", part="feed")
+                Line3D(
+                    layer,
+                    [(x, y, pl.z_heat) for x, y in pts],
+                    ap.idx,
+                    "route",
+                    dn_mm=round(pick.outer_mm) if pick is not None else None,
+                    part="feed",
+                )
             )
     beams_mm = jumpers_mm = 0.0
     for n, item in enumerate(items):

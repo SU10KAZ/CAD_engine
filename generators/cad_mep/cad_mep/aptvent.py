@@ -15,11 +15,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from cad_mep import aptpos, fixtures
+from cad_mep import aptpos, ductlanes, fixtures
 from cad_mep.result import Line3D, NodeMark, Pt
 from cad_mep.risers import RiserEntry
 from cad_mep.rooms import Apartment, Shaft
 from cad_mep.route import node_path, spt, tree_chains
+from cad_mep.routes3d import default_duct_w
 from cad_mep.topology import crossing_count
 from cad_mep.treeoff import offset_tree
 
@@ -297,32 +298,28 @@ def _lane_offset(
     chains: list[list[Pt]],
     root: Pt,
     hard: list[list[Pt]],
-    soft: list[list[Pt]],
+    z: float,
 ) -> float:
-    """Смещение полосы коридорного дерева.
+    """Смещение полосы коридорного дерева (v16: с учётом ширины короба, ductlanes).
 
-    hard — линии своей сети: новых пересечений с ними быть не должно; soft — линии других систем
-    слоя: пересечения с ними неизбежны (разные системы в одном коридоре), берётся смещение с
-    наименьшим их числом. Пробуются смещение слоя и vent_lane_try_mult (кратно ему); без новых
-    пересечений со своей сетью нет ни одного — остаётся смещение слоя с замечанием.
+    hard — линии своей сети: новых пересечений с ними быть не должно. Кандидаты — смещение слоя,
+    vent_lane_try_mult (кратно ему) и сдвиги на шаг «ширина короба + зазор»; выбирается
+    наименьшее наложение коробов на этой отметке и выход полосы в стену. Без новых пересечений со
+    своей сетью нет ни одного — остаётся смещение слоя с замечанием.
     """
     base = pl.offsets.get(layer, 0.0)
     tol = pl.p.num("topo_end_tol_mm")
+    width = float(default_duct_w(layer, pl.p))
     was_hard = crossing_count(hard, tol)
-    was_soft = crossing_count(soft, tol)
-    best: tuple[int, float] | None = None
-    for mult in (1.0, *pl.p.nums("vent_lane_try_mult")):
-        off = base * mult
-        shifted = offset_tree(chains, root, off, False)
-        if crossing_count(hard + shifted, tol) > was_hard:
-            continue
-        other = crossing_count(soft + shifted, tol) - was_soft if soft else 0
-        if best is None or other < best[0]:
-            best = (other, off)
-        if other == 0:
-            break
+    offs = ductlanes.candidates(
+        pl, base, width, [base * m for m in pl.p.nums("vent_lane_try_mult")]
+    )
+    reject = [
+        crossing_count(hard + offset_tree(chains, root, off, False), tol) > was_hard for off in offs
+    ]
+    best = ductlanes.best_offset(pl, chains, root, width, z, offs, base, reject)
     if best is not None:
-        return best[1]
+        return best
     pl.issue(
         "vent_lane_crossing",
         f"{layer}: полоса коридорного дерева пересекает линии своей сети при всех пробных "
@@ -331,7 +328,13 @@ def _lane_offset(
     return base
 
 
-def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]]) -> None:
+def _apartments(
+    pl: Planner,
+    system: str,
+    z: float,
+    conflict: dict[int, set[str]],
+    lows: dict[int, float],
+) -> None:
     slots = active_slots(pl, system)
     if not slots:
         return
@@ -414,13 +417,10 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
         n0 = corridor[apt_ids[0]][0]
         lead_from = len(pl.res.lines)
         _lead(pl, slot, z, n0)
-        chains = tree_chains(
-            rg, grow_tree(pl, n0, [corridor[a][-1] for a in apt_ids]), pl.simplify
-        )
+        chains = tree_chains(rg, grow_tree(pl, n0, [corridor[a][-1] for a in apt_ids]), pl.simplify)
         root = pl.node_xy(n0)
         hard = [c for n, c in fixed if n is None or n == net]
-        soft = [c for n, c in fixed if n is not None and n != net]
-        off = _lane_offset(pl, layer, chains, root, hard, soft)
+        off = _lane_offset(pl, layer, chains, root, hard, z)
         base = pl.offsets.get(layer, 0.0)
         pl.offsets[layer] = off  # add_chains берёт смещение слоя из planner
         try:
@@ -450,6 +450,7 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
             "rooms": [g.room_id for g in reached],
         }
         conflict.setdefault(ai, set()).add(slot.entry.mark)
+        lows[ai] = min(lows.get(ai, math.inf), z - pl.p.num("vent_duct_h_mm") / 2)
         if system == "VZH":  # КПР над входом в каждую обслуживаемую квартиру (ИОС4.2:532)
             entry_door = ap.entry_door
             if entry_door is not None:
@@ -526,8 +527,9 @@ def route(pl: Planner) -> None:
     note_floor_unknown(pl, (*systems, "DU", "DP"))
     z = pl.levels.slab_bottom_mm - pl.p.num("vent_axis_below_slab_mm")
     conflict: dict[int, set[str]] = {}
+    lows: dict[int, float] = {}
     for system in ("VZH", "MO"):
-        _apartments(pl, system, z, conflict)
+        _apartments(pl, system, z, conflict, lows)
     _mop(pl, z)
     for system in systems:
         slots = active_slots(pl, system)
@@ -537,10 +539,10 @@ def route(pl: Planner) -> None:
                 f"справка: сечение воздуховодов {system} в реестре не задано — размер "
                 "у стояка не указан",
             )
-    low = z - pl.p.num("vent_duct_h_mm") / 2
     need = pl.zf + pl.p.num("vent_door_top_mm") + pl.p.num("vent_over_door_gap_mm")
-    if low < need:
-        for ai in sorted(conflict, key=lambda a: pl.m.apts[a].number):
+    for ai in sorted(conflict, key=lambda a: pl.m.apts[a].number):
+        low = lows[ai]
+        if low < need:
             ap = pl.m.apts[ai]
             pl.issue(
                 "vent_over_door_conflict",

@@ -26,7 +26,7 @@ from shapely.geometry import LineString, Point
 from cad_mep.bundle import Bundle, far_to_near
 from cad_mep.dxfin import Door
 from cad_mep.labels import Word
-from cad_mep.lanes import Layout, fan
+from cad_mep.lanes import Layout
 from cad_mep.params import Params
 from cad_mep.result import Line3D, NodeMark, Pt, Pt3
 from cad_mep.rooms import Apartment, DoorLink, Shaft
@@ -329,31 +329,92 @@ def _free_side(g: Grid2, a: int, b: int, shift: float, span: float) -> bool:
     return True
 
 
-def _unit_lane(lay: Layout, i: int) -> list[Pt]:
-    """Полоса пути до блока: веер у двери ниши, конец — на самой полосе (без отрезка на узел)."""
-    cells = lay.paths[i]
-    pts, idx = lay.polyline(cells, lay.offs[i][0])
-    a, b = lay.xy(cells[0]), lay.xy(cells[-1])
-    offs = lay.offs[i][0]
-    out, _ = fan(pts, idx, a, lay.start_fan, b, False, bool(offs) and abs(offs[0]) > lay.snap)
-    return out
+def _lane(lay: Layout, i: int) -> list[Pt]:
+    """Полоса пути без веера у корня: начинается на своём смещении у двери ниши, кончается на
+    своей полосе (блок ставится там, где кончается полоса, — без перегиба на центр узла)."""
+    return lay.polyline(lay.paths[i], lay.offs[i][0])[0]
+
+
+def _first_dir(lay: Layout, i: int) -> Pt:
+    d = lay.dirs[i][0] if lay.dirs[i] else (0, 0)
+    return (float(d[0]), float(d[1]))
+
+
+def _link(pu: Pt, du: Pt, pa: Pt, da: Pt) -> list[Pt]:
+    """Стык полосы блока (pu, ход от двери du) и полосы квартиры (pa, da) без косых отрезков.
+
+    Ходы соосны — точки на одной поперечной линии двери (смещение одно): стык прямой. Ходы под
+    прямым углом — излом в точке пересечения продолжений обеих полос.
+    """
+    if math.dist(pu, pa) < 1.0:
+        return [pu]
+    cross = du[0] * da[1] - du[1] * da[0]
+    if abs(cross) > 0.5:  # перпендикулярно: pu + t·du = pa + s·da
+        t = ((pa[0] - pu[0]) * da[1] - (pa[1] - pu[1]) * da[0]) / cross
+        return [pu, (pu[0] + t * du[0], pu[1] + t * du[1]), pa]
+    if abs(du[0]) >= abs(du[1]):  # соосно по X: поперечный перескок по Y на середине
+        mx = (pu[0] + pa[0]) / 2
+        return [pu, (mx, pu[1]), (mx, pa[1]), pa]
+    my = (pu[1] + pa[1]) / 2
+    return [pu, (pu[0], my), (pa[0], my), pa]
+
+
+def _shift_bundle(g: Grid2, lay: Layout, shift: float, span: float, approach: float) -> None:
+    """Смещение пучка квартир в МОП (layer_offset_mm M-KV-FR) — общими участками пучка.
+
+    Пучок режется на участки между ветвлениями и поворотами: на участке один и тот же набор трасс
+    и одно направление. Участок смещается целиком и сразу для всех своих трасс, только если на
+    всём его протяжении это МОП и сторона пучка свободна, а ни одна трасса не подходит по нему к
+    своей двери (последний прямой участок не длиннее ac_approach_max_mm). Смещение не включается
+    посреди прямой отдельно для одной трассы — трассы пучка не пересекаются.
+    """
+    rg = g.rg
+    users: dict[tuple[int, int], set[int]] = {}
+    for j, cells in enumerate(lay.paths):
+        for a, b in pairwise(cells):
+            users.setdefault((a, b), set()).add(j)
+    near_door: set[tuple[int, int]] = set()
+    for cells, dirs in zip(lay.paths, lay.dirs, strict=True):
+        edges = len(cells) - 1
+        s = edges - 1
+        while s > 0 and dirs[s - 1] == dirs[s]:
+            s -= 1
+        if s > 0 and (edges - s) * rg.step <= approach:
+            near_door.update(pairwise(cells[s:]))
+    ok = {
+        e: e not in near_door
+        and bool(g.real_mop[e[0]])
+        and bool(g.real_mop[e[1]])
+        and _free_side(g, e[0], e[1], shift, span)
+        for e in users
+    }
+    for j, cells in enumerate(lay.paths):
+        for k, e in enumerate(pairwise(cells)):
+            if ok[e]:
+                lay.offs[j][0][k] += shift
 
 
 def _fr_lines(
     pl: Planner, g: Grid2, niche: Niche, apts: list[tuple[Apartment, int]], units: list[int]
 ) -> list[Line3D]:
-    """Линии фреона; пары (блок, квартира) — по порядку полос поперёк двери ниши."""
+    """Линии фреона: полоса блока в нише и полоса квартиры встречаются у двери ниши на одном
+    смещении — каждая трасса своей линией, без сведения пучка в точку (342: «каждая трасса —
+    своя линия, трассы в пучке не пересекаются»). Пары (блок, квартира) — по порядку полос
+    поперёк двери, затем обмен пар, если он убирает пересечения."""
     p = pl.p
     rg = g.rg
-    bundle = Bundle(rg, niche.root, p)
+    step = p.num("ac_lane_step_mm")
+    snap = p.num("topo_terminal_radius_mm") - 5
+    to_units = Bundle(rg, niche.root, p)  # блоки и квартиры — отдельные деревья от двери ниши
     unit_paths: dict[int, list[int]] = {}  # номер блока -> путь от двери ниши
     for k, u in enumerate(units):
-        path = bundle.reach(u, (), g.block)
+        path = to_units.reach(u, (), g.block)
         if len(path) >= 2:
             unit_paths[k] = path
+    to_apts = Bundle(rg, niche.root, p)
     reached: dict[int, list[int]] = {}
     for t in far_to_near(rg, niche.root, sorted({tg for _, tg in apts})):
-        path = bundle.reach(t, (), g.block)
+        path = to_apts.reach(t, (), g.block)
         if len(path) >= 2:
             reached[t] = path
     items = [(ap, tg) for ap, tg in apts if tg in reached]
@@ -367,71 +428,40 @@ def _fr_lines(
     if n == 0:
         return []
     free, items = free[:n], items[:n]
-    paths = [unit_paths[u] for u in free] + [reached[tg] for _, tg in items]
-    lay = Layout(
-        rg, paths, [1] * len(paths), p.num("ac_lane_step_mm"), p.num("topo_terminal_radius_mm") - 5
-    )
+    lay_u = Layout(rg, [unit_paths[u] for u in free], [1] * n, step, snap)
+    lay_a = Layout(rg, [reached[tg] for _, tg in items], [1] * n, step, snap)
     shift = pl.offsets.get(FR, 0.0)
-    span = n * p.num("ac_lane_step_mm") / 2
-    guard = max(round(p.num("ac_shift_guard_mm") / rg.step), 0)
-    approach = p.num("ac_approach_max_mm")
-    for j in range(n, 2 * n):
-        cells = lay.paths[j]
-        dirs = lay.dirs[j]
-        edges = len(cells) - 1
-        # последний прямой участок после поворота (подход к двери) идёт без смещения
-        last = edges
-        s = edges - 1
-        while s > 0 and dirs[s - 1] == dirs[s]:
-            s -= 1
-        if s > 0 and (edges - s) * rg.step <= approach:
-            last = s
-        bad = [
-            e < last
-            and not (
-                g.real_mop[cells[e]]
-                and g.real_mop[cells[e + 1]]
-                and _free_side(g, cells[e], cells[e + 1], shift, span)
-            )
-            for e in range(edges)
-        ]
-        for e in range(last):
-            if not any(bad[max(e - guard, 0) : e + guard + 1]):
-                lay.offs[j][0][e] += shift
-    # блок стоит там, где кончается его полоса: без перегиба на центр узла (иначе тесная ниша)
-    lanes = [_unit_lane(lay, j) for j in range(n)] + [lay.lane(j, 0)[0] for j in range(n, 2 * n)]
-    # блок -> квартира: перебор нескольких разумных порядков и обмен пар — меньше пересечений полос
+    span = n * step / 2
+    _shift_bundle(g, lay_a, shift, span, p.num("ac_approach_max_mm"))
+    lanes_u = [_lane(lay_u, j) for j in range(n)]
+    lanes_a = [_lane(lay_a, j) for j in range(n)]
     root = g.xy(niche.root)
-    units_ids, apts_ids = list(range(n)), list(range(n, 2 * n))
+    door_dir = (niche.door.b[0] - niche.door.a[0], niche.door.b[1] - niche.door.a[1])
+
+    def lateral(pt: Pt) -> float:
+        return (pt[0] - root[0]) * door_dir[0] + (pt[1] - root[1]) * door_dir[1]
 
     def joined(ju: int, ja: int) -> list[Pt]:
-        xy = lanes[ju][::-1] + lanes[ja]
+        lu, la = lanes_u[ju], lanes_a[ja]
+        mid = _link(lu[0], _first_dir(lay_u, ju), la[0], _first_dir(lay_a, ja))
+        xy = lu[::-1][:-1] + mid + la[1:]
         return [q for i, q in enumerate(xy) if i == 0 or math.dist(q, xy[i - 1]) > 1e-6]
 
-    def lateral(lane: list[Pt]) -> float:
-        q = lane[1] if len(lane) > 1 else lane[0]
-        return (q[0] - root[0]) * (niche.door.b[0] - niche.door.a[0]) + (q[1] - root[1]) * (
-            niche.door.b[1] - niche.door.a[1]
-        )
-
-    def far_first(ids: list[int]) -> list[int]:
-        return sorted(ids, key=lambda j: (-len(lay.paths[j]), j))
-
-    by_lat_u = sorted(units_ids, key=lambda j: (lateral(lanes[j]), j))
-    by_lat_a = sorted(apts_ids, key=lambda j: (lateral(lanes[j]), j))
+    by_lat_u = sorted(range(n), key=lambda j: (lateral(lanes_u[j][0]), j))
+    by_lat_a = sorted(range(n), key=lambda j: (lateral(lanes_a[j][0]), j))
     starts = [
         list(zip(by_lat_u, by_lat_a, strict=True)),
         list(zip(by_lat_u, by_lat_a[::-1], strict=True)),
-        list(zip(far_first(units_ids), apts_ids, strict=True)),
-        list(zip(far_first(units_ids)[::-1], apts_ids, strict=True)),
     ]
 
-    def cost(pairing: list[tuple[int, int]]) -> int:
-        return _crossings([joined(ju, ja) for ju, ja in pairing], root)
+    def cost(pairing: list[tuple[int, int]]) -> tuple[int, float]:
+        lines = [joined(ju, ja) for ju, ja in pairing]
+        jogs = sum(abs(lateral(lanes_u[ju][0]) - lateral(lanes_a[ja][0])) for ju, ja in pairing)
+        return _crossings(lines, root), jogs
 
     best = min(starts, key=cost)
     best_cost = cost(best)
-    improved = best_cost > 0
+    improved = best_cost[0] > 0
     while improved:
         improved = False
         for i in range(n):
@@ -456,7 +486,7 @@ def _fr_lines(
     stub = p.num("ac_apt_stub_mm")
     out: list[Line3D] = []
     for ju, ja in best:
-        ap = items[ja - n][0]
+        ap = items[ja][0]
         xy = joined(ju, ja)
         ux, uy = xy[0]
         pts: list[Pt3] = [(ux, uy, z_conn)] + [(x, y, z_axis) for x, y in xy]
@@ -467,13 +497,25 @@ def _fr_lines(
             ax, ay = pl.entry[ap.idx][1]
             sgn = 1.0 if (ax - lx) * nx + (ay - ly) * ny >= 0 else -1.0
             end = (door.mid[0] + sgn * nx * stub, door.mid[1] + sgn * ny * stub)
+            if abs(end[0] - lx) > 1.0 and abs(end[1] - ly) > 1.0:
+                # отвод к вводу без косого отрезка: излом на оси, последний участок — по нормали
+                cx, cy = (end[0], ly) if abs(ny) >= abs(nx) else (lx, end[1])
+                pts.append((cx, cy, z_axis))
+                lx, ly = cx, cy
             if z_door < z_axis:
                 pts.append((lx, ly, z_door))
             pts.append((end[0], end[1], z_door))
             pl.res.nodes.append(
                 NodeMark("M-NODE", "ac_inlet", end, z_door, ap.idx, "cooling", label="ввод фреона")
             )
-        out.append(Line3D(FR, pts, ap.idx, "route"))
+        # Ø — только из проекта (cad_design.v1 cooling.pipes_mm): пара показана одной трубой по
+        # наибольшей (газовой) линии; нет данных — Ø по умолчанию слоя и замечание ac_size_unknown
+        pipes = pl.design.nums("cooling", "pipes_mm") if pl.design is not None else None
+        dn = round(max(pipes[0])) if pipes else None
+        out.append(Line3D(FR, pts, ap.idx, "route", dn_mm=dn))
+        if pipes:
+            pl.apt_info(ap)["ac_pipes"] = "+".join(f"{d:g}".replace(".", ",") for d in pipes[0])
+            pl.apt_info(ap)["ac_pipes_source"] = pipes[1]
         pl.res.nodes.append(
             NodeMark("M-NODE", "unit", (ux, uy), z_conn, ap.idx, "cooling", niche.label)
         )
@@ -721,11 +763,12 @@ def run(pl: Planner) -> None:
         fr_all += lines
         pl.res.lines += _drain(pl, g, nc, sorted(set(nodes)))
     if fr_all:
-        pl.issue(
-            "ac_size_unknown",
-            "фреон: Ø пары труб и размер короба в ПД (ИОС4.3) не заданы (выбор — на стадии РД "
-            "по длине трассы) — линии идут без диаметра",
-        )
+        if pl.design is None or pl.design.nums("cooling", "pipes_mm") is None:
+            pl.issue(
+                "ac_size_unknown",
+                "фреон: Ø пары труб в проектных данных (cooling.pipes_mm из ИОС4.3) не заданы — "
+                "линии идут с Ø по умолчанию слоя, вопрос к проекту",
+            )
         mop_m = _mop_length_mm(pl, fr_all) / 1000
         pl.issue(
             "ac_ei_box",

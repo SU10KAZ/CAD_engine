@@ -1,4 +1,4 @@
-"""Приборы отопления квартиры: отапливаемые комнаты и приборы на модулях остекления."""
+"""Приборы отопления квартиры: отапливаемые комнаты и приборы под окнами (ось и длина)."""
 
 from __future__ import annotations
 
@@ -34,8 +34,12 @@ class Device:
     xy: Pt
     node: int
     span_m: float  # длина остекления (или стены), приходящаяся на прибор
-    assumed: bool  # число приборов — по шагу модулей, а не по простенкам
+    assumed: bool  # окна не найдены: прибор по наружной стене, длина по нагрузке
     path_m: float | None = None  # по дереву лучей от коллектора
+    # ось прибора на линии приборов (мм плана; на скруглении фасада — дуга ломаной) и длина по
+    # ней; xy — узел подключения у середины прибора
+    axis: tuple[Pt, ...] = ()
+    length_mm: float | None = None
 
 
 @dataclass
@@ -89,7 +93,12 @@ def _owners(m: Model, labels: Labels, cid: int, params: Params) -> list[_Owner]:
 
 
 def place(
-    m: Model, labels: Labels, rg: RouteGrid, prof: facade.Profile, params: Params, ap: Apartment
+    m: Model,
+    labels: Labels,
+    rg: RouteGrid,
+    prof: facade.Profile,
+    params: Params,
+    ap: Apartment,
 ) -> tuple[list[HeatRoom], list[Issue]]:
     """Отапливаемые комнаты квартиры и их приборы (без лучей).
 
@@ -98,7 +107,6 @@ def place(
     """
     room_re = re.compile(params.text("room_id_regex"))
     radius = params.num("device_node_radius_mm")
-    module = params.num("glazing_module_mm")
     rooms: dict[str, HeatRoom] = {}
     issues: list[Issue] = []
     for rid in sorted(labels.expl):
@@ -158,7 +166,15 @@ def place(
             room.comp = cid
             xy = (float(rg.xy[node][0]), float(rg.xy[node][1]))
             room.devices.append(
-                Device(owner.room_id, xy, node, round(spot.span_mm / 1000, 2), spot.assumed)
+                Device(
+                    owner.room_id,
+                    xy,
+                    node,
+                    round(spot.span_mm / 1000, 2),
+                    spot.assumed,
+                    axis=spot.axis,
+                    length_mm=round(spot.length_mm) if spot.length_mm else None,
+                )
             )
             assumed += spot.assumed
         if assumed:
@@ -166,9 +182,8 @@ def place(
             issues.append(
                 Issue(
                     "glazing_modules_assumed",
-                    f"{ap.number}: {names} — модули остекления на наружной стене не определены "
-                    f"(нет простенков или остекления): приборов {assumed}, поставлены по шагу "
-                    f"{module:.0f} мм (стена {wall_m} м)",
+                    f"{ap.number}: {names} — остекление на наружной стене не найдено: приборов "
+                    f"{assumed} по стене (стена {wall_m} м) на её длину",
                     ap.number,
                 )
             )

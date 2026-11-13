@@ -70,15 +70,16 @@ def test_v2_fields_by_layer(params: Params) -> None:
     ]
     r = _build(params, lines, {1: {"number": "12"}})
     assert [(p.layer, p.kind) for p in r.polylines] == [(ln.layer, ln.kind) for ln in lines]
-    # воздуховод: сечение из size «ШxВ»; нет сечения — vent_duct_w_mm × vent_duct_h_mm
+    # воздуховод: сечение из size «ШxВ»; нет сечения — ширина по слою (v16: vent_duct_w_by_layer_mm,
+    # иначе vent_duct_w_mm) × vent_duct_h_mm
     assert _row(r, "M-OV-VZH", "route").shape == "rect"
     assert (_row(r, "M-OV-VZH", "route").w_mm, _row(r, "M-OV-VZH", "route").h_mm) == (300, 150)
     assert _row(r, "M-OV-VZH", "route").dn_mm is None
     mo = _row(r, "M-OV-MO", "route")
-    assert (mo.shape, mo.w_mm, mo.h_mm) == ("rect", 400, 200)
+    assert (mo.shape, mo.w_mm, mo.h_mm) == ("rect", 200, 200)
     assert (params.num("vent_duct_w_mm"), params.num("vent_duct_h_mm")) == (400, 200)
     riser = _row(r, "M-OV-VMOP", "riser")
-    assert (riser.shape, riser.w_mm, riser.h_mm) == ("rect", 400, 200)
+    assert (riser.shape, riser.w_mm, riser.h_mm) == ("rect", 200, 200)
     du = _row(r, "M-PD-DU", "route")
     assert (du.shape, du.w_mm, du.h_mm) == ("rect", 1000, 500)
     dp = _row(r, "M-PD-DP", "route")  # «ØD» — круглое сечение
@@ -121,14 +122,14 @@ def test_vent_leadin_from_riser_keeps_registry_section(params: Params) -> None:
     a, b, c = r.polylines
     assert (a.shape, a.dn_mm, a.w_mm, a.h_mm) == ("rect", None, 300, 150)
     assert (b.shape, b.dn_mm, b.w_mm, b.h_mm) == ("round", 160, None, None)
-    assert (c.shape, c.w_mm, c.h_mm) == ("rect", 400, 200)  # нет сечения — по умолчанию
+    assert (c.shape, c.w_mm, c.h_mm) == ("rect", 200, 200)  # нет сечения — по слою (v16)
 
 
 def test_vent_corridor_trunk_is_rect_default(params: Params) -> None:
     pts = [(0.0, 0.0, 2800.0), (1000.0, 0.0, 2800.0)]
     r = _build(params, [Line3D("M-OV-VZH", pts, None, "route", net="A")])
     p = r.polylines[0]
-    assert (p.shape, p.dn_mm, p.w_mm, p.h_mm) == ("rect", None, 400, 200)
+    assert (p.shape, p.dn_mm, p.w_mm, p.h_mm) == ("rect", None, 300, 200)  # VZH по слою (v16)
 
 
 def test_insulation_by_layer(params: Params) -> None:

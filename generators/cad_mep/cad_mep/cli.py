@@ -51,6 +51,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--approval-id", default=None)
     p.add_argument("--risers", type=Path, default=None, help="реестр стояков cad_risers.v1")
+    p.add_argument(
+        "--design", type=Path, default=None, help="проектные данные для подбора Ø, cad_design.v1"
+    )
     return p
 
 
@@ -71,6 +74,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         clear_height_mm=ns.clear_height_mm,
         approval_id=ns.approval_id,
         risers=ns.risers,
+        design=ns.design,
     )
     started = time.monotonic()
     try:

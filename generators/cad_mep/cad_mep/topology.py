@@ -146,6 +146,15 @@ def route_topology(res: Result, params: Params, shift: tuple[float, float] = (0.
         terminals = [
             n.xy for n in res.nodes if n.system == system or system in n.systems
         ] + risers.get(layer, [])
+        # гребёнка коллектора (v16): выходы вдоль корпуса — тоже подключение к узлу
+        for n in res.nodes:
+            if len(n.axis) >= 2 and n.kind in ("collector", "cabinet") and n.system == system:
+                body = LineString(n.axis)
+                k = max(1, math.ceil(body.length / tol))
+                terminals += [
+                    (float(q.x), float(q.y))
+                    for q in (body.interpolate(i / k, normalized=True) for i in range(k + 1))
+                ]
         free = _free_ends(mine, terminals, tol, radius)
         # тупик ветки АУП — законный конец, не висячий
         branch, dangling = (free, []) if layer == "M-PT-AUP" else ([], free)

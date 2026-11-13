@@ -8,6 +8,7 @@ mop_sink, узлы учёта, коллекторы, клапаны) прибо�
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 from shapely.geometry import LineString, Point
@@ -134,6 +135,9 @@ def build_terminals(
                 )
             )
             continue
+        if sub in ("convector", "convector_floor") and len(node.axis) >= 2 and node.length_mm:
+            out.append(_convector(node, body, shift, round(z), layer, apt))
+            continue
         out.append(
             Element(
                 TERMINAL,
@@ -148,3 +152,42 @@ def build_terminals(
             )
         )
     return out
+
+
+def _convector(
+    node: NodeMark,
+    body: dict[str, float],
+    shift: tuple[float, float],
+    z: int,
+    layer: str,
+    apt: str | None,
+) -> Element:
+    """Прибор отопления по оси (v16): центр — середина оси, длина — по оси, вдоль окна.
+
+    Корпус в контракте — коробка по осям вида (w вдоль X, length вдоль Y): длина прибора идёт в
+    w или length по преобладающему направлению оси, глубина корпуса — в другое. axis — единичный
+    горизонтальный вектор вдоль прибора ×1000.
+    """
+    line = LineString(node.axis)
+    mid = line.interpolate(0.5, normalized=True)
+    (ax, ay), (bx, by) = node.axis[0], node.axis[-1]
+    dx, dy = bx - ax, by - ay
+    norm = math.hypot(dx, dy) or 1.0
+    if abs(dx) < abs(dy) or (abs(dx) == abs(dy) and dy < 0):
+        dx, dy = (dx, dy) if dy > 0 else (-dx, -dy)
+    elif dx < 0:
+        dx, dy = -dx, -dy
+    length = round(node.length_mm or line.length)
+    depth = round(body["w"])
+    along_x = abs(dx) >= abs(dy)
+    return Element(
+        TERMINAL,
+        "convector",
+        layer,
+        (round(mid.x + shift[0]), round(mid.y + shift[1]), z),
+        (round(dx / norm * 1000), round(dy / norm * 1000), 0),
+        w_mm=length if along_x else depth,
+        h_mm=round(body["h"]),
+        length_mm=depth if along_x else length,
+        apt=apt,
+    )

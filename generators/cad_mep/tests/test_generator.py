@@ -351,7 +351,7 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
     assert candidate["schema"] == "quantor.cad_mep.candidate.v1"
     prov = candidate["provenance"]
     assert isinstance(prov, dict)
-    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v15"
+    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v16"
     assert prov["pdf_sha256"] == _sha(inputs["pdf"])
     assert prov["view_dxf_sha256"] == _sha(inputs["dxf"])
     params = load_params(None)
@@ -626,13 +626,6 @@ def test_params_file_is_complete() -> None:
 # ---------- приборы по модулям остекления, комнаты без марок, лучи-деревья, АУП (cad_mep.v3)
 
 
-def _local(d: dict[str, object]) -> tuple[float, float]:
-    """Координаты прибора в мм здания (без сдвига DXF)."""
-    xy = d["device_dxf_mm"]
-    assert isinstance(xy, list)
-    return (float(xy[0]) - synth.SHIFT[0], float(xy[1]) - synth.SHIFT[1])
-
-
 def _apartments(data: dict[str, object]) -> dict[str, dict[str, object]]:
     apts = data["apartments"]
     assert isinstance(apts, list)
@@ -679,8 +672,17 @@ def _no_loops(dxf: Path) -> None:
         assert sum(face.area for face in polygonize(unary_union(lines))) < 100.0, layer
 
 
+def _axis_mid(d: dict[str, object]) -> tuple[float, float]:
+    """Середина оси прибора в мм здания (device_dxf_mm — узел подключения)."""
+    axis = d["axis_dxf_mm"]
+    assert isinstance(axis, list) and len(axis) >= 2
+    (x0, y0), (x1, y1) = axis[0], axis[-1]
+    return ((x0 + x1) / 2 - synth.SHIFT[0], (y0 + y1) / 2 - synth.SHIFT[1])
+
+
 def test_device_on_every_glazing_module(candidate: dict[str, object], run_a: Path) -> None:
-    """Фасад с простенками через 3 м: на каждом участке остекления — один прибор в середине."""
+    """Фасад с простенками через 3 м: на каждом участке остекления — один прибор по центру окна,
+    вдоль окна, длиной проём − 50 мм вниз до 100 мм (v16)."""
     spans = synth.glazing_spans()
     seen: Counter[tuple[bool, int]] = Counter()
     for number, a in _apartments(candidate).items():
@@ -692,7 +694,10 @@ def test_device_on_every_glazing_module(candidate: dict[str, object], run_a: Pat
         ]
         assert all(r["status"] == "ok" and r["placed_by"] == "label" for r in heat["rooms"])
         for d in heat["devices"]:
-            x, y = _local(d)
+            x, y = _axis_mid(d)
+            axis = d["axis_dxf_mm"]
+            assert isinstance(axis, list)
+            assert abs(axis[0][1] - axis[-1][1]) < 1  # ось вдоль продольного фасада
             north = y > synth.H / 2
             k = next(i for i, (a0, a1) in enumerate(spans) if a0 < x < a1)  # не у простенка
             seen[(north, k)] += 1
@@ -703,18 +708,22 @@ def test_device_on_every_glazing_module(candidate: dict[str, object], run_a: Pat
             # кухня юго-западной квартиры: модуль укорочен коробом стояка, прибор сдвинут
             if not (number == "Кв 1011" and k == 3):
                 assert x == pytest.approx(sum(spans[k]) / 2, abs=100), (number, k)
+                span = spans[k][1] - spans[k][0]
+                assert d["length_mm"] == pytest.approx((span - 50) // 100 * 100, abs=100)
     assert seen == Counter({(north, k): 1 for north in (False, True) for k in range(len(spans))})
     _no_loops(run_a / "mep_routes.dxf")
 
 
 def test_solid_facade_assumes_module_pitch(tmp_path: Path) -> None:
-    """Остекление не найдено (сплошная стена): приборы по шагу модулей и замечание."""
+    """Остекление не найдено (сплошная стена): v16 — один прибор по стене на её длину."""
     data = _variant(tmp_path, synth.build_floor(glazing=False))
     assert set(_issue_codes(data)) == {"glazing_modules_assumed"}
     assert len(_issue_codes(data)) == 8  # спальня и кухня каждой из четырёх квартир
     for a in _apartments(data).values():
-        assert _heat_counts(a) == (2, 2, 4)  # стена 4,8–5,9 м при шаге 3,3 м — по два прибора
+        assert _heat_counts(a) == (2, 2, 2)  # по одному прибору на комнату
         assert all(d["modules_assumed"] for d in _heat(a)["devices"])
+        lengths = [d["length_mm"] for d in _heat(a)["devices"]]
+        assert all(isinstance(v, int) and 600 <= v <= 6000 for v in lengths)
     checks = data["checks"]
     assert isinstance(checks, dict)
     assert checks["each_apt_has_heat_and_water"]["passed"]
@@ -986,7 +995,7 @@ def test_registry_with_all_new_systems_end_to_end(tmp_path: Path) -> None:
     assert data["risers_registry"]["risers"][2]["section_mm"] == [600, 400]
     assert data["risers_registry"]["risers"][2]["ei"] == "EI 150"
     assert {"M-OV-VZH", "M-PD-DU", "M-KV-DR"} <= set(data["routes"]["by_layer"])
-    assert data["provenance"]["generator_version"] == "cad_mep.v15"
+    assert data["provenance"]["generator_version"] == "cad_mep.v16"
     preview = json.loads((out / "preview.json").read_text(encoding="utf-8"))
     assert {"M-NODE", "M-RISER"} <= set(preview["layers"])  # вертикали стояков в плане — точки
     assert {r["layer"] for r in _routes3d(out)["polylines"]} >= {"M-PD-DU", "M-KV-DR", "M-OV-TR"}

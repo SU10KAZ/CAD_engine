@@ -40,6 +40,9 @@ SAN_ACI = 14
 WALL_LAYER = "A-WALL"
 WALL_PDF_LAYER = "A-WALL-PDF"
 ANNO_LAYER = "M-ANNO"
+# контур прибора отопления в плане (v16): прямоугольник по оси прибора, ширина — корпус
+DEVICE_LAYER = "M-OV-DEV"
+DEVICE_ACI = 6
 
 SYSTEM_OF_LAYER: dict[str, str] = {k: v[0] for k, v in ROUTE_LAYERS.items()}
 SYSTEMS = ("heating", "fire", "water", "sewer", "vent", "smoke", "storm", "drain", "cooling")

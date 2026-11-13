@@ -37,6 +37,12 @@ class Routes3d:
     elements: list[Element] = field(default_factory=list)
 
 
+def default_duct_w(layer: str, params: Params) -> int:
+    """Ширина короба без сечения в реестре: vent_duct_w_by_layer_mm по слою или vent_duct_w_mm."""
+    by_layer = params.num_map("vent_duct_w_by_layer_mm")
+    return round(by_layer.get(layer, params.num("vent_duct_w_mm")))
+
+
 def parse_size(size: str | None) -> tuple[str, int, int | None] | None:
     """Сечение движка: «ШxВ» -> ("rect", ширина, высота), «ØD» -> ("round", D, None); иначе None."""
     if size is None:
@@ -90,7 +96,7 @@ def _section(ln: Line3D, params: Params) -> tuple[str, int | None, int | None, i
         return "round", parsed[1], None, None, source
     if parsed is not None and parsed[2] is not None:
         return "rect", None, parsed[1], parsed[2], source
-    return "rect", None, params.count("vent_duct_w_mm"), params.count("vent_duct_h_mm"), "rule"
+    return "rect", None, default_duct_w(ln.layer, params), params.count("vent_duct_h_mm"), "rule"
 
 
 def _insulation(ln: Line3D, params: Params) -> int:

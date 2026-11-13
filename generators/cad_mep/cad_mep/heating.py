@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -43,6 +44,7 @@ def _corridor(pl: Planner, root: Root) -> dict[int, Feed]:
     for lay in LAYERS:
         pl.riser(sh, lay)
         pl.leadin(sh, lay, pl.z_heat, n0)
+    cabinet_at = len(res.nodes)
     res.nodes.append(NodeMark("M-NODE", "cabinet", pl.node_xy(n0), pl.z_heat, None, "heating"))
     order = sorted(paths)
     cut: list[list[int]] = []
@@ -58,7 +60,11 @@ def _corridor(pl: Planner, root: Root) -> dict[int, Feed]:
         [2] * len(cut),
         p.num("bundle_corridor_step_mm"),
         p.num("topo_terminal_radius_mm") - 5,
+        manifold=True,
     )
+    if layout.header is not None:  # этажный узел — гребёнка поперёк выхода подводок
+        cab = res.nodes[cabinet_at]
+        cab.axis, cab.length_mm = layout.header, math.dist(*layout.header)
     root_xy = pl.node_xy(n0)
     feeds: dict[int, Feed] = {}
     for i, a in enumerate(order):
@@ -98,12 +104,16 @@ def route(pl: Planner) -> None:
             f"справка: отопление идёт от этажного шкафа у шахты ВК, шахты ОВ в МОП ({ids}) "
             "трассами не используются (heating_source = floor_cabinet)",
         )
+    unsized: dict[str, list[str]] = {}
     for ap in m.apts.values():
         rooms = placed[ap.idx]
         info = pl.apt_info(ap)
         if ap.idx in pl.coll:
             info["collector_room"] = pl.coll_room.get(ap.idx)
             beams.apartment(pl, ap, rooms, feeds.get(ap.idx))
+            why = info.get("heat_feed_unsized")
+            if isinstance(why, str):
+                unsized.setdefault(why, []).append(ap.number)
         for room in rooms:
             if room.devices:
                 continue
@@ -127,3 +137,16 @@ def route(pl: Planner) -> None:
                 f"прибора: {why}",
                 ap,
             )
+    if pl.design is None:
+        if unsized:  # подбор по проекту не запрашивался: справка в notes, не замечание
+            m.notes.append(
+                "Ø подводок отопления — по умолчанию слоя: проектные данные (--design, "
+                "cad_design.v1) не заданы, подбор по ИОС4.1 и СП 60 прил. И не выполнялся"
+            )
+        return
+    for why, numbers in sorted(unsized.items()):
+        pl.issue(
+            "heat_feed_size_unknown",
+            f"Ø подводки отопления не подобран ({', '.join(sorted(numbers))}): {why} — Ø по "
+            "умолчанию слоя; нужны данные ИОС4.1 (нагрузки, график, ряд труб, шум)",
+        )
