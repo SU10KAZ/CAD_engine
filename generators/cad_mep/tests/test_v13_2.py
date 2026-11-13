@@ -268,11 +268,22 @@ def test_aup_no_ends_no_sprinklers(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert not [n for n in b.res.nodes if n.kind in ("sprinkler", "spzh_valve")]
 
 
-def test_aup_skips_lift_hall_and_fire_safe_zone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """ПБ1 п. 11.5.3: лифтовые холлы и ПБЗ без АУП — оросители только в коридоре и тамбуре."""
-    b = _aup_build(tmp_path, monkeypatch)
+def test_aup_skips_excluded_rooms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ПБ1 п. 11.5.3: без АУП лифтовые холлы, ПБЗ, тамбуры, лестничные клетки, санузлы."""
+    excluded = (
+        "Лифтовой холл",
+        "Лифтовый холл (ПБЗ)",
+        "Пожаробезопасная зона",
+        "Зона ПБЗ",
+        "Тамбур",
+        "Тамбур-шлюз",
+        "Лестничная клетка Н2",
+        "Санузел",
+        "С/У",
+    )
+    # все слова исключений добавлены и в защищаемые: исключение главнее
+    wide = ["коридор", "лифтов", "пожаробезопас", "пбз", "тамбур", "лестничн", "санузел", "с/у"]
+    b = _aup_build(tmp_path, monkeypatch, aup_room_words=wide)
     pl = b.pl
     hall_id = next(k for k, r in pl.expl.items() if r.name == "Лифтовой холл")
     hall = pl.expl[hall_id]
@@ -282,19 +293,16 @@ def test_aup_skips_lift_hall_and_fire_safe_zone(
         return [n for r in aup.regions(pl.rg, pl.m, expl, pl.p) for n in r.names]
 
     assert "Коридор" in names("Лифтовой холл")
-    assert "Тамбур" in names("Тамбур")
-    for name in ("Лифтовой холл", "Лифтовый холл (ПБЗ)", "Пожаробезопасная зона", "Зона ПБЗ"):
+    for name in excluded:
         assert name not in names(name)
-    # лифтовой холл за стеной x < HALL_X: оросителей там нет, в покрытии АУП — только коридор
+    # по умолчанию: оросителей только в коридоре, лифтовой холл за стеной x < HALL_X пуст
+    default = _aup_build(tmp_path / "default", monkeypatch)
+    assert _aup_names(default) == ["Коридор"]
+    assert all(n.xy[0] > synth.HALL_X for n in default.res.nodes if n.kind == "sprinkler")
     assert _aup_names(b) == ["Коридор"]
-    assert all(n.xy[0] > synth.HALL_X for n in b.res.nodes if n.kind == "sprinkler")
-    # исключение главнее: холл в списке защищаемых, но в списке исключений — не защищается
-    words = ["коридор", "тамбур", "лифтов"]
-    both = _aup_build(tmp_path / "both", monkeypatch, aup_room_words=words)
-    assert _aup_names(both) == ["Коридор"]
     # без исключений холл защищается (дело именно в параметре)
     raw = _aup_build(
-        tmp_path / "raw", monkeypatch, aup_room_words=words, aup_exclude_room_words=[]
+        tmp_path / "raw", monkeypatch, aup_room_words=wide, aup_exclude_room_words=[]
     )
     assert _aup_names(raw) == ["Коридор", "Лифтовой холл"]
 
