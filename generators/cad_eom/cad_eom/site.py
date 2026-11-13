@@ -143,15 +143,16 @@ class Site:
     def comp_name(self, comp: int) -> str:
         return ", ".join(r.name or r.room_id for r in self.rooms_of(comp))
 
-    def mop_class(self, comp: int) -> str | None:
-        """corridor | stair | airlock — по названию экспликации; иначе None."""
+    def mop_classes(self, comp: int) -> set[str]:
+        """corridor | stair | airlock по названиям экспликации (у слитого помещения — несколько)."""
         names = [r.name for r in self.rooms_of(comp) if r.name]
         p = self.p
+        out: set[str] = set()
         for cls, key in (
             ("stair", "mop_stair_words"),
             ("airlock", "mop_airlock_words"),
             ("corridor", "mop_corridor_words"),
         ):
             if any(has_word(n, p.texts(key)) for n in names):
-                return cls
-        return None
+                out.add(cls)
+        return out

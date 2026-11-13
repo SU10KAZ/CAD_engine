@@ -300,9 +300,7 @@ class Eo:
                 num,
             )
         )
-        res.lines.append(
-            Line(SYS_LT, p.text("lt_cable"), num, rise if lit else 0.0, line, drop)
-        )
+        res.lines.append(Line(SYS_LT, p.text("lt_cable"), num, rise if lit else 0.0, line, drop))
         boxes = junctions(rg, lt_paths, root, [n for n, _ in lights], p.num("jbox_merge_mm"))
         for b in boxes:
             res.elems.append(
@@ -466,12 +464,17 @@ class Eo:
         s, p, res = self.s, self.s.p, self.res
         lights: list[tuple[int, int]] = []  # (узел, помещение)
         for cid in sorted(c.id for c in s.m.comps.values() if c.kind == "mop"):
-            cls = s.mop_class(cid)
-            nodes = self._mop_light_nodes(cid) if cls == "corridor" else []
+            cls = s.mop_classes(cid)
+            nodes = self._mop_light_nodes(cid) if "corridor" in cls else []
             lights += [(n, cid) for n in nodes]
             self.mop_rooms.append(
-                {"comp": cid, "name": s.comp_name(cid), "class": cls,
-                 "area_m2": round(s.m.comps[cid].area_m2, 2), "lights": len(nodes)}
+                {
+                    "comp": cid,
+                    "name": s.comp_name(cid),
+                    "classes": sorted(cls),
+                    "area_m2": round(s.m.comps[cid].area_m2, 2),
+                    "lights": len(nodes),
+                }
             )
         self._exit_signs()
         if not lights:
@@ -627,15 +630,10 @@ class Eo:
             ca, cb = s.m.comps.get(lk.a), s.m.comps.get(lk.b)
             if ca is None or cb is None or ca.kind != "mop" or cb.kind != "mop":
                 continue
-            ka, kb = s.mop_class(lk.a), s.mop_class(lk.b)
-            pair = {ka, kb}
-            inner: int | None = None
-            if "corridor" in pair and pair & {"stair", "airlock"}:
-                inner = lk.a if ka == "corridor" else lk.b
-            elif pair == {"airlock", "stair"}:
-                inner = lk.a if ka == "airlock" else lk.b
-            if inner is None:
+            ra, rb = _exit_rank(s.mop_classes(lk.a)), _exit_rank(s.mop_classes(lk.b))
+            if ra is None or rb is None or ra == rb or max(ra, rb) < 1:
                 continue
+            inner = lk.a if ra < rb else lk.b  # указатель — со стороны, откуда выходят
             d = lk.door
             nrm = d.normal()
             if geo.comp_at(s.m, geo.add(d.mid, nrm, 600.0)) != inner:
@@ -681,6 +679,18 @@ class Eo:
                 )
             )
             res.carriers.append(Carrier(SYS_RISER, NAME_RISER, None, s.z.floor_height))
+
+
+def _exit_rank(cls: set[str]) -> int | None:
+    """Путь эвакуации: коридор/холл (0) -> тамбур (1) -> лестница (2); указатель «Выход» — над
+    дверью к помещению с большим рангом, на стороне меньшего."""
+    if "stair" in cls:
+        return 2
+    if "airlock" in cls:
+        return 1
+    if "corridor" in cls:
+        return 0
+    return None
 
 
 def _bbox_dist(b: tuple[float, float, float, float], q: Pt) -> float:

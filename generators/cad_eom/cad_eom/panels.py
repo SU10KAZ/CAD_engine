@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from shapely.geometry import Point
+from shapely.geometry import LineString, Point
 
 from cad_eom import geo
 from cad_eom.model import FloorPanel, Pt, Result
@@ -294,13 +294,19 @@ def shell_panel(s: Site, e: Entry, res: Result) -> ShellPanel | None:
             node = rg.node(*geo.add(face, e.n_apt, 40.0), r_mm=150.0, comp=e.apt_comp)
             if node is not None:
                 return ShellPanel(face, e.n_apt, node, e.apt_comp, how)
-    # ближайшая ровная стена квартиры у двери, не ближе 400 мм к проёму
+    # ближайшая ровная стена квартиры у двери, не ближе panel_shell_door_clear_mm к проёму
     reach = p.num("panel_shell_max_from_door_mm")
-    seg_a, seg_b = e.door.a, e.door.b
-    best: tuple[float, Pt, Pt, int] | None = None
+    clear = p.num("panel_shell_door_clear_mm")
+    opening = LineString([e.door.a, e.door.b])
+    cands: list[tuple[float, Pt, Pt, int]] = []
     for comp in e.apt.comps:
-        c = m.comps[comp]
-        if geo.dist(c.centroid, e.mid) > reach + 6000:
+        x0, y0, x1, y1 = m.comps[comp].bbox
+        if (
+            math.hypot(
+                max(x0 - e.mid[0], 0.0, e.mid[0] - x1), max(y0 - e.mid[1], 0.0, e.mid[1] - y1)
+            )
+            > reach
+        ):
             continue
         for ang in range(0, 360, 10):
             for r in range(300, int(reach) + 1, 150):
@@ -312,14 +318,11 @@ def shell_panel(s: Site, e: Entry, res: Result) -> ShellPanel | None:
                     continue
                 face, nrm = hit
                 dd = geo.dist(face, e.mid)
-                if dd > reach or min(geo.dist(face, seg_a), geo.dist(face, seg_b)) < 400:
+                if dd > reach or opening.distance(Point(face)) < clear:
                     continue
-                if not geo.flat_face(m, comp, face, nrm, w / 2, p.num("wall_flat_tol_mm")):
-                    continue
-                if best is None or dd < best[0] - 1e-6:
-                    best = (dd, face, nrm, comp)
-    if best is not None:
-        _d, face, nrm, comp = best
+                if geo.flat_face(m, comp, face, nrm, w / 2, p.num("wall_flat_tol_mm")):
+                    cands.append((round(dd, 1), face, nrm, comp))
+    for _d, face, nrm, comp in sorted(cands, key=lambda t: (t[0], t[1])):
         node = rg.node(*geo.add(face, nrm, 40.0), r_mm=150.0, comp=comp)
         if node is not None:
             return ShellPanel(face, nrm, node, comp, "ближайшая стена у входной двери")

@@ -231,6 +231,8 @@ class Ss:
         names = ("optical", "radio")
         for key, f in zip(names, spots, strict=False):
             out[key] = (f, sp.normal, sp.comp)
+        if len(spots) == 1:  # место у щита одно: радиорозетка под оптической (другая высота)
+            out["radio"] = (spots[0], sp.normal, sp.comp)
         for key in names:
             if key not in out:  # стены рядом нет: на месте щита (замечание)
                 out[key] = (sp.face, sp.normal, sp.comp)
@@ -334,7 +336,7 @@ class Ss:
     def _speaker(self) -> None:
         s, p, res = self.s, self.s.p, self.res
         cors = [
-            c for c in s.m.comps.values() if c.kind == "mop" and s.mop_class(c.id) == "corridor"
+            c for c in s.m.comps.values() if c.kind == "mop" and "corridor" in s.mop_classes(c.id)
         ]
         if not cors:
             cors = [c for c in s.m.comps.values() if c.kind == "mop"]

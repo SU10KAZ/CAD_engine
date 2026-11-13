@@ -171,7 +171,7 @@ def generate(args: Args) -> JsonObj:
         "per_apartment_plausibility": checks.plausibility(per, p),
         "mop_lighting": {
             "passed": all(
-                int(str(r["lights"])) > 0 for r in eo.mop_rooms if r["class"] == "corridor"
+                int(str(r["lights"])) > 0 for r in eo.mop_rooms if "corridor" in str(r["classes"])
             ),
             "rooms": eo.mop_rooms,
         },
@@ -190,6 +190,16 @@ def generate(args: Args) -> JsonObj:
     dxf_path = folder / "eom_routes.dxf"
     dxf_info = output.write_dxf(dxf_path, res, shift, lv.floor_mm)
     chk["dxf"] = dxf_info
+    dxf_sha = sha256_file(dxf_path)
+    preview_raw = json.loads(args.preview.read_text(encoding="utf-8"))
+    preview = output.build_preview(
+        res,
+        shift,
+        preview_raw.get("bbox") if isinstance(preview_raw, dict) else None,
+        f"views/{args.view_folder}/eom_routes.dxf",
+        dxf_sha,
+    )
+    output.dump_compact(folder / "eom_preview.json", preview)
     prov: JsonObj = {
         "generator_version": GENERATOR_VERSION,
         "pdf_sha256": sha256_file(args.pdf),
@@ -200,7 +210,7 @@ def generate(args: Args) -> JsonObj:
         "view_folder": args.view_folder,
         "approval_id": args.approval_id,
         "mep_routes3d_sha256": sha256_file(args.mep_routes3d) if args.mep_routes3d else None,
-        "eom_routes_dxf_sha256": sha256_file(dxf_path),
+        "eom_routes_dxf_sha256": dxf_sha,
         "params": p.dump(),
     }
     cand: JsonObj = {

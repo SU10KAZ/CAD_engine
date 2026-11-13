@@ -12,10 +12,13 @@ from pathlib import Path
 from ezdxf._options import options
 from ezdxf.filemanagement import new
 
-from cad_eom.model import LAYERS, Elem, Poly, Pt, Result
+from cad_eom.model import EO_LAYERS, LAYERS, Elem, Poly, Pt, Result
 
 ROUTES3D_SCHEMA = "cad_eom_routes3d.v1"
 CANDIDATE_SCHEMA = "quantor.cad_eom.candidate.v1"
+PREVIEW_SCHEMA = "quantor.cad_engine.preview.v1"
+PREVIEW_MARK_MM = 75.0  # полудиагональ ромба точечного прибора (~150 мм)
+WIDE = ("panel_floor", "panel_shell", "ss_floor_cabinet")  # щиты и шкафы: прямоугольник на стене
 FRAME = "view_dxf_mm"
 DXF_UNITS_MM = 4
 
@@ -123,5 +126,79 @@ def write_dxf(path: Path, res: Result, shift: Pt, floor_mm: float) -> dict[str, 
     return {"polylines": n_lines, "elements": len(res.elems)}
 
 
+def _ring(e: Elem, shift: Pt) -> list[tuple[float, float]]:
+    """Контур прибора в плане (мм DXF вида): щит и шкаф — прямоугольник ширины w на стене
+    глубиной d в помещение; гильза в стене — прямоугольник длина × Ø; прочее — ромб ~150 мм."""
+    x, y = e.pos[0] + shift[0], e.pos[1] + shift[1]
+    ax, ay, az = e.axis
+    if e.subtype in WIDE and abs(az) < 0.5:
+        tx, ty = -ay, ax
+        hw = e.w_mm / 2
+        return [
+            (x - tx * hw, y - ty * hw),
+            (x + tx * hw, y + ty * hw),
+            (x + tx * hw + ax * e.d_mm, y + ty * hw + ay * e.d_mm),
+            (x - tx * hw + ax * e.d_mm, y - ty * hw + ay * e.d_mm),
+        ]
+    if e.type == "sleeve" and abs(az) < 0.5:
+        hl, hr = (e.length_mm or e.d_mm) / 2, (e.outer_d_mm or e.w_mm) / 2
+        tx, ty = -ay, ax
+        return [
+            (x - ax * hl - tx * hr, y - ay * hl - ty * hr),
+            (x + ax * hl - tx * hr, y + ay * hl - ty * hr),
+            (x + ax * hl + tx * hr, y + ay * hl + ty * hr),
+            (x - ax * hl + tx * hr, y - ay * hl + ty * hr),
+        ]
+    d = PREVIEW_MARK_MM
+    return [(x, y - d), (x + d, y), (x, y + d), (x - d, y)]
+
+
+def build_preview(res: Result, shift: Pt, bbox: object, dxf_rel: str, dxf_sha256: str) -> JsonObj:
+    """eom_preview.json в формате превью механики (quantor.cad_engine.preview.v1): линии — открытые
+    пути слоёв сетей, стояки (вертикали) — квадрат 100 мм на слое стояка, приборы и щиты —
+    замкнутые контуры на E-EO-DEV / E-SS-DEV."""
+    paths: list[tuple[str, bool, list[float]]] = []
+    for q in res.polys:
+        flat: list[float] = []
+        last: tuple[float, float] | None = None
+        for x, y, _z in q.pts:
+            pt = (round(x + shift[0], 2), round(y + shift[1], 2))
+            if pt != last:
+                flat += [pt[0], pt[1]]
+                last = pt
+        if len(flat) >= 4:
+            paths.append((q.layer, False, flat))
+        elif q.layer.endswith("RISER") and last is not None:
+            x, y = last
+            sq = [(x - 50, y - 50), (x + 50, y - 50), (x + 50, y + 50), (x - 50, y + 50)]
+            paths.append((q.layer, True, [round(v, 2) for p in sq for v in p]))
+    for e in res.elems:
+        layer = "E-EO-DEV" if e.layer in EO_LAYERS else "E-SS-DEV"
+        paths.append((layer, True, [round(v, 2) for p in _ring(e, shift) for v in p]))
+    used = [name for name in LAYERS if any(p[0] == name for p in paths)]
+    index = {name: i for i, name in enumerate(used)}
+    return {
+        "bbox": bbox,
+        "dxf": dxf_rel,
+        "dxf_sha256": dxf_sha256,
+        "flatten_mm": 0,
+        "layers": used,
+        "paths": [
+            {"layer": index[lay], "closed": closed, "fill": False, "points": pts}
+            for lay, closed, pts in paths
+        ],
+        "points": sum(len(p[2]) // 2 for p in paths),
+        "schema": PREVIEW_SCHEMA,
+        "skipped": {},
+        "truncated": False,
+        "units": "mm",
+    }
+
+
 def dump(path: Path, data: object) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def dump_compact(path: Path, data: object) -> None:
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    path.write_text(text + "\n", encoding="utf-8")

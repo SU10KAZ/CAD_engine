@@ -155,6 +155,12 @@
   "source": "assumed",
   "note": "ЩМк не дальше 1,5 м от входной двери (профиль ЭОМ place.panel_apt.max_from_door_mm)"
  },
+ "panel_shell_door_clear_mm": {
+  "value": 400,
+  "unit": "мм",
+  "source": "algorithm",
+  "note": "запасной вариант места ЩМк: лицевая грань не ближе этого к проёму входной двери"
+ },
  "wall_flat_tol_mm": {
   "value": 40,
   "unit": "мм",
