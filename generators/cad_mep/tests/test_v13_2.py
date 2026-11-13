@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from typing import cast
 import numpy as np
 import pytest
 
-from cad_mep import aircond, checks, fire, fixtures, heatsrc, pipeline, riserplan_air
+from cad_mep import aircond, aup, checks, fire, fixtures, heatsrc, pipeline, riserplan_air
 from cad_mep.issues import Issue
 from cad_mep.params import DEFAULT_PARAMS_PATH, load_params
 from cad_mep.result import Line3D, Result
@@ -265,6 +266,44 @@ def test_aup_dn_table() -> None:
 def test_aup_no_ends_no_sprinklers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     b = _aup_build(tmp_path, monkeypatch, aup_end_clearance_mm=5000)
     assert not [n for n in b.res.nodes if n.kind in ("sprinkler", "spzh_valve")]
+
+
+def test_aup_skips_lift_hall_and_fire_safe_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ПБ1 п. 11.5.3: лифтовые холлы и ПБЗ без АУП — оросители только в коридоре и тамбуре."""
+    b = _aup_build(tmp_path, monkeypatch)
+    pl = b.pl
+    hall_id = next(k for k, r in pl.expl.items() if r.name == "Лифтовой холл")
+    hall = pl.expl[hall_id]
+
+    def names(room_name: str) -> list[str]:
+        expl = {**pl.expl, hall_id: replace(hall, name=room_name)}
+        return [n for r in aup.regions(pl.rg, pl.m, expl, pl.p) for n in r.names]
+
+    assert "Коридор" in names("Лифтовой холл")
+    assert "Тамбур" in names("Тамбур")
+    for name in ("Лифтовой холл", "Лифтовый холл (ПБЗ)", "Пожаробезопасная зона", "Зона ПБЗ"):
+        assert name not in names(name)
+    # лифтовой холл за стеной x < HALL_X: оросителей там нет, в покрытии АУП — только коридор
+    assert _aup_names(b) == ["Коридор"]
+    assert all(n.xy[0] > synth.HALL_X for n in b.res.nodes if n.kind == "sprinkler")
+    # исключение главнее: холл в списке защищаемых, но в списке исключений — не защищается
+    words = ["коридор", "тамбур", "лифтов"]
+    both = _aup_build(tmp_path / "both", monkeypatch, aup_room_words=words)
+    assert _aup_names(both) == ["Коридор"]
+    # без исключений холл защищается (дело именно в параметре)
+    raw = _aup_build(
+        tmp_path / "raw", monkeypatch, aup_room_words=words, aup_exclude_room_words=[]
+    )
+    assert _aup_names(raw) == ["Коридор", "Лифтовой холл"]
+
+
+def _aup_names(b: Built) -> list[str]:
+    routes = b.cand["routes"]
+    assert isinstance(routes, dict) and isinstance(routes["fire"], dict)
+    rows = cast(list[JsonObj], routes["fire"]["aup_coverage"])
+    return sorted(str(n) for r in rows for n in cast(list[object], r["names"]))
 
 
 # ---------- A8. арматура вытяжки: дроссель-клапан у коллектора, КПР над входом в квартиру
