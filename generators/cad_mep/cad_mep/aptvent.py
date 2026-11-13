@@ -433,9 +433,9 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
         }
         conflict.setdefault(ai, set()).add(slot.entry.mark)
         if system == "VZH":  # КПР над входом в каждую обслуживаемую квартиру (ИОС4.2:532)
-            door = ap.entry_door
-            if door is not None:
-                pl.res.nodes.append(NodeMark("M-NODE", "kpr", door.mid, z, ai, "vent"))
+            entry_door = ap.entry_door
+            if entry_door is not None:
+                pl.res.nodes.append(NodeMark("M-NODE", "kpr", entry_door.mid, z, ai, "vent"))
     if system == "VZH" and len(slots) > 1 and allowed is None:
         rows = ", ".join(
             f"{pl.m.apts[a].number} → {pick[a].entry.mark}"

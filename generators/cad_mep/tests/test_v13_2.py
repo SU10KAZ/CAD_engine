@@ -17,6 +17,7 @@ from cad_mep.issues import Issue
 from cad_mep.params import DEFAULT_PARAMS_PATH, load_params
 from cad_mep.result import Line3D, Result
 from cad_mep.risers import RiserEntry
+from cad_mep.rooms import Apartment
 from cad_mep.systems import Planner
 from tests import synth
 from tests.test_generator import ELEVATION, FOLDER
@@ -276,11 +277,11 @@ def test_bath_rooms_prefers_rooms_with_bath_or_tray(monkeypatch: pytest.MonkeyPa
         _fixture(11, "bath"),
         _fixture(12, "shower_tray"),
     ]
-    monkeypatch.setattr(heatsrc.fixtures, "of", lambda _pl, _apt: placed)
-    ap = cast(heatsrc.Apartment, SimpleNamespace(idx=1))
+    monkeypatch.setattr(fixtures, "of", lambda _pl, _apt: placed)
+    ap = cast(Apartment, SimpleNamespace(idx=1))
     pl = cast(Planner, SimpleNamespace())
     assert heatsrc._bath_rooms(pl, ap, wet) == [(11, "1/11"), (12, "1/12")]
-    monkeypatch.setattr(heatsrc.fixtures, "of", lambda _pl, _apt: [_fixture(10, "wc")])
+    monkeypatch.setattr(fixtures, "of", lambda _pl, _apt: [_fixture(10, "wc")])
     assert heatsrc._bath_rooms(pl, ap, wet) == []  # ванн нет — прежнее правило
 
 

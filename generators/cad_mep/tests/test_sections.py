@@ -111,7 +111,7 @@ def _levels(data: dict[str, object]) -> list[dict[str, object]]:
 
 def test_typical_chain_gives_levels_with_floors(tmp_path: Path) -> None:
     data = extract_sections(_pdf(tmp_path / "a.pdf", TYPICAL_MARKS, TYPICAL), None, None)
-    assert data["schema"] == "cad_sections.v3" and data["generator_version"] == "cad_mep.v13.1"
+    assert data["schema"] == "cad_sections.v3" and data["generator_version"] == "cad_mep.v13.2"
     section = _section(data)
     assert (section["page_index"], section["corps"], section["section"]) == (2, "1", "2")
     assert section["title"] == TITLE and section["cuts"] == ["1-1"]
