@@ -10,6 +10,7 @@ import pytest
 from ezdxf.entities.circle import Circle
 from ezdxf.filemanagement import readfile
 
+from cad_mep.params import DEFAULT_PARAMS_PATH
 from tests import synth
 from tests.test_generator import ELEVATION, FOLDER, SLAB_BOTTOM, _run
 
@@ -24,16 +25,28 @@ DOOR_X = {9000.0 + synth.SHIFT[0], 15000.0 + synth.SHIFT[0]}
 END_Y = {5000.0 - STUB + synth.SHIFT[1], 7000.0 + STUB + synth.SHIFT[1]}
 
 
-def _build(tmp_path: Path, floor: synth.Floor) -> Path:
+def _build(tmp_path: Path, floor: synth.Floor, overrides: dict[str, object] | None = None) -> Path:
     files = synth.write_inputs(floor, tmp_path / "in")
-    proc = _run(files, tmp_path / "out")
+    params: Path | None = None
+    if overrides:
+        raw = json.loads(DEFAULT_PARAMS_PATH.read_text(encoding="utf-8"))
+        for key, value in overrides.items():
+            raw[key]["value"] = value
+        params = tmp_path / "params.json"
+        params.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    proc = _run(files, tmp_path / "out", params=params)
     assert proc.returncode == 0, proc.stderr
     return tmp_path / "out" / "views" / FOLDER
 
 
 @pytest.fixture(scope="module")
 def niche_out(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return _build(tmp_path_factory.mktemp("niche"), synth.build_floor(niche=True))
+    # ниша синтетики мала: шаг блоков допускается сжать до 0,3 м (по умолчанию он не меньше 0,9 м)
+    return _build(
+        tmp_path_factory.mktemp("niche"),
+        synth.build_floor(niche=True),
+        {"ac_unit_spacing_min_mm": 300},
+    )
 
 
 def _polylines(out: Path, layer: str) -> list[list[list[int]]]:

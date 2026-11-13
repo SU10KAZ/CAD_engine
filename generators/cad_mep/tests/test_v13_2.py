@@ -9,9 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
+import numpy as np
 import pytest
 
-from cad_mep import checks, fire, fixtures, heatsrc, pipeline, riserplan_air
+from cad_mep import aircond, checks, fire, fixtures, heatsrc, pipeline, riserplan_air
 from cad_mep.issues import Issue
 from cad_mep.params import DEFAULT_PARAMS_PATH, load_params
 from cad_mep.result import Line3D, Result
@@ -109,10 +110,11 @@ def test_resolve_roles_uses_floors_and_reports_mismatch() -> None:
         _entry("VZH", "В-3", "transit", (15, 28)),  # этаж 15: по floors — свой
         _entry("VZH", "В-4", "own", (2, 28)),  # совпадает
         _entry("MO", "МО-1", "own"),  # без floors — как есть
+        _entry("V1", "В1.2.1", "transit", (16, 28)),  # трубный стояк: роль из реестра
     ]
     pl, issues = _stub(15)
     out = riserplan_air.resolve_roles(pl, reg)
-    assert [e.role for e in out] == ["transit", "own", "own", "own"]
+    assert [e.role for e in out] == ["transit", "own", "own", "own", "transit"]
     assert [i.code for i in issues] == [riserplan_air.ROLE_MISMATCH] * 2
     assert "В-1" in issues[0].message and "В-3" in issues[1].message
 
@@ -323,3 +325,58 @@ def test_vent_through_rooms_not_reported_on_ordinary_floor(
     issues = b.cand["issues"]
     assert isinstance(issues, list)
     assert not [i for i in issues if i["code"] == "vent_through_pbz"]
+
+
+# ---------- A2. фасадная сторона ниши и шаг блоков
+def test_niche_facade_side_by_outside_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build_floor(
+        tmp_path,
+        monkeypatch,
+        synth.build_floor(niche=True),
+        None,
+        {"ac_facade_tol_mm": 100000},  # все стороны «равны» по edist, как на вогнутом фасаде
+    )
+    comp, _label, door, _sign = aircond._find_niches(b.pl)[0]
+    run = aircond._run(b.pl, comp, door)
+    assert run is not None and run.axis == "y"  # западная стена: за ней нет помещений
+    west_x = run.fixed
+    # признак «снаружи» подменён: наружной объявлена восточная сторона — она и выбирается
+    monkeypatch.setattr(
+        aircond,
+        "_faces_outside",
+        lambda _pl, _a, _f, _lo, _hi, nrm: 1.0 if nrm == (1.0, 0.0) else 0.0,
+    )
+    east = aircond._run(b.pl, comp, door)
+    assert east is not None and east.axis == "y" and east.fixed > west_x
+    # наружной нет ни у одной стороны — прежнее правило: дальняя от двери (западная)
+    monkeypatch.setattr(aircond, "_faces_outside", lambda *_a: 0.0)
+    plain = aircond._run(b.pl, comp, door)
+    assert plain is not None and plain.fixed == west_x
+
+
+def test_niche_outside_probe_sees_only_the_exterior_side(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build_floor(tmp_path, monkeypatch, synth.build_floor(niche=True), None)
+    comp, _label, _door, _sign = aircond._find_niches(b.pl)[0]
+    gr = b.pl.m.gr
+    ys, xs = np.nonzero(b.pl.m.lab == comp)
+    x0, x1 = float(xs.min()) * gr.step, float(xs.max() + 1) * gr.step
+    y0, y1 = float(ys.min()) * gr.step, float(ys.max() + 1) * gr.step
+    assert aircond._faces_outside(b.pl, "y", x0, y0, y1, (-1.0, 0.0)) >= 0.9  # запад — фасад
+    assert aircond._faces_outside(b.pl, "y", x1, y0, y1, (1.0, 0.0)) < 0.1  # восток — коридор
+
+
+def test_niche_units_keep_minimum_spacing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = _build_floor(tmp_path, monkeypatch, synth.build_floor(niche=True), None)
+    spacing = b.pl.p.num("ac_unit_spacing_min_mm")
+    units = [n for n in b.res.nodes if n.layer == "M-NODE" and n.kind == "unit"]
+    assert units
+    for a, c in pairwise(units):
+        assert math.hypot(a.xy[0] - c.xy[0], a.xy[1] - c.xy[1]) >= 0.9 * spacing  # привязка к сетке
+    crowded = b.issues("ac_niche_crowded")
+    dropped = [m for m in b.issues("ac_no_path") if "не хватило места" in m]
+    assert len(units) == 4 - len(dropped)  # блоки без места не ставятся, квартиры названы
+    assert bool(crowded) == bool(dropped)

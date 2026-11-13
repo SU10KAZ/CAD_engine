@@ -170,9 +170,39 @@ def _second_grid(pl: Planner, comps: set[int]) -> RouteGrid:
     return build_grid(replace(pl.m, comps=new), pl.doors, pl.p)
 
 
-def _run(pl: Planner, comp: int, door: Door) -> Run | None:
-    """Фасадная стена ниши — сторона ближе всего к контуру здания (при равенстве — дальше от двери).
+def _faces_outside(pl: Planner, axis: str, fixed: float, lo: float, hi: float, nrm: Pt) -> float:
+    """Доля точек стороны ниши, за стеной которых до ac_facade_probe_mm нет помещений.
 
+    От линии стороны по внешней нормали nrm идём с шагом сетки; клетки стен и пустоты (проём,
+    полоса фасада, вне плана) пропускаем. Дошли до помещения (комната, МОП, шахта) — сторона
+    внутри здания; не дошли — наружная. Сторона на фасаде вогнутой части здания, которую edist
+    от выпуклой оболочки не отличает от внутренней, даёт долю, близкую к 1.
+    """
+    m = pl.m
+    gr = m.gr
+    probe = pl.p.num("ac_facade_probe_mm")
+    out = total = 0
+    t = lo
+    while t <= hi:
+        x, y = (fixed, t) if axis == "y" else (t, fixed)
+        reached = False
+        d = gr.step
+        while d <= probe and not reached:
+            iy, ix = gr.ij(x + nrm[0] * d, y + nrm[1] * d)
+            reached = gr.inside(iy, ix) and not m.walls[iy, ix] and int(m.lab[iy, ix]) != 0
+            d += gr.step
+        total += 1
+        out += 0 if reached else 1
+        t += gr.step
+    return out / total if total else 0.0
+
+
+def _run(pl: Planner, comp: int, door: Door) -> Run | None:
+    """Фасадная стена ниши — сторона ближе всего к контуру здания (при равенстве — наружная).
+
+    Расстояние до контура — edist от выпуклой оболочки здания: на вогнутом фасаде все стороны
+    ниши «равны». Тогда фасадной берётся сторона, за стеной которой нет помещений
+    (_faces_outside); такого признака нет ни у одной — сторона, дальняя от двери (как раньше).
     Блоки стоят на отступе от неё; участок — клетки ниши на этой линии.
     """
     m = pl.m
@@ -183,13 +213,14 @@ def _run(pl: Planner, comp: int, door: Door) -> Run | None:
     dx, dy = door.mid
     inset = pl.p.num("ac_unit_wall_inset_mm")
     sides = [
-        (abs(dx - x0), "y", x0 + inset, y0, y1),
-        (abs(dx - x1), "y", x1 - inset, y0, y1),
-        (abs(dy - y0), "x", y0 + inset, x0, x1),
-        (abs(dy - y1), "x", y1 - inset, x0, x1),
+        (abs(dx - x0), "y", x0 + inset, y0, y1, (-1.0, 0.0), x0),
+        (abs(dx - x1), "y", x1 - inset, y0, y1, (1.0, 0.0), x1),
+        (abs(dy - y0), "x", y0 + inset, x0, x1, (0.0, -1.0), y0),
+        (abs(dy - y1), "x", y1 - inset, x0, x1, (0.0, 1.0), y1),
     ]
-    found: list[tuple[float, float, Run]] = []  # (расстояние до контура здания, от двери, участок)
-    for far, axis, fixed, lo_all, hi_all in sides:
+    # (расстояние до контура здания, доля «наружной» стороны, от двери, участок)
+    found: list[tuple[float, float, float, Run]] = []
+    for far, axis, fixed, lo_all, hi_all, nrm, wall in sides:
         ts: list[float] = []
         edist: list[float] = []
         t = lo_all
@@ -201,32 +232,51 @@ def _run(pl: Planner, comp: int, door: Door) -> Run | None:
                 edist.append(float(m.edist[iy, ix]))
             t += gr.step
         if ts:
-            found.append((sum(edist) / len(edist), far, Run(axis, fixed, min(ts), max(ts))))
+            outside = _faces_outside(pl, axis, wall, min(ts), max(ts), nrm)
+            found.append(
+                (sum(edist) / len(edist), outside, far, Run(axis, fixed, min(ts), max(ts)))
+            )
     if not found:
         return None
     tol = pl.p.num("ac_facade_tol_mm")
     nearest = min(f[0] for f in found)
-    return max((f for f in found if f[0] <= nearest + tol), key=lambda f: f[1])[2]
+    tied = [f for f in found if f[0] <= nearest + tol]
+    need = pl.p.num("ac_facade_outside_share")
+    outer = [f for f in tied if f[1] >= need]
+    return max(outer or tied, key=lambda f: f[2])[3]
 
 
 def _unit_points(pl: Planner, niche: Niche, count: int, label: str) -> list[Pt]:
+    """Места блоков вдоль фасадной стены: шаг ac_unit_spacing_mm, не меньше ac_unit_spacing_min_mm.
+
+    Центры блоков на линии: n блоков занимают (n - 1) шагов. Не помещаются — шаг сжимается, но не
+    меньше минимального; блоки, которым места всё равно нет, не ставятся (замечание
+    ac_niche_crowded, квартиры без блока — в run).
+    """
     run = niche.run
     if run is None:
         return []
-    spacing = pl.p.num("ac_unit_spacing_mm")
-    length = run.hi - run.lo
-    mid = (run.lo + run.hi) / 2
-    if count * spacing > length:
+    normal = pl.p.num("ac_unit_spacing_mm")
+    spacing = normal
+    floor = min(pl.p.num("ac_unit_spacing_min_mm"), normal)
+    length = max(run.hi - run.lo, 0.0)
+    if count > 1 and (count - 1) * spacing > length:
+        spacing = max(length / (count - 1), floor)
+    fit = min(count, int(length / spacing + 1e-6) + 1)
+    if fit < count:
         pl.issue(
             "ac_niche_crowded",
-            f"фреон: в «{label}» блоков {count}, длина фасадной стены {length / 1000:.1f} м "
-            f"при шаге {spacing / 1000:.1f} м — блоки не помещаются, шаг уменьшен",
+            f"фреон: в «{label}» блоков {count}, длина фасадной стены {length / 1000:.1f} м — "
+            f"при шаге не меньше {floor / 1000:.1f} м помещается {fit}; остальным блокам места нет",
         )
-        spacing = max(length, 0.0) / count if count else spacing
-        first = run.lo + spacing / 2
-    else:
-        first = mid - (count - 1) * spacing / 2
-    return [run.pt(first + i * spacing) for i in range(count)]
+    elif spacing < normal - 1e-6:
+        pl.issue(
+            "ac_niche_crowded",
+            f"фреон: в «{label}» блоков {count}, длина фасадной стены {length / 1000:.1f} м — "
+            f"шаг сжат до {spacing / 1000:.2f} м (норма {normal / 1000:.1f} м)",
+        )
+    first = (run.lo + run.hi) / 2 - (fit - 1) * spacing / 2
+    return [run.pt(first + i * spacing) for i in range(fit)]
 
 
 # ---------- сетка: помощники
@@ -635,6 +685,12 @@ def run(pl: Planner) -> None:
         if len(nodes) != len(pts):
             continue
         items = [(m.apts[a], targets[a]) for a in apt_ids for _ in range(per_unit)]
+        for ap, _ in items[len(nodes) :]:  # блоков меньше, чем квартир: места на стене нет
+            pl.issue(
+                "ac_no_path",
+                f"{ap.number}: фреон — в «{nc.label}» не хватило места для наружного блока",
+                ap,
+            )
         lines = _fr_lines(pl, g, nc, items, nodes)
         pl.res.lines += lines
         fr_all += lines
