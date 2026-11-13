@@ -451,15 +451,18 @@ class Planner:
             for (key, _k), (x, y) in zip(d.items(), self._riser_points(sh, list(d)), strict=True):
                 lay = self.slot_layer[(sid, key)]
                 tag = self.slot_tag.get((sid, key))
+                # стояк отопления начинается на оси подводки (в стяжке), чтобы вертикаль и
+                # горизонталь стыковались; остальные — от чистого пола
+                z_low = self.z_heat if SYSTEM_OF_LAYER.get(lay) == "heating" else self.zf
                 self.res.lines.append(
-                    Line3D(lay, [(x, y, self.zf), (x, y, self.zf + self.h)], None, "riser")
+                    Line3D(lay, [(x, y, z_low), (x, y, self.zf + self.h)], None, "riser")
                 )
                 self.res.nodes.append(
                     NodeMark(
                         "M-RISER",
                         "riser",
                         (x, y),
-                        self.zf,
+                        z_low,
                         None,
                         SYSTEM_OF_LAYER.get(lay),
                         label=tag.label() if tag else None,

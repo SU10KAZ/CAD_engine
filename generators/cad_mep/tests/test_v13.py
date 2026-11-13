@@ -75,8 +75,21 @@ def test_meter_apartment_wall_keeps_old_behaviour(
 def test_heating_axis_in_screed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     b = _build(tmp_path, monkeypatch)
     z_heat = ELEVATION - 55
-    beams = [ln for ln in b.res.lines if ln.layer in ("M-OV-T1", "M-OV-T2") and ln.kind != "riser"]
+    heat_lines = [ln for ln in b.res.lines if ln.layer in ("M-OV-T1", "M-OV-T2")]
+    beams = [ln for ln in heat_lines if ln.kind != "riser"]
     assert beams and {p[2] for ln in beams for p in ln.pts} == {z_heat}
+    # v13.2: стояк отопления начинается на уровне подводки и стыкуется с горизонталью
+    risers = [ln for ln in heat_lines if ln.kind == "riser"]
+    assert risers
+    for r in risers:
+        assert r.pts[0][2] == z_heat and r.pts[-1][2] == ELEVATION + b.pl.h
+        assert any(
+            math.hypot(ln.pts[0][0] - r.pts[0][0], ln.pts[0][1] - r.pts[0][1]) < 1.0
+            and ln.pts[0][2] == r.pts[0][2]
+            for ln in beams
+        )
+    nodes = [n for n in b.res.nodes if n.layer == "M-RISER" and n.system == "heating"]
+    assert nodes and {n.z for n in nodes} == {z_heat}
     # ось в пироге пола: выше верха плиты (пол − конструкция пола) и ниже чистого пола
     finish = b.pl.levels.floor_finish_mm
     assert finish is not None and ELEVATION - finish < z_heat < ELEVATION
