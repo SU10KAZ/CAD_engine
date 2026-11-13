@@ -120,6 +120,7 @@ class Planner:
         self._foreign: dict[int, dict[int, float]] = {}
         self.entry: dict[int, tuple[int, Pt, int]] = {}
         self.pk_nodes: list[int] = []
+        self.aup_summary: dict[str, object] = {}  # оросители и Ø ветки АУП (fire._sprinklers)
 
     # ---------- общие помощники
     def issue(self, code: str, message: str, apt: Apartment | None = None) -> None:

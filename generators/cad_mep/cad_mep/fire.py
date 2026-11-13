@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 from cad_mep import aup
-from cad_mep.result import NodeMark
+from cad_mep.result import Line3D, NodeMark, Pt
 from cad_mep.risers import RiserEntry
 from cad_mep.rooms import Shaft
 from cad_mep.route import Tree, node_path, spt, tree_chains
@@ -20,6 +21,64 @@ def _names(row: dict[str, object]) -> list[object]:
     return list(names) if isinstance(names, list) and names else [f"помещение #{row['comp']}"]
 
 
+AUP_LAYER = "M-PT-AUP"
+
+
+def _point_at(pts: list[tuple[float, float, float]], dist: float) -> Pt:
+    """Точка ломаной в плане на расстоянии dist по длине от начала."""
+    left = dist
+    for a, b in pairwise(pts):
+        seg = math.hypot(b[0] - a[0], b[1] - a[1])
+        if seg >= left and seg > 0:
+            t = left / seg
+            return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+        left -= seg
+    return (pts[-1][0], pts[-1][1])
+
+
+def _plan_len(pts: list[tuple[float, float, float]]) -> float:
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in pairwise(pts))
+
+
+def aup_dn_by_count(pl: Planner, count: int) -> int:
+    """Ду ветки АУП по числу оросителей: наибольший порог aup_dn_by_count, не выше числа."""
+    table = pl.p.num_map("aup_dn_by_count")
+    keys = [int(k) for k in table if int(k) <= count]
+    return round(table[str(max(keys))]) if keys else 0
+
+
+def _sprinklers(pl: Planner, lines: list[Line3D], root: Pt) -> None:
+    """Оросители вдоль ветки АУП, СПЖ с затвором в её начале и Ду ветки по числу оросителей.
+
+    На цепочке длиной L ставится n = ceil(L / шаг) оросителей с равным шагом L / n, от торцов
+    цепочки — половина шага: шаг не больше aup_step_mm, до торцов не больше aup_end_max_mm
+    (ИОС2.2:300). Отметка — ось ветки (ярус 1). Расстановка по АР: оросители схемы не сверяются.
+    """
+    step = min(pl.p.num("aup_step_mm"), 2 * pl.p.num("aup_end_max_mm"))
+    z = pl.z_tier1
+    count = 0
+    for ln in lines:
+        if ln.kind != "route":
+            continue
+        length = _plan_len(ln.pts)
+        if length <= 0:
+            continue
+        n = max(math.ceil(length / step), 1)
+        for i in range(n):
+            xy = _point_at(ln.pts, (i + 0.5) * length / n)
+            pl.res.nodes.append(NodeMark("M-NODE", "sprinkler", xy, z, None, "fire"))
+            count += 1
+    if count == 0:
+        return
+    pl.res.nodes.append(
+        NodeMark("M-NODE", "spzh_valve", root, z, None, "fire", label="СПЖ + затвор")
+    )
+    dn = aup_dn_by_count(pl, count)
+    for ln in lines:
+        ln.dn_mm = dn
+    pl.aup_summary = {"aup_sprinklers": count, "aup_dn_mm": dn}
+
+
 def aup_branch(
     pl: Planner, sh: Shaft, node: int, tag: RiserEntry | None = None, slot: str | None = None
 ) -> tuple[list[list[int]], list[dict[str, object]]]:
@@ -31,6 +90,7 @@ def aup_branch(
     aup_rooms = aup.regions(rg, pl.m, pl.expl, pl.p)
     ap_paths = aup.extend(rg, node, aup_rooms, pl.p)
     if ap_paths:
+        first = len(pl.res.lines)
         pl.riser(sh, "M-PT-AUP", tag, slot)
         pl.leadin(sh, "M-PT-AUP", pl.z_tier1, node, slot)  # АУП — ярус 1, у плиты
         pl.add_chains(
@@ -41,6 +101,7 @@ def aup_branch(
             pl.node_xy(node),
             tips=True,
         )
+        _sprinklers(pl, pl.res.lines[first:], pl.node_xy(node))
     else:
         pl.issue("fire_aup_no_ends", "АУП: внеквартирные помещения для ветки не найдены")
     cover = aup.coverage(rg, aup_rooms, ap_paths, pl.p)
@@ -100,4 +161,5 @@ def route(pl: Planner) -> None:
         "vpv_paths_m": [round(pl.path_len_mm(p) / 1000, 2) for p in paths],
         "aup_paths_m": [round(pl.path_len_mm(p) / 1000, 2) for p in ap_paths],
         "aup_coverage": cover,
+        **pl.aup_summary,
     }

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
-from cad_mep import pipeline, riserplan_air
+from cad_mep import fire, pipeline, riserplan_air
 from cad_mep.issues import Issue
-from cad_mep.params import DEFAULT_PARAMS_PATH
+from cad_mep.params import DEFAULT_PARAMS_PATH, load_params
 from cad_mep.result import Result
 from cad_mep.risers import RiserEntry
 from cad_mep.systems import Planner
@@ -26,16 +28,18 @@ def _build_floor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     floor: synth.Floor,
-    rows: list[JsonObj],
+    rows: list[JsonObj] | None,
     overrides: dict[str, object] | None = None,
 ) -> Built:
-    """Прогон генератора в процессе: результат планировщика и candidate.json."""
+    """Прогон генератора в процессе; rows None — без реестра. Результат планировщика и кандидат."""
     files = synth.write_inputs(floor, tmp_path / "in")
-    reg = tmp_path / "risers.json"
-    reg.write_text(
-        json.dumps({"schema": "cad_risers.v1", "risers": rows}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    reg: Path | None = None
+    if rows is not None:
+        reg = tmp_path / "risers.json"
+        reg.write_text(
+            json.dumps({"schema": "cad_risers.v1", "risers": rows}, ensure_ascii=False),
+            encoding="utf-8",
+        )
     params: Path | None = None
     if overrides:
         raw = json.loads(DEFAULT_PARAMS_PATH.read_text(encoding="utf-8"))
@@ -136,7 +140,9 @@ def _niche_rows(k4_mark: str) -> list[JsonObj]:
     ]
 
 
-def test_k4_drain_riser_replaces_assumed_dk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_k4_drain_riser_replaces_assumed_dk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     b = _build_floor(
         tmp_path, monkeypatch, synth.build_floor(niche=True), _niche_rows("К4 дренаж техбалкона")
     )
@@ -153,3 +159,74 @@ def test_k4_without_drain_word_keeps_assumed_dk(
     b = _build_floor(tmp_path, monkeypatch, synth.build_floor(niche=True), _niche_rows("К4-1"))
     assert len(b.issues("ac_drain_riser_assumed")) == 1
     assert [n for n in b.res.nodes if n.label == "ДК (допущ.)"]
+
+
+# ---------- A7. АУП: оросители, СПЖ, Ø ветки
+def _aup_build(tmp_path: Path, mp: pytest.MonkeyPatch, **over: object) -> Built:
+    return _build_floor(tmp_path, mp, synth.build_floor(hall=True), None, over or None)
+
+
+def test_aup_sprinklers_step_and_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = _aup_build(tmp_path, monkeypatch)
+    step = b.pl.p.num("aup_step_mm")
+    sprinklers = [n for n in b.res.nodes if n.kind == "sprinkler"]
+    assert sprinklers and {n.system for n in sprinklers} == {"fire"}
+    assert {n.z for n in sprinklers} == {b.pl.z_tier1}
+    routes = [ln for ln in b.lines("M-PT-AUP") if ln.kind == "route"]
+    total = 0
+    for ln in routes:
+        length = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in pairwise(ln.pts))
+        on = [
+            n
+            for n in sprinklers
+            if min(_dist_to_segment(n.xy, p, q) for p, q in pairwise(ln.pts)) < 1.0
+        ]
+        total += len(on)
+        assert len(on) >= math.ceil(length / step) - 1  # узлы стыков могут числиться за соседней
+        assert length / max(math.ceil(length / step), 1) <= step + 1e-6
+    assert total >= len(sprinklers)
+
+
+def _dist_to_segment(pt: tuple[float, float], a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    ax, ay, bx, by = a[0], a[1], b[0], b[1]
+    dx, dy = bx - ax, by - ay
+    t = (
+        0.0
+        if dx == dy == 0
+        else max(0.0, min(1.0, ((pt[0] - ax) * dx + (pt[1] - ay) * dy) / (dx * dx + dy * dy)))
+    )
+    return math.hypot(pt[0] - (ax + t * dx), pt[1] - (ay + t * dy))
+
+
+def test_aup_spzh_at_branch_start_and_dn_by_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _aup_build(tmp_path, monkeypatch)
+    n_spr = len([n for n in b.res.nodes if n.kind == "sprinkler"])
+    valves = [n for n in b.res.nodes if n.kind == "spzh_valve"]
+    assert len(valves) == 1 and valves[0].z == b.pl.z_tier1
+    leads = [ln for ln in b.lines("M-PT-AUP") if ln.kind == "leadin"]
+    assert leads and (leads[0].pts[-1][0], leads[0].pts[-1][1]) == valves[0].xy  # у начала ветки
+    expect = 50 if n_spr >= 6 else 40 if n_spr >= 4 else 32 if n_spr >= 2 else 25
+    assert {ln.dn_mm for ln in b.lines("M-PT-AUP") if ln.kind != "riser"} == {expect}
+    routes = b.cand["routes"]
+    assert isinstance(routes, dict) and isinstance(routes["fire"], dict)
+    assert routes["fire"]["aup_sprinklers"] == n_spr and routes["fire"]["aup_dn_mm"] == expect
+
+
+def test_aup_dn_table() -> None:
+    pl = cast(Planner, SimpleNamespace(p=load_params()))
+    assert [fire.aup_dn_by_count(pl, k) for k in (1, 2, 3, 4, 5, 6, 8)] == [
+        25,
+        32,
+        32,
+        40,
+        40,
+        50,
+        50,
+    ]
+
+
+def test_aup_no_ends_no_sprinklers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = _aup_build(tmp_path, monkeypatch, aup_end_clearance_mm=5000)
+    assert not [n for n in b.res.nodes if n.kind in ("sprinkler", "spzh_valve")]

@@ -312,6 +312,7 @@ def place_fire(pl: Planner, reg: list[RiserEntry]) -> None:
         "vpv_paths_m": [],
         "aup_paths_m": [round(pl.path_len_mm(p) / 1000, 2) for p in ap_paths],
         "aup_coverage": cover,
+        **pl.aup_summary,
         "riser_registry": True,
     }
 
