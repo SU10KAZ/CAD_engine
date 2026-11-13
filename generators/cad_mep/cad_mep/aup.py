@@ -82,8 +82,12 @@ def _territory(
 
 
 def regions(rg: RouteGrid, m: Model, expl: dict[str, ExplRow], params: Params) -> list[Region]:
-    """Помещения МОП для ветки АУП: название начинается со слова из aup_room_words."""
+    """Помещения МОП для ветки АУП: название начинается со слова из aup_room_words.
+
+    Название со словом из aup_exclude_room_words (лифтовый холл, ПБЗ) не защищается никогда.
+    """
     words = params.texts("aup_room_words")
+    skip = tuple(w.lower() for w in params.texts("aup_exclude_room_words"))
     clear = params.num("aup_end_clearance_mm")
     tol = params.num("room_area_match_tol")
     cell_m2 = rg.step * rg.step / 1e6
@@ -99,6 +103,7 @@ def regions(rg: RouteGrid, m: Model, expl: dict[str, ExplRow], params: Params) -
                 or rl.room_id in rows
                 or not inside.any()
                 or not any(row.name.lower().startswith(w) for w in words)
+                or any(w in row.name.lower() for w in skip)
             ):
                 continue
             rows[rl.room_id] = row

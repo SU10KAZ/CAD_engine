@@ -855,8 +855,8 @@ def test_niche_open_to_heated_room_needs_no_device(tmp_path: Path) -> None:
     }
 
 
-def test_aup_branch_covers_lift_hall(tmp_path: Path) -> None:
-    """Лифтовой холл за дверью в торце коридора: ветка АУП заходит в него, покрытие — в файле."""
+def test_aup_branch_skips_lift_hall(tmp_path: Path) -> None:
+    """Лифтовой холл за дверью в торце коридора без АУП (ПБ1 п. 11.5.3): в покрытии только коридор."""
     data = _variant(tmp_path, synth.build_floor(hall=True))
     assert data["issues"] == []
     checks = data["checks"]
@@ -864,12 +864,12 @@ def test_aup_branch_covers_lift_hall(tmp_path: Path) -> None:
     cover = checks["aup_coverage"]
     assert cover["passed"]
     rooms = {tuple(r["names"]): r for r in cover["rooms"]}
-    assert set(rooms) == {("Коридор",), ("Лифтовой холл",)}
+    assert set(rooms) == {("Коридор",)}
     assert all(r["covered_share"] >= cover["min_share"] for r in rooms.values())
     routes = data["routes"]
     assert isinstance(routes, dict)
     assert routes["fire"]["aup_coverage"] == cover["rooms"]
-    # линия АУП доходит до дальней части холла, а не кончается у его двери
+    # линия АУП в холл не заходит
     doc = readfile(str(tmp_path / "out" / "views" / FOLDER / "mep_routes.dxf"))
     xs = [
         p[0] - synth.SHIFT[0]
@@ -877,7 +877,7 @@ def test_aup_branch_covers_lift_hall(tmp_path: Path) -> None:
         if isinstance(e, Polyline) and e.dxf.layer == "M-PT-AUP"
         for p in e.points()
     ]
-    assert min(xs) < synth.HALL_X - 1000
+    assert min(xs) > synth.HALL_X
 
 
 def test_aup_low_coverage_is_reported(inputs: dict[str, Path], tmp_path: Path) -> None:
