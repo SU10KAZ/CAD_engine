@@ -2,13 +2,74 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
-from cad_mep import riserplan_air
+import pytest
+
+from cad_mep import pipeline, riserplan_air
 from cad_mep.issues import Issue
+from cad_mep.params import DEFAULT_PARAMS_PATH
+from cad_mep.result import Result
 from cad_mep.risers import RiserEntry
 from cad_mep.systems import Planner
+from tests import synth
+from tests.test_generator import ELEVATION, FOLDER
+from tests.test_vent_smoke import Built, _row
+
+JsonObj = dict[str, object]
+
+
+def _build_floor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    floor: synth.Floor,
+    rows: list[JsonObj],
+    overrides: dict[str, object] | None = None,
+) -> Built:
+    """Прогон генератора в процессе: результат планировщика и candidate.json."""
+    files = synth.write_inputs(floor, tmp_path / "in")
+    reg = tmp_path / "risers.json"
+    reg.write_text(
+        json.dumps({"schema": "cad_risers.v1", "risers": rows}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    params: Path | None = None
+    if overrides:
+        raw = json.loads(DEFAULT_PARAMS_PATH.read_text(encoding="utf-8"))
+        for key, value in overrides.items():
+            raw[key]["value"] = value
+        params = tmp_path / "params.json"
+        params.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    seen: list[tuple[Result, Planner]] = []
+    original = Planner.run
+
+    def run(self: Planner) -> Result:
+        res = original(self)
+        seen.append((res, self))
+        return res
+
+    monkeypatch.setattr(Planner, "run", run)
+    args = pipeline.Args(
+        pdf=files["pdf"],
+        page_index=0,
+        view_dxf=files["dxf"],
+        scale=files["scale"],
+        preview=files["preview"],
+        params=params,
+        out=tmp_path / "out",
+        view_folder=FOLDER,
+        floor_elevation_mm=ELEVATION,
+        floor_height_mm=3300,
+        risers=reg,
+    )
+    pipeline.generate(args)
+    cand = json.loads(
+        (tmp_path / "out" / "views" / FOLDER / "candidate.json").read_text(encoding="utf-8")
+    )
+    return Built(seen[-1][0], cand, seen[-1][1])
 
 
 def _entry(
@@ -64,3 +125,31 @@ def test_resolve_roles_unknown_floor_is_noop() -> None:
     pl, issues = _stub(None)
     assert riserplan_air.resolve_roles(pl, reg) is reg
     assert issues == []
+
+
+# ---------- A1. дренаж ниши: стояк К4 «дренаж» принимается, «ДК (допущ.)» не создаётся
+def _niche_rows(k4_mark: str) -> list[JsonObj]:
+    return [
+        _row("V1", "В1.1.1", dn_mm=50),
+        _row("T3", "Т3.1.1", dn_mm=50),
+        _row("K4", k4_mark, "transit", dn_mm=50),
+    ]
+
+
+def test_k4_drain_riser_replaces_assumed_dk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = _build_floor(
+        tmp_path, monkeypatch, synth.build_floor(niche=True), _niche_rows("К4 дренаж техбалкона")
+    )
+    assert b.issues("ac_drain_riser_assumed") == []
+    assert not [n for n in b.res.nodes if n.label == "ДК (допущ.)"]
+    drain = b.lines("M-KV-DR")
+    assert [ln for ln in drain if ln.kind == "leadin"]  # дренаж идёт к стояку К4
+    assert not [ln for ln in drain if ln.kind == "riser"]  # своего вертикального стояка нет
+
+
+def test_k4_without_drain_word_keeps_assumed_dk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build_floor(tmp_path, monkeypatch, synth.build_floor(niche=True), _niche_rows("К4-1"))
+    assert len(b.issues("ac_drain_riser_assumed")) == 1
+    assert [n for n in b.res.nodes if n.label == "ДК (допущ.)"]

@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 FR = "M-KV-FR"
 DR = "M-KV-DR"
+K4 = "M-VK-K4"
 INF = math.inf
 IntArr = NDArray[np.int64]
 
@@ -463,12 +464,23 @@ def _mop_length_mm(pl: Planner, lines: list[Line3D]) -> float:
 
 
 # ---------- дренаж
+def _is_k4_drain(pl: Planner, slot: tuple[str, str], layer: str, rx: re.Pattern[str]) -> bool:
+    """Стояк К4 реестра с «дренаж» в марке или примечании — дренаж техбалкона/ниши."""
+    tag = pl.slot_tag.get(slot)
+    return layer == K4 and tag is not None and rx.search(f"{tag.mark} {tag.note or ''}") is not None
+
+
 def _registry_stack(pl: Planner, g: Grid2, niche: Niche) -> tuple[int, Shaft, str, int] | None:
-    """Ближайший по пути стояк дренажа реестра: (узел второй сетки, шахта, место, узел основной)."""
+    """Ближайший по пути стояк дренажа реестра: (узел второй сетки, шахта, место, узел основной).
+
+    Стояк дренажа — запись DRK (слой M-KV-DR) или К4, у которой в марке или примечании «дренаж»
+    (дренаж техбалкона/ниши): отдельный «ДК (допущ.)» при таком стояке не создаётся.
+    """
     by_id = {s.id: s for s in pl.m.shafts}
     cands: dict[int, tuple[Shaft, str, int]] = {}
+    k4_rx = re.compile(pl.p.text("ac_drain_k4_regex"), re.IGNORECASE)
     for (sid, key), lay in sorted(pl.slot_layer.items()):
-        if lay != DR or sid not in by_id:
+        if sid not in by_id or not (lay == DR or _is_k4_drain(pl, (sid, key), lay, k4_rx)):
             continue
         n_pl = pl.shaft_node(by_id[sid])
         if n_pl is None:
