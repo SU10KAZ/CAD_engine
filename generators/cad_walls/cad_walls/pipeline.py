@@ -20,7 +20,13 @@ from cad_walls.fill import build_fill
 from cad_walls.framed import extract_frame_partitions
 from cad_walls.heights import resolve_heights
 from cad_walls.legend import Legend, MaterialHint, material_hints, read_legend
-from cad_walls.openings import Opening, apply_windows, build_openings, lintel_material
+from cad_walls.openings import (
+    Opening,
+    apply_windows,
+    build_openings,
+    lintel_issues,
+    lintel_material,
+)
 from cad_walls.params import Params, load_params
 from cad_walls.slab import BASIS_ZONES, SlabData, build_slab, lintel_shell, rect_along
 from cad_walls.version import GENERATOR_VERSION, SCHEMA
@@ -262,7 +268,12 @@ def build(args: Args) -> Built:
         _lintel_polygons(openings),
         zone_set.stairs,
     )
-    issues: list[Issue] = [*fill.issues, *slab.issues, *window_issues]
+    issues: list[Issue] = [
+        *fill.issues,
+        *slab.issues,
+        *window_issues,
+        *lintel_issues(openings, params),
+    ]
     issues += [
         Issue(
             "door_without_gap",

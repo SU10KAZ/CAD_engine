@@ -13,6 +13,8 @@ from ezdxf.document import Drawing
 from ezdxf.layouts.layout import Modelspace
 from shapely.geometry import Polygon
 
+from cad_walls.openings import Opening, _pick_cut, lintel_issues
+from cad_walls.params import load_params
 from cad_walls.pipeline import Args, build
 from tests import synth
 
@@ -249,3 +251,55 @@ def test_lintel_covers_gap_and_is_parallel(tmp_path: Path, stagger: float) -> No
     for op in ops:
         if op["lintel"] is not None:
             _lintel_ok(op)
+
+
+def test_abutting_partition_cuts_lintel_thickness_not_length(tmp_path: Path) -> None:
+    """Стены разрыва смещены на 50 мм, перегородка 80 мм упирается в грань и заходит в проём."""
+    doc, msp = synth.new_doc()
+    synth.add_rect(msp, synth.MONOLITH, 0, 0, 3000, 200)
+    synth.add_rect(msp, synth.MONOLITH, 4950, 50, 8000, 250)
+    synth.add_rect(msp, synth.MASONRY, 4900, -700, 4980, 50)
+    out = _build(tmp_path, doc)
+    (op,) = [o for o in cast(list[Obj], out["openings"]) if o["kind"] == "gap"]
+    ring = [(_f(p[0]), _f(p[1])) for p in cast(list[Pt], op["lintel"])]
+    xs, ys = [x for x, _ in ring], [y for _, y in ring]
+    assert min(xs) == pytest.approx(3000, abs=1)
+    assert max(xs) == pytest.approx(4950, abs=1)  # во всю ширину проёма
+    assert max(ys) - min(ys) == pytest.approx(200, abs=1)  # по толщине уже 250 мм
+    _lintel_ok(op)
+    codes = [w["code"] for w in _warnings(out)]
+    assert "lintel_short" not in codes
+
+
+def test_pick_cut_prefers_thickness_unless_it_halves_the_lintel() -> None:
+    options = [(12500.0, "s1", 4900.0), (97500.0, "u0", 50.0)]
+    # из толщины 250 остаётся 200 (80 %): режется толщина, хотя потеря площади больше
+    assert _pick_cut(options, (0.0, 250.0), 250.0, 0.5, True) == (97500.0, "u0", 50.0)
+    # остаётся 100 из 250 (40 %): прежнее поведение, режется длина
+    low = [(12500.0, "s1", 4900.0), (97500.0, "u0", 150.0)]
+    assert _pick_cut(low, (0.0, 250.0), 250.0, 0.5, True) == (12500.0, "s1", 4900.0)
+    # клин косого торца (не прямоугольный заход): прежнее поведение
+    assert _pick_cut(options, (0.0, 250.0), 250.0, 0.5, False) == (12500.0, "s1", 4900.0)
+
+
+def test_lintel_short_warning_names_opening_and_shortfall() -> None:
+    op = Opening(
+        id="gap-x",
+        kind="gap",
+        status="no_data",
+        host_id=None,
+        adjacent_ids=[],
+        width=1950.0,
+        width_source="gap",
+        thickness=200.0,
+        block_name=None,
+        handle=None,
+        center=(0.0, 0.0),
+        direction=(1.0, 0.0),
+        lintel=[(0.0, 0.0), (1900.0, 0.0), (1900.0, 200.0), (0.0, 200.0)],
+    )
+    (issue,) = lintel_issues([op], load_params(None))
+    assert issue.code == "lintel_short"
+    assert "gap-x" in issue.message and "50 мм" in issue.message
+    op.lintel = [(0.0, 0.0), (1945.0, 0.0), (1945.0, 200.0), (0.0, 200.0)]
+    assert lintel_issues([op], load_params(None)) == []

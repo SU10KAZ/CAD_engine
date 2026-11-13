@@ -378,6 +378,7 @@ def _frame(
     origin: Pt,
     host: Construction,
     cos_split: float,
+    p: Params,
 ) -> tuple[list[Pt] | None, Seg | None]:
     """Перемычка и ось полотна: ширина по сторонам с соосной стеной, иначе по оси хоста."""
     if sections is None or direction is None:
@@ -391,17 +392,48 @@ def _frame(
     found = lintel_strip(sections, direction, origin, flags, host.thickness)
     if found is None:
         return None, None
-    return _fit_lintel(found, direction, cons) or found
+    return _fit_lintel(found, direction, cons, p) or found
+
+
+def _pick_cut(
+    options: list[tuple[float, str, float]],
+    u_span: tuple[float, float],
+    depth_init: float,
+    min_ratio: float,
+    rect_hit: bool,
+) -> tuple[float, str, float]:
+    """Какой край срезать: перемычка обязана перекрывать проём по оси, поэтому режется толщина.
+
+    Срез поперёк оси (`u0`, `u1`) предпочтительнее среза по оси (`s0`, `s1`), пока после него
+    остаётся не меньше `min_ratio` исходной толщины; иначе — край с наименьшей потерей площади
+    (прежнее поведение), а недокрытие потом отмечает `lintel_issues`. Только для прямоугольного
+    захода (перегородка, ступень смещённых стен): косой торец даёт клин, его по-прежнему срезает
+    край по оси.
+    """
+    if not rect_hit:
+        return min(options)
+    u0, u1 = u_span
+    across = [
+        o
+        for o in options
+        if o[1] in ("u0", "u1")
+        and (u1 - o[2] if o[1] == "u0" else o[2] - u0) >= min_ratio * depth_init
+    ]
+    return min(across) if across else min(options)
 
 
 def _fit_lintel(
-    found: tuple[list[Pt], Seg], direction: tuple[float, float], cons: list[Construction]
+    found: tuple[list[Pt], Seg],
+    direction: tuple[float, float],
+    cons: list[Construction],
+    p: Params,
 ) -> tuple[list[Pt], Seg] | None:
     """Срезает заход перемычки на стены: прямоугольник остаётся в осях проёма, но не лезет в стену.
 
     Заход — пересечение перемычки с полигоном конструкции больше `LINTEL_OVERLAP_TOL_MM2` (косой
-    торец, перпендикулярная стена в окне сечения). Срезается тот край (по оси или поперёк), на
-    котором теряется меньше площади. Ничего не задето или прямоугольник вырождается — None.
+    торец, перпендикулярная стена в окне сечения). Срезается край по `_pick_cut`: сначала поперёк
+    оси (толщина), по оси — только если толщина упала бы ниже допустимой доли. Ничего не задето
+    или прямоугольник вырождается — None.
     """
     ring = found[0]
     dx, dy = direction
@@ -416,6 +448,9 @@ def _fit_lintel(
     _, u1 = local(*ring[3])
     if s1 - s0 < 1.0 or u1 - u0 < 1.0:
         return None
+    u0_init, u1_init = u0, u1
+    min_depth_ratio = p.num("lintel_min_depth_ratio")
+    rect_fill = p.num("lintel_rect_hit_fill")
     changed = False
     for _ in range(LINTEL_FIT_STEPS):
         rect = Polygon(
@@ -438,7 +473,9 @@ def _fit_lintel(
                 worst = (hit.area, min(gs), max(gs), min(gu), max(gu))
         if worst is None:
             break
-        _, gs0, gs1, gu0, gu1 = worst
+        hit_area, gs0, gs1, gu0, gu1 = worst
+        box_area = (gs1 - gs0) * (gu1 - gu0)
+        rect_hit = box_area > 0 and hit_area >= rect_fill * box_area
         eps = 1.0
         options: list[tuple[float, str, float]] = []
         if gs0 <= s0 + eps and gs1 < s1 - eps:
@@ -451,7 +488,7 @@ def _fit_lintel(
             options.append(((u1 - gu0) * (s1 - s0), "u1", gu0))
         if not options:
             break
-        _, side, value = min(options)
+        _, side, value = _pick_cut(options, (u0, u1), u1_init - u0_init, min_depth_ratio, rect_hit)
         if side == "s0":
             s0 = value
         elif side == "s1":
@@ -489,7 +526,7 @@ def _clear(a: End, b: End, tree: STRtree) -> bool:
 
 
 def _pair_opening(
-    door: Door, a: End, b: End, gap: float, cons: list[Construction], cos_split: float
+    door: Door, a: End, b: End, gap: float, cons: list[Construction], cos_split: float, p: Params
 ) -> Opening:
     owners = sorted({a.owner, b.owner}, key=lambda i: cons[i].id)
     sections = _sections(cons, a, b)
@@ -508,6 +545,7 @@ def _pair_opening(
         axis_point,
         host,
         cos_split,
+        p,
     )
     return Opening(
         id=_opening_id("door", door.handle, door.center),
@@ -588,7 +626,7 @@ def _door_by_ends(
     if best is None:
         return None
     _, a, b, gap = best
-    return _pair_opening(door, a, b, gap, cons, cos_split)
+    return _pair_opening(door, a, b, gap, cons, cos_split, p)
 
 
 def _solid_runs(
@@ -690,6 +728,7 @@ def _search_gap(
         _round_pt(mid),
         host,
         cos_split,
+        p,
     )
     return Opening(
         id=_opening_id("door", door.handle, door.center),
@@ -796,6 +835,7 @@ def _gap_openings(
             _round_pt(mid),
             host,
             cos_split,
+            p,
         )
         out.append(
             Opening(
@@ -1155,6 +1195,31 @@ def apply_windows(
     result = [*openings, *added]
     result.sort(key=lambda o: (o.kind, o.center[1], o.center[0], o.id))
     return _unique(result), issues
+
+
+def lintel_issues(openings: list[Opening], p: Params) -> list[Issue]:
+    """Предупреждение `lintel_short`: перемычка двери или разрыва короче проёма по оси.
+
+    Допуск — `lintel_short_tol_mm`. Перемычка укорачивается, когда подрезка по толщине невозможна
+    (`lintel_min_depth_ratio`) и соседняя конструкция заходит на перемычку по оси.
+    """
+    tol = p.num("lintel_short_tol_mm")
+    out: list[Issue] = []
+    for o in openings:
+        if o.kind not in ("door", "gap") or o.lintel is None or o.direction is None:
+            continue
+        dx, dy = o.direction
+        along = [x * dx + y * dy for x, y in o.lintel]
+        short = o.width - (max(along) - min(along))
+        if short > tol:
+            out.append(
+                Issue(
+                    "lintel_short",
+                    f"проём {o.id}: перемычка короче проёма на {short:.0f} мм "
+                    f"(ширина проёма {o.width:.0f} мм): соседняя конструкция заходит на перемычку",
+                )
+            )
+    return out
 
 
 def lintel_material(adjacent_ids: list[str], kinds: dict[str, str]) -> str | None:
