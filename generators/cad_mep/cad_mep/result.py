@@ -31,6 +31,8 @@ class NodeMark:
     layer: str  # M-NODE | M-RISER
     # collector | device | meter | riser | cabinet | pk | valve_nz | valve_no | fixture | grille
     # | unit | ac_inlet (ввод фреона над дверью) | ac_drain (слив конденсата)
+    # | sprinkler (ороситель АУП) | spzh_valve (СПЖ с затвором) | throttle (дроссель-клапан вытяжки)
+    # | kpr (клапан противопожарный над входом в квартиру)
     kind: str
     xy: Pt
     z: float

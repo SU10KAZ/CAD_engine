@@ -413,6 +413,8 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
         for ln in pl.res.lines[lead_from:]:
             ln.net = net
         fixed += [(net, [(x, y) for x, y, _ in ln.pts]) for ln in pl.res.lines[first:]]
+        if system == "VZH":  # дроссель-клапан у коллектора системы, перед стояком (ИОС4.2:532)
+            pl.res.nodes.append(NodeMark("M-NODE", "throttle", root, z, None, "vent"))
     for ai in sorted(pick):
         ap, slot = pl.m.apts[ai], pick[ai]
         reached, paths = inner[ai]
@@ -430,6 +432,10 @@ def _apartments(pl: Planner, system: str, z: float, conflict: dict[int, set[str]
             "rooms": [g.room_id for g in reached],
         }
         conflict.setdefault(ai, set()).add(slot.entry.mark)
+        if system == "VZH":  # КПР над входом в каждую обслуживаемую квартиру (ИОС4.2:532)
+            door = ap.entry_door
+            if door is not None:
+                pl.res.nodes.append(NodeMark("M-NODE", "kpr", door.mid, z, ai, "vent"))
     if system == "VZH" and len(slots) > 1 and allowed is None:
         rows = ", ".join(
             f"{pl.m.apts[a].number} → {pick[a].entry.mark}"

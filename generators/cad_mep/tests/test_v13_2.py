@@ -19,7 +19,7 @@ from cad_mep.risers import RiserEntry
 from cad_mep.systems import Planner
 from tests import synth
 from tests.test_generator import ELEVATION, FOLDER
-from tests.test_vent_smoke import Built, _row
+from tests.test_vent_smoke import Built, _build, _info, _row
 
 JsonObj = dict[str, object]
 
@@ -230,3 +230,32 @@ def test_aup_dn_table() -> None:
 def test_aup_no_ends_no_sprinklers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     b = _aup_build(tmp_path, monkeypatch, aup_end_clearance_mm=5000)
     assert not [n for n in b.res.nodes if n.kind in ("sprinkler", "spzh_valve")]
+
+
+# ---------- A8. арматура вытяжки: дроссель-клапан у коллектора, КПР над входом в квартиру
+def test_vzh_throttle_per_system_and_kpr_per_apartment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = _build(tmp_path, monkeypatch, hall=True)
+    rows = _info(b, "vent_vzh")
+    systems = {(str(r["shaft"]), str(r["mark"])) for r in rows}
+    throttles = [n for n in b.res.nodes if n.kind == "throttle"]
+    kprs = [n for n in b.res.nodes if n.kind == "kpr"]
+    assert len(throttles) == len(systems) and len(kprs) == len(rows) == 4
+    axis = b.pl.levels.slab_bottom_mm - b.pl.p.num("vent_axis_below_slab_mm")
+    for n in [*throttles, *kprs]:
+        assert n.layer == "M-NODE" and n.system == "vent" and n.z == axis
+    for n in kprs:  # над дверью своей квартиры
+        assert n.apt is not None
+        door = b.pl.m.apts[n.apt].entry_door
+        assert door is not None and n.xy == door.mid
+    # дроссель — на горизонтали своей системы (у начала коллектора)
+    route_pts = [(p[0], p[1]) for ln in b.lines("M-OV-VZH") if ln.kind == "route" for p in ln.pts]
+    for n in throttles:
+        assert min(math.hypot(n.xy[0] - x, n.xy[1] - y) for x, y in route_pts) < 300
+
+
+def test_mo_has_no_throttle_or_kpr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [_row("V1", "В1.1.1", dn_mm=50), _row("MO", "МО-1")]
+    b = _build(tmp_path, monkeypatch, rows=rows)
+    assert not [n for n in b.res.nodes if n.kind in ("throttle", "kpr")]
