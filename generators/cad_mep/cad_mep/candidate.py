@@ -6,6 +6,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from cad_mep import fixicons
 from cad_mep.checks import (
     lengths_by_dimension,
     lengths_by_layer,
@@ -16,7 +17,7 @@ from cad_mep.elevations import Value
 from cad_mep.frame import Frame, TieStats
 from cad_mep.heatdev import HEATED_BY_ADJACENT
 from cad_mep.labels import Labels
-from cad_mep.layers import MARK_LAYERS, ROUTE_LAYERS
+from cad_mep.layers import MARK_LAYERS, ROUTE_LAYERS, SAN_LAYERS
 from cad_mep.levels import Levels
 from cad_mep.params import Params
 from cad_mep.result import Result
@@ -356,6 +357,19 @@ def build_candidate(
         "rooms": rooms_out,
         "fixtures_per_apt": fix_per_apt,
         "fixtures_totals": dict(sorted(fix_totals.items())),
+        # приборы с координатами (мм DXF, как у остальной геометрии кандидата); layer — слой значка
+        "fixtures": [
+            {
+                "apt": m.apts[ic.apt].number,
+                "room": ic.room,
+                "cls": ic.cls,
+                "source": ic.source,
+                "x_mm": round(ic.xy[0] + dx, 1),
+                "y_mm": round(ic.xy[1] + dy, 1),
+                "layer": ic.layer,
+            }
+            for ic in fixicons.icons(res)
+        ],
         "routes": {
             "layers": {k: {"system": v[0]} for k, v in ROUTE_LAYERS.items() if k in by_layer},
             "by_layer": by_layer,
@@ -398,12 +412,16 @@ def build_preview(
                 last = q
         if len(flat) >= 4:
             paths.append((ln.layer, False, flat))
+    for ic in fixicons.icons(res):
+        paths.append((ic.layer, True, [round(v, 2) for p in ic.ring(dx, dy) for v in p]))
     for nd in res.nodes:
+        if nd.kind == "fixture" and nd.label in SAN_LAYERS:
+            continue  # прибор — значок на M-SAN-*, не ромб M-NODE
         x, y = nd.xy[0] + dx, nd.xy[1] + dy
         d = diamond_mm
         ring = [x, y - d, x + d, y, x, y + d, x - d, y, x, y - d]
         paths.append((nd.layer, True, [round(v, 2) for v in ring]))
-    order = [*ROUTE_LAYERS, *MARK_LAYERS]
+    order = [*ROUTE_LAYERS, *MARK_LAYERS, *SAN_LAYERS.values()]
     used = [name for name in order if any(p[0] == name for p in paths)]
     index = {name: i for i, name in enumerate(used)}
     out_paths: list[object] = [

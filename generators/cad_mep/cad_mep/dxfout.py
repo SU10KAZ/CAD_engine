@@ -11,10 +11,13 @@ from ezdxf.entities.lwpolyline import LWPolyline
 from ezdxf.filemanagement import new, readfile
 from shapely.geometry import Polygon
 
+from cad_mep import fixicons
 from cad_mep.layers import (
     ANNO_LAYER,
     MARK_LAYERS,
     ROUTE_LAYERS,
+    SAN_ACI,
+    SAN_LAYERS,
     WALL_LAYER,
     WALL_PDF_LAYER,
 )
@@ -47,6 +50,8 @@ def write(
         doc.layers.new(name, dxfattribs={"color": aci})
     for name, aci in MARK_LAYERS.items():
         doc.layers.new(name, dxfattribs={"color": aci})
+    for name in SAN_LAYERS.values():
+        doc.layers.new(name, dxfattribs={"color": SAN_ACI})
     doc.layers.new(ANNO_LAYER, dxfattribs={"color": 7})
     msp = doc.modelspace()
     wall_layers = set(params.texts("dxf_wall_layers"))
@@ -88,8 +93,20 @@ def write(
         )
         n_lines += 1
     for nd in res.nodes:
+        if nd.kind == "fixture" and nd.label in SAN_LAYERS:
+            continue  # прибор рисуется значком на своём слое M-SAN-* (ниже), не кружком M-NODE
         radius = 60 if nd.layer == "M-RISER" else (90 if nd.kind == "meter" else 70)
         msp.add_circle((nd.xy[0] + sx, nd.xy[1] + sy, nd.z), radius, dxfattribs={"layer": nd.layer})
+    n_fixtures = 0
+    for ic in fixicons.icons(res):  # один прибор — одна замкнутая фигура на слое класса
+        attribs = {"layer": ic.layer, "elevation": floor_mm}
+        if ic.size is None:
+            msp.add_circle(
+                (ic.xy[0] + sx, ic.xy[1] + sy, floor_mm), fixicons.CIRCLE_R_MM, dxfattribs=attribs
+            )
+        else:
+            msp.add_lwpolyline(ic.ring(sx, sy)[:-1], close=True, dxfattribs=attribs)
+        n_fixtures += 1
     text_h_apt, text_h_shaft = params.num("anno_height_apt_mm"), params.num("anno_height_shaft_mm")
     for nd in res.nodes:  # подпись стояка по реестру: марка и диаметр, вдоль стояка
         if nd.label:
@@ -137,5 +154,6 @@ def write(
         "wall_entities_view": n_wall,
         "wall_entities_pdf": n_pdf,
         "route_polylines": n_lines,
+        "fixture_icons": n_fixtures,
         "entities_total": len(reread.modelspace()),
     }
