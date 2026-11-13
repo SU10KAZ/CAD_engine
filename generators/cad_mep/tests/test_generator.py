@@ -18,6 +18,7 @@ from shapely.geometry import LineString
 from shapely.ops import polygonize, unary_union
 
 from cad_mep import GENERATOR_VERSION
+from cad_mep.layers import SAN_LAYERS
 from cad_mep.params import canonical_sha256, load_params
 from tests import synth
 
@@ -448,8 +449,8 @@ def test_preview_same_frame(run_a: Path, inputs: dict[str, Path]) -> None:
     for path in preview["paths"]:
         pts = path["points"]
         assert len(pts) % 2 == 0
-        assert layers[path["layer"]] in {*ROUTE_LAYERS, "M-NODE", "M-RISER"}
-        if layers[path["layer"]] in ("M-NODE", "M-RISER"):
+        assert layers[path["layer"]] in {*ROUTE_LAYERS, "M-NODE", "M-RISER", *SAN_LAYERS.values()}
+        if layers[path["layer"]] in ("M-NODE", "M-RISER", *SAN_LAYERS.values()):
             assert path["closed"] is True
         for x, y in zip(pts[0::2], pts[1::2], strict=True):
             assert x0 <= x <= x1 and y0 <= y <= y1

@@ -26,6 +26,17 @@ ROUTE_LAYERS: dict[str, tuple[str, int]] = {
     "M-KV-FR": ("cooling", 4),
 }
 MARK_LAYERS: dict[str, int] = {"M-NODE": 4, "M-RISER": 7}
+# приборы санузлов и кухонь: класс прибора -> слой значка в плане (один цвет ACI на все M-SAN-*)
+SAN_LAYERS: dict[str, str] = {
+    "bath": "M-SAN-BATH",
+    "shower_tray": "M-SAN-SHOWER",
+    "wc": "M-SAN-WC",
+    "basin": "M-SAN-BASIN",
+    "kitchen_sink": "M-SAN-KSINK",
+    "washer": "M-SAN-WASHER",
+    "mop_sink": "M-SAN-MOPSINK",
+}
+SAN_ACI = 14
 WALL_LAYER = "A-WALL"
 WALL_PDF_LAYER = "A-WALL-PDF"
 ANNO_LAYER = "M-ANNO"

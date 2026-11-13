@@ -292,7 +292,14 @@ def place(pl: Planner) -> None:
         st.fixtures[ap.idx] = out
         st.hobs[ap.idx] = hobs
         pl.apt_info(ap)["fixtures"] = [
-            {"cls": f.cls, "room": f.room, "source": f.source} for f in out
+            # xy — положение прибора (локальные мм): по нему рисуется значок на M-SAN-*
+            {
+                "cls": f.cls,
+                "room": f.room,
+                "source": f.source,
+                "xy": [round(f.xy[0], 1), round(f.xy[1], 1)],
+            }
+            for f in out
         ]
         for f in out:
             # один узел прибора: в точке сходятся вода (если подводится) и канализация
