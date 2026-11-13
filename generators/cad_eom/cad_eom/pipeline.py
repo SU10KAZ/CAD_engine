@@ -169,6 +169,12 @@ def generate(args: Args) -> JsonObj:
             p.count("clash_samples"),
         ),
         "per_apartment_plausibility": checks.plausibility(per, p),
+        "mop_lighting": {
+            "passed": all(
+                int(str(r["lights"])) > 0 for r in eo.mop_rooms if r["class"] == "corridor"
+            ),
+            "rooms": eo.mop_rooms,
+        },
     }
     _check_issues(chk, res)
 

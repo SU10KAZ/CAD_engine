@@ -118,3 +118,37 @@ def path_pts(rg: RouteGrid, path: Sequence[int], tol: float) -> list[Pt]:
 
 def plan_len(pts: Sequence[Pt]) -> float:
     return float(sum(dist(a, b) for a, b in pairwise(pts)))
+
+
+class GridTree:
+    """Дерево трассы на узлах сетки: каждый новый путь от корня обрезается у первого узла, который
+    уже в дереве (идя от цели к корню). Объединение путей Дейкстры по состояниям (клетка,
+    направление) деревом не обязано быть: к одной клетке пути приходят разными предшественниками."""
+
+    def __init__(self, root: int) -> None:
+        self.root = root
+        self.parent: dict[int, int] = {root: -1}
+        self.tails: list[list[int]] = []
+
+    def add(self, path: Sequence[int]) -> bool:
+        """Путь от корня до цели; False — путь не касается дерева."""
+        j = len(path) - 1
+        while j >= 0 and path[j] not in self.parent:
+            j -= 1
+        if j < 0:
+            return False
+        tail = list(path[j:])
+        for a, b in pairwise(tail):
+            self.parent[b] = a
+        if len(tail) > 1:
+            self.tails.append(tail)
+        return True
+
+    def path_to(self, node: int) -> list[int]:
+        """Путь по дереву от корня до узла (пусто, если узла нет в дереве)."""
+        if node not in self.parent:
+            return []
+        out = [node]
+        while self.parent[out[-1]] >= 0:
+            out.append(self.parent[out[-1]])
+        return out[::-1]

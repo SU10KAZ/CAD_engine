@@ -137,6 +137,7 @@ class Eo:
         self.tol = p.num("chain_simplify_mm")
         self.k = p.num("cable_reserve")
         self.shmk: dict[int, ShellPanel] = {}
+        self.mop_rooms: list[dict[str, object]] = []
         self.she_top = p.num("panel_floor_bottom_mm") + p.num("panel_floor_h_mm")
         sw, sh, _sd = p.size("panel_shell_size_mm")
         self.shmk_z = p.num("panel_shell_z_mm")
@@ -241,17 +242,16 @@ class Eo:
         targets = {n for n, _ in lights} | {n for _f, _n, n, _r in kups} | {e.n_in}
         tree = s.tree(rg, [root], targets, s.own_apt(e.apt.idx))
         # временное освещение — дерево от ЩМк по плите
-        lt_paths: list[list[int]] = []
-        for n, room in lights:
+        gt = geo.GridTree(root)
+        for n, room in sorted(lights, key=lambda t: (tree[t[0]], t[0])):
             path = node_path(tree, n)
-            if not path:
+            if not path or not gt.add(path):
                 res.issue(
                     "lt_light_unreached",
                     f"{num}: светильник в «{room}» не подключён — нет пути",
                     num,
                 )
                 continue
-            lt_paths.append(path)
             res.elems.append(
                 ceil_dev(
                     "light_temp",
@@ -264,6 +264,8 @@ class Eo:
                 )
             )
             res.counts.append(Count(SYS_LT, NAME_LIGHT, num))
+        lt_paths = gt.tails
+        lit = sum(1 for n, _ in lights if n in gt.parent)
         lt_item = f"{p.text('lt_cable')} в {self.p16}"
         root_xy = geo.node_xy(rg, root)
         polys, line = chains_to_polys(
@@ -271,7 +273,7 @@ class Eo:
         )
         rise = z.z_cond_apt - self.shmk_top
         drop = self.shmk_bottom - (sw_z + sw_size[1] / 2)
-        if lt_paths:
+        if lit:
             res.polys.append(
                 Poly(
                     "E-EO-LT",
@@ -299,7 +301,7 @@ class Eo:
             )
         )
         res.lines.append(
-            Line(SYS_LT, p.text("lt_cable"), num, rise if lt_paths else 0.0, line, drop)
+            Line(SYS_LT, p.text("lt_cable"), num, rise if lit else 0.0, line, drop)
         )
         boxes = junctions(rg, lt_paths, root, [n for n, _ in lights], p.num("jbox_merge_mm"))
         for b in boxes:
@@ -318,7 +320,7 @@ class Eo:
             res.counts.append(Count(SYS_LT, NAME_JBOX, num))
         res.trees[f"lt:{num}"] = ("E-EO-LT", root_xy, [geo.node_xy(rg, n) for n, _ in lights])
         info.update(
-            lights=len(lt_paths),
+            lights=lit,
             junction_boxes=len(boxes),
             lt_route_m=round((rise + line + drop) / 1000, 2),
         )
@@ -464,10 +466,13 @@ class Eo:
         s, p, res = self.s, self.s.p, self.res
         lights: list[tuple[int, int]] = []  # (узел, помещение)
         for cid in sorted(c.id for c in s.m.comps.values() if c.kind == "mop"):
-            if s.mop_class(cid) != "corridor":
-                continue
-            for n in self._mop_light_nodes(cid):
-                lights.append((n, cid))
+            cls = s.mop_class(cid)
+            nodes = self._mop_light_nodes(cid) if cls == "corridor" else []
+            lights += [(n, cid) for n in nodes]
+            self.mop_rooms.append(
+                {"comp": cid, "name": s.comp_name(cid), "class": cls,
+                 "area_m2": round(s.m.comps[cid].area_m2, 2), "lights": len(nodes)}
+            )
         self._exit_signs()
         if not lights:
             res.issue(
@@ -478,7 +483,7 @@ class Eo:
         targets = {n for n, _ in lights}
         rg = s.rg_eo
         forest = s.tree(rg, list(by_node), targets, s.mop_only())
-        groups: dict[str, list[list[int]]] = {}
+        groups: dict[str, list[tuple[float, int, list[int]]]] = {}
         size = p.size("mop_light_size_mm")
         for n, cid in lights:
             res.elems.append(
@@ -500,12 +505,16 @@ class Eo:
                     f"светильник МОП в «{s.comp_name(cid)}» не подключён к ЩЭ",
                 )
                 continue
-            groups.setdefault(by_node[path[0]].name, []).append(path)
+            groups.setdefault(by_node[path[0]].name, []).append((forest[n], n, path))
         item = f"{p.text('lt_cable')} в {self.p16}"
         for fp in self.panels:
-            paths = groups.get(fp.name)
-            if not paths:
+            group = sorted(groups.get(fp.name, []))
+            if not group:
                 continue
+            gt = geo.GridTree(fp.node)
+            for _c, _n, path in group:
+                gt.add(path)
+            paths = gt.tails
             tree = f"mop:{fp.name}"
             polys, line = chains_to_polys(
                 rg, paths, self.tol, s.z.z_eo, "E-EO-MOP", self.p16_od, item, None, tree
@@ -525,7 +534,7 @@ class Eo:
                 )
             )
             res.polys.extend(polys)
-            ends = [pth[-1] for pth in paths]
+            ends = [n for _c, n, _p in group]
             for n in ends:
                 res.polys.append(
                     Poly(

@@ -6,6 +6,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from shapely.geometry import Point
+
 from cad_eom import geo
 from cad_eom.model import FloorPanel, Pt, Result
 from cad_eom.site import Site
@@ -99,12 +101,24 @@ def _clusters(shafts: list[Shaft], gap: float) -> list[list[Shaft]]:
 
 
 def shaft_face(s: Site, sh: Shaft) -> tuple[Pt, Pt, int] | None:
-    """Лицевая грань ниши шахты со стороны МОП: точка, нормаль в МОП, помещение МОП."""
+    """Лицевая грань ниши шахты со стороны МОП напротив центра шахты: точка, нормаль в МОП,
+    помещение МОП. Нормаль — от ближайшей к выходу в МОП точки контура шахты."""
     if sh.mop_exit is None:
         return None
     ex = sh.mop_exit
     comp = geo.comp_at(s.m, ex)
-    n = geo.axis_snap(geo.sub(ex, sh.centroid))
+    q = sh.centroid
+    if sh.contour is not None and not sh.contour.is_empty:
+        near = sh.contour.exterior.interpolate(sh.contour.exterior.project(Point(ex)))
+        q = (float(near.x), float(near.y))
+    v = geo.sub(ex, q)
+    n = geo.axis_snap(v if math.hypot(*v) > 1.0 else geo.sub(ex, sh.centroid))
+    step = s.m.gr.step / 2
+    k = 0.0
+    while k <= 2500.0:
+        if geo.comp_at(s.m, geo.add(sh.centroid, n, k)) == comp:
+            return (geo.add(sh.centroid, n, k - step / 2), n, comp)
+        k += step
     face = geo.face_along(s.m, comp, geo.add(ex, n, 150.0), (-n[0], -n[1]), 600.0)
     return (face or ex, n, comp)
 

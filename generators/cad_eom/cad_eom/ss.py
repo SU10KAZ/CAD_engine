@@ -271,20 +271,19 @@ class Ss:
             k += 1
             tree_name = f"tray:{fp.name}"
             tree = s.tree(rg, [fp.cabinet_node], {self.apt[a].n_mop for a in apts}, s.mop_only())
-            paths: list[list[int]] = []
+            gt = geo.GridTree(fp.cabinet_node)
             root = geo.node_xy(rg, fp.cabinet_node)
-            for a in apts:
+            for a in sorted(apts, key=lambda q: (tree[self.apt[q].n_mop], q)):
                 ss = self.apt[a]
                 path = node_path(tree, ss.n_mop)
-                if not path:
+                if not path or not gt.add(path):
                     res.issue(
                         "ss_tray_unreached",
                         f"{ss.num}: лоток СС — нет пути от шкафа по МОП",
                         ss.num,
                     )
                     continue
-                paths.append(path)
-                tray_plan = geo.plan_len(geo.path_pts(rg, path, self.tol))
+                tray_plan = geo.plan_len(geo.path_pts(rg, gt.path_to(ss.n_mop), self.tol))
                 end = geo.node_xy(rg, ss.n_mop)
                 link = geo.dist(end, ss.outer)
                 res.polys.append(
@@ -310,7 +309,7 @@ class Ss:
                 info = res.apts.setdefault(a, {"number": ss.num})
                 info["ss_tray_path_m"] = round(tray_plan / 1000, 2)
             polys, length = chains_to_polys(
-                rg, paths, self.tol, z.z_tray, "E-SS-TRAY", 0, item, None, tree_name
+                rg, gt.tails, self.tol, z.z_tray, "E-SS-TRAY", 0, item, None, tree_name
             )
             for q in polys:
                 q.shape, q.dn_mm, q.w_mm, q.h_mm = "rect", None, tw, th

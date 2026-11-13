@@ -150,8 +150,8 @@ def trees(res: Result, tol: float = 120.0) -> JsonObj:
 
 
 # ---------- пересечения 3D
-def seg_dist(p1: Pt3, q1: Pt3, p2: Pt3, q2: Pt3) -> tuple[float, Pt3]:
-    """Расстояние между отрезками в 3D и ближайшая точка первого (Ericson, «Real-Time Collision»)."""
+def seg_dist(p1: Pt3, q1: Pt3, p2: Pt3, q2: Pt3) -> tuple[float, Pt3, Pt3]:
+    """Расстояние между отрезками в 3D и ближайшие точки обоих (Ericson, «Real-Time Collision»)."""
     d1 = (q1[0] - p1[0], q1[1] - p1[1], q1[2] - p1[2])
     d2 = (q2[0] - p2[0], q2[1] - p2[1], q2[2] - p2[2])
     r = (p1[0] - p2[0], p1[1] - p2[1], p1[2] - p2[2])
@@ -178,52 +178,67 @@ def seg_dist(p1: Pt3, q1: Pt3, p2: Pt3, q2: Pt3) -> tuple[float, Pt3]:
                 t, s = 1.0, min(max((b - c) / a, 0.0), 1.0)
     c1 = (p1[0] + d1[0] * s, p1[1] + d1[1] * s, p1[2] + d1[2] * s)
     c2 = (p2[0] + d2[0] * t, p2[1] + d2[1] * t, p2[2] + d2[2] * t)
-    return math.dist(c1, c2), c1
+    return math.dist(c1, c2), c1, c2
 
 
-def _radius(q: Poly) -> float:
+def _half(q: Poly) -> tuple[float, float]:
+    """Полугабариты сечения: по горизонтали и по вертикали (лоток — прямоугольник)."""
     if q.shape == "rect":
-        return max(q.w_mm or 0, q.h_mm or 0) / 2
-    return (q.dn_mm or 50) / 2
+        return (q.w_mm or 0) / 2, (q.h_mm or 0) / 2
+    r = (q.dn_mm or 50) / 2
+    return r, r
 
 
-def clashes(
-    ours: Sequence[tuple[str, Sequence[Pt3], float]],
-    theirs: Sequence[tuple[str, Sequence[Pt3], float]],
-    limit: int,
-) -> JsonObj:
-    """Пары полилиний (наша, чужая), чьи трубы с габаритами пересекаются; места — сетка 0,5 м."""
-    segs: list[tuple[int, Seg]] = []
+# трасса для проверки пересечений: слой, точки (мм DXF, z от пола), полугабариты (гориз., верт.)
+Tube = tuple[str, Sequence[Pt3], float, float]
+
+
+def _seg_half(a: Pt3, b: Pt3, rh: float, rv: float) -> tuple[float, float]:
+    """У вертикального участка сечение лежит в плане: полугабарит — больший из двух."""
+    if abs(a[0] - b[0]) < 1 and abs(a[1] - b[1]) < 1:
+        r = max(rh, rv)
+        return r, r
+    return rh, rv
+
+
+def clashes(ours: Sequence[Tube], theirs: Sequence[Tube], limit: int) -> JsonObj:
+    """Пары полилиний (наша, чужая), чьи сечения пересекаются: по ближайшим точкам отрезков зазор
+    по вертикали меньше суммы вертикальных полугабаритов и в плане — суммы горизонтальных.
+    Места — сетка 0,5 м."""
+    segs: list[tuple[int, Seg, float, float]] = []
     geoms: list[LineString] = []
-    for j, (_l, pts, _r) in enumerate(theirs):
+    for j, (_l, pts, rh, rv) in enumerate(theirs):
         for a, b in pairwise(pts):
-            if (a[0], a[1]) == (b[0], b[1]):
-                geoms.append(LineString([(a[0], a[1]), (a[0] + 0.01, a[1])]))
-            else:
-                geoms.append(LineString([(a[0], a[1]), (b[0], b[1])]))
-            segs.append((j, (a, b)))
+            geoms.append(LineString([(a[0], a[1]), (b[0] + 0.01, b[1] + 0.01)]))
+            segs.append((j, (a, b), *_seg_half(a, b, rh, rv)))
+    empty: JsonObj = {
+        "checked": True,
+        "passed": True,
+        "pairs": 0,
+        "places": 0,
+        "by_layers": {},
+        "samples": [],
+    }
     if not segs:
-        return {
-            "checked": True,
-            "passed": True,
-            "pairs": 0,
-            "places": 0,
-            "by_layers": {},
-            "samples": [],
-        }
+        return empty
     tree = shapely.STRtree(geoms)
-    rmax = max(r for _l, _p, r in theirs)
+    rmax = max(max(rh, rv) for _l, _p, rh, rv in theirs)
     pairs: dict[tuple[int, int], tuple[float, Pt3]] = {}
-    for i, (_l, pts, r1) in enumerate(ours):
+    for i, (_l, pts, rh0, rv0) in enumerate(ours):
         for a, b in pairwise(pts):
-            box = LineString([(a[0], a[1]), (b[0] + 0.01, b[1])]).buffer(r1 + rmax)
+            h1, v1 = _seg_half(a, b, rh0, rv0)
+            box = LineString([(a[0], a[1]), (b[0] + 0.01, b[1] + 0.01)]).buffer(h1 + rmax)
             for k in tree.query(box):
-                j, (c, d) = segs[int(k)]
-                dd, at = seg_dist(a, b, c, d)
-                if dd < r1 + theirs[j][2]:
-                    over = r1 + theirs[j][2] - dd
+                j, (c, d), h2, v2 = segs[int(k)]
+                dd, at, other = seg_dist(a, b, c, d)
+                dz = abs(other[2] - at[2])
+                dh = math.hypot(other[0] - at[0], other[1] - at[1])
+                if dz < v1 + v2 and dh < h1 + h2:
+                    over = min(v1 + v2 - dz, h1 + h2 - dh)
                     if (i, j) not in pairs or over > pairs[(i, j)][0]:
                         pairs[(i, j)] = (over, at)
+    if not pairs:
+        return empty
     by: Counter[str] = Counter()
     places: set[tuple[int, int, int]] = set()
     samples: list[JsonObj] = []
@@ -241,7 +256,7 @@ def clashes(
             )
     return {
         "checked": True,
-        "passed": not pairs,
+        "passed": False,
         "pairs": len(pairs),
         "places": len(places),
         "by_layers": dict(sorted(by.items())),
@@ -249,24 +264,22 @@ def clashes(
     }
 
 
-def ours_dxf(
-    res: Result, shift: Pt, layers: set[str] | None = None
-) -> list[tuple[str, list[Pt3], float]]:
+def ours_dxf(res: Result, shift: Pt, layers: set[str] | None = None) -> list[Tube]:
     return [
-        (q.layer, [(x + shift[0], y + shift[1], z) for x, y, z in q.pts], _radius(q))
+        (q.layer, [(x + shift[0], y + shift[1], z) for x, y, z in q.pts], *_half(q))
         for q in res.polys
         if layers is None or q.layer in layers
     ]
 
 
-def mep_polys(raw: object, mp: Params, p: EomParams) -> list[tuple[str, list[Pt3], float]]:
+def mep_polys(raw: object, mp: Params, p: EomParams) -> list[Tube]:
     if not isinstance(raw, dict):
         return []
     env = mp.num_map("layer_envelope_mm")
     vent = set(p.texts("mep_vent_layers"))
     duct = mp.num("vent_duct_h_mm")
     default = p.num("mep_default_envelope_mm")
-    out: list[tuple[str, list[Pt3], float]] = []
+    out: list[Tube] = []
     polys = raw.get("polylines")
     for row in polys if isinstance(polys, list) else []:
         if not isinstance(row, dict):
@@ -275,7 +288,9 @@ def mep_polys(raw: object, mp: Params, p: EomParams) -> list[tuple[str, list[Pt3
         if not isinstance(pts, list) or len(pts) < 2:
             continue
         size = env.get(layer, duct if layer in vent else default)
-        out.append((layer, [(float(a[0]), float(a[1]), float(a[2])) for a in pts], size / 2))
+        out.append(
+            (layer, [(float(a[0]), float(a[1]), float(a[2])) for a in pts], size / 2, size / 2)
+        )
     return out
 
 
