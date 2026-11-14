@@ -20,12 +20,23 @@ from itertools import pairwise
 import numpy as np
 import numpy.typing as npt
 import shapely
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Polygon
+from shapely.geometry.base import BaseGeometry
 
 from cad_walls.params import Params
 
 Pt = tuple[float, float]
 FloatArr = npt.NDArray[np.float64]
+
+# Сетка привязки вершин (мм) для повторной триангуляции: почти совпадающие вершины и почти
+# касающиеся кольца куска заливки ломают ограниченную триангуляцию GEOS («Unable to find a convex
+# corner», АР1.2 л.6 ЖК Знаки). Миллиметр меньше любого допуска толщины.
+SNAP_GRID_MM = 1.0
+
+
+class MeshError(Exception):
+    """Кусок заливки не триангулируется и после привязки вершин к сетке."""
 
 
 @dataclass
@@ -51,8 +62,23 @@ class _Mesh:
     apex: list[Pt | None]  # у концевого — вершина против внутреннего ребра
 
 
+def _triangulate(poly: Polygon, step: float) -> BaseGeometry:
+    """Ограниченная триангуляция Делоне; сбой GEOS — повтор по вершинам на сетке `SNAP_GRID_MM`."""
+    try:
+        return shapely.constrained_delaunay_triangles(shapely.segmentize(poly, step))
+    except GEOSException as first:
+        snapped = shapely.set_precision(poly, SNAP_GRID_MM)
+        try:
+            tris = shapely.constrained_delaunay_triangles(shapely.segmentize(snapped, step))
+        except GEOSException as second:
+            raise MeshError(str(second)) from first
+    if tris.is_empty:
+        raise MeshError("кусок схлопнулся при привязке вершин к сетке")
+    return tris
+
+
 def _build_mesh(poly: Polygon, step: float) -> _Mesh:
-    tris = shapely.constrained_delaunay_triangles(shapely.segmentize(poly, step))
+    tris = _triangulate(poly, step)
     coords = np.array(
         [np.asarray(g.exterior.coords, dtype=np.float64)[:3, :2] for g in tris.geoms],
         dtype=np.float64,

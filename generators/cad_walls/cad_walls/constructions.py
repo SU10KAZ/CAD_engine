@@ -10,7 +10,8 @@ import numpy as np
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 
-from cad_walls.cat import Pt, RawPiece, decompose, min_rect_sides
+from cad_walls.cat import MeshError, Pt, RawPiece, decompose, min_rect_sides
+from cad_walls.errors import Issue
 from cad_walls.fill import Fill
 from cad_walls.params import Params
 
@@ -145,8 +146,13 @@ def build_constructions(
     fill: Fill,
     layers: dict[str, dict[str, BaseGeometry]],
     p: Params,
+    issues: list[Issue] | None = None,
 ) -> list[Construction]:
-    """Конструкции по обоим видам; `layers[family]` — геометрия слоёв для source_layers."""
+    """Конструкции по обоим видам; `layers[family]` — геометрия слоёв для source_layers.
+
+    Кусок, который не триангулируется (`MeshError`), пропускается с предупреждением в `issues`:
+    лист не падает целиком из-за одной заливки.
+    """
     out: list[Construction] = []
     for family in ("masonry", "monolith"):
         nominals = p.nums(f"nominals_{family}_mm")
@@ -160,7 +166,19 @@ def build_constructions(
             ):
                 pieces = [_rect_piece(comp)]
             else:
-                pieces = decompose(comp, nominals, tol, p)
+                try:
+                    pieces = decompose(comp, nominals, tol, p)
+                except MeshError as exc:
+                    if issues is not None:
+                        c = comp.representative_point()
+                        issues.append(
+                            Issue(
+                                "fill_not_triangulated",
+                                f"кусок заливки ({family}, {comp.area / 1e6:.2f} м², точка "
+                                f"{c.x:.0f}; {c.y:.0f}) не разбит на конструкции: {exc}",
+                            )
+                        )
+                    continue
             for raw in pieces:
                 t = _measure(raw, p)
                 if t <= 0:

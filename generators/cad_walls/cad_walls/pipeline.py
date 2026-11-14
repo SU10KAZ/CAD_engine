@@ -242,8 +242,12 @@ def build(args: Args) -> Built:
     params: Params = load_params(args.params)
     dxf = read_dxf(args.dxf, params)
     fill = build_fill(dxf, params)
+    mesh_issues: list[Issue] = []
     cons = build_constructions(
-        fill, {"masonry": dxf.masonry_layers, "monolith": dxf.monolith_layers}, params
+        fill,
+        {"masonry": dxf.masonry_layers, "monolith": dxf.monolith_layers},
+        params,
+        mesh_issues,
     )
     openings = build_openings(cons, dxf.doors, params)
     openings, window_issues = apply_windows(cons, openings, dxf.windows, params)
@@ -270,6 +274,7 @@ def build(args: Args) -> Built:
     )
     issues: list[Issue] = [
         *fill.issues,
+        *mesh_issues,
         *slab.issues,
         *window_issues,
         *lintel_issues(openings, params),
