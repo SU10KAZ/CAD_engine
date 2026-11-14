@@ -108,6 +108,33 @@ def _overlap_mm2(chains: Sequence[Sequence[Pt]], width: float, tree: STRtree | N
     return float(mine.intersection(unary_union(hits)).area)
 
 
+def _self_overlap_mm2(chains: Sequence[Sequence[Pt]], width: float) -> float:
+    """Наложение цепочек одного дерева друг на друга сверх стыка, мм² (v16.3).
+
+    При смещении дерева на линию, где кончаются ветки (дверные узлы у стены коридора), ветка
+    ложится вдоль своей же магистрали. Пара цепочек, сходящихся в общей точке (тройник, отвод),
+    перекрывается на стыке не больше width²: это не наложение.
+    """
+    polys = [
+        (LineString(ch).buffer(width / 2, cap_style="flat", join_style="mitre"), ch)
+        for ch in chains
+        if len(ch) >= 2
+    ]
+    total = 0.0
+    for k, (pa, ca) in enumerate(polys):
+        for pb, cb in polys[k + 1 :]:
+            if not pa.intersects(pb):
+                continue
+            area = float(pa.intersection(pb).area)
+            ends = (ca[0], ca[-1], cb[0], cb[-1])
+            touch = any(
+                LineString(other).distance(Point(e)) < 1.0
+                for e, other in ((ends[0], cb), (ends[1], cb), (ends[2], ca), (ends[3], ca))
+            )
+            total += max(0.0, area - width * width) if touch else area
+    return total
+
+
 def candidates(pl: Planner, base: float, width: float, extra: Sequence[float] = ()) -> list[float]:
     """Смещения-кандидаты: смещение слоя, extra, сдвиги на шаг «ширина + зазор» в обе стороны и
     (v16.2) плотный перебор поперёк коридора от −vent_lane_sweep_mm до +vent_lane_sweep_mm с шагом
@@ -146,7 +173,7 @@ def best_offset(
     keys: list[tuple[int, int, float, float]] = []
     for off in offsets:
         shifted = offset_tree(chains, root, off, False) if abs(off) > 1e-6 else list(chains)
-        overlap = _overlap_mm2(shifted, width, tree)
+        overlap = _overlap_mm2(shifted, width, tree) + _self_overlap_mm2(shifted, width)
         # наложение и выход в стену — в одних единицах (мм²): выход × ширина короба
         bad = overlap + _outside_mm(pl, shifted) * width
         # косой отрезок (ветка, идущая назад вдоль родителя, ушла на другую сторону) — в конец
@@ -184,24 +211,30 @@ def refine(
     пересечений со своей сетью (reject).
     """
     placed = footprints(pl, z)
-    if not placed or not chains:
+    if not chains:
         return {}
-    tree = STRtree(placed)
+    tree = STRtree(placed) if placed else None
     gain = pl.p.num("vent_lane_refine_min_mm2")
     sweep, sstep = pl.p.num("vent_lane_sweep_mm"), pl.p.num("vent_lane_sweep_step_mm")
     ring = [k * sstep for k in range(-math.floor(sweep / sstep), math.floor(sweep / sstep) + 1)]
 
     def score(per: dict[int, float]) -> tuple[float, list[list[Pt]]]:
         shifted = offset_tree(chains, root, off, False, per)
-        return _overlap_mm2(shifted, width, tree) + _outside_mm(pl, shifted) * width, shifted
+        own = _self_overlap_mm2(shifted, width)
+        return _overlap_mm2(shifted, width, tree) + own + _outside_mm(pl, shifted) * width, shifted
 
     per: dict[int, float] = {}
     cur, shifted = score(per)
     if cur < gain:
         return {}
-    each = sorted(
-        ((_overlap_mm2([c], width, tree), i) for i, c in enumerate(shifted)), reverse=True
-    )
+
+    def branch_bad(i: int) -> float:
+        c = shifted[i]
+        others = [o for j, o in enumerate(shifted) if j != i]
+        mine = _self_overlap_mm2([c, *others], width) - _self_overlap_mm2(others, width)
+        return _overlap_mm2([c], width, tree) + mine
+
+    each = sorted(((branch_bad(i), i) for i in range(len(shifted))), reverse=True)
     for ov, i in each:
         if ov < gain:
             break

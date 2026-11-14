@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from cad_mep import aptpos, ductlanes, fixtures
+from cad_mep.bundle import halo
 from cad_mep.result import Line3D, NodeMark, Pt
 from cad_mep.risers import RiserEntry
 from cad_mep.rooms import Apartment, Shaft
@@ -262,23 +263,37 @@ def vent_shaft_node(pl: Planner, sh: Shaft, closed: dict[int, float]) -> int | N
 
 
 def grow_tree(pl: Planner, root: int, goals: list[int]) -> list[list[int]]:
-    """Пути от корня до целей по коридору; дерево растёт: каждая цель — к ближайшему узлу дерева.
+    """Пути от корня до целей по коридору (не через квартиры и лестницы); см. grow_paths."""
+    width = float(default_duct_w(LAYER["VZH"], pl.p))
+    return grow_paths(pl, root, goals, closed_nodes(pl), width)
+
+
+def grow_paths(
+    pl: Planner, root: int, goals: list[int], closed: dict[int, float], width: float
+) -> list[list[int]]:
+    """Пути от корня до целей; дерево растёт: каждая цель — к ближайшему узлу дерева.
 
     Раздельные кратчайшие пути от корня к каждой цели идут соседними рядами сетки (параллельные
     линии через один шаг сетки), поэтому следующая цель подключается к уже построенному дереву.
     Цели берутся по возрастанию цены пути от корня и остаются листьями дерева: путь к другой
-    цели через дверной узел не идёт.
+    цели через дверной узел (решётку) не идёт. v16.3: клетки вдоль дерева ближе width +
+    vent_lane_gap_mm (кроме самого дерева) дороже на vent_tree_halo_cost_mm за клетку: новая
+    ветка отходит от дерева тройником, а не идёт рядом через 50 мм (такие пары после упрощения
+    ложились внахлёст); то же дерево — и внутри квартиры (раньше там был один SPT).
     """
-    closed = closed_nodes(pl)  # путь — по коридору, не через квартиры и лестницы
-    first = spt(pl.rg, [root], set(goals), extra=closed)
+    rg = pl.rg
+    first = spt(rg, [root], set(goals), extra=closed)
     parent: dict[int, int | None] = {root: None}
     leaves = set(goals)
+    radius = width + pl.p.num("vent_lane_gap_mm")
+    cost = pl.p.num("vent_tree_halo_cost_mm")
     out: list[list[int]] = []
     for goal in sorted(set(goals), key=lambda g: (first[g], g)):
         if goal not in parent:
-            shut = {**closed, **dict.fromkeys(set(goals) - {goal}, math.inf)}  # цели — листья
+            near = {n: cost for n in halo(rg, parent.keys(), radius) if n not in parent}
+            shut = {**near, **closed, **dict.fromkeys(leaves - {goal}, math.inf)}
             src = [n for n in parent if n == root or n not in leaves]
-            tail = node_path(spt(pl.rg, src, {goal}, extra=shut), goal)
+            tail = node_path(spt(rg, src, {goal}, extra=shut), goal)
             if not tail:
                 continue
             for a, b in pairwise(tail):
@@ -425,11 +440,19 @@ def _apartments(
             continue
         n_in, _, n_mop = pl.entry[ap.idx]
         door = node_path(spt(rg, [n_mop], [n_in]), n_in)  # проход через входную дверь
-        tree = spt(rg, [n_in], [g.node for g in grilles], extra=pl.foreign(ap.idx))
+        # v16.3: дерево растёт от входа (ветки к решёткам не идут рядом друг с другом)
+        grown = grow_paths(
+            pl,
+            n_in,
+            [g.node for g in grilles],
+            pl.foreign(ap.idx),
+            pl.p.num("vent_leadin_dn_mm"),
+        )
+        by_goal = {p[-1]: p for p in grown if p}
         reached: list[Grille] = []
         paths: list[list[int]] = []
         for g in grilles:
-            path = node_path(tree, g.node)
+            path = by_goal.get(g.node, [])
             if path and door:
                 reached.append(g)
                 paths.append([*door, *path[1:]])
