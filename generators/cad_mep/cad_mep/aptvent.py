@@ -162,13 +162,16 @@ def _pick(
     квартиры (узлы сетки).
     """
     nodes: dict[tuple[str, str], int] = {}
+    closed = closed_nodes(pl)
     for s in slots:
-        n = pl.shaft_node(s.shaft)
+        n = vent_shaft_node(pl, s.shaft, closed)
         if n is None:
+            only_closed = pl.shaft_node(s.shaft) is not None
             pl.issue(
                 "vent_no_path",
-                f"{s.entry.system} {s.entry.mark}: у шахты {s.shaft.id} нет выхода в МОП — "
-                "горизонталь не построена",
+                f"{s.entry.system} {s.entry.mark}: у шахты {s.shaft.id} нет выхода в МОП"
+                + (" (рядом только лестничная клетка)" if only_closed else "")
+                + " — горизонталь не построена, вопрос к документации",
             )
             continue
         nodes[(s.shaft.id, s.key)] = n
@@ -200,9 +203,7 @@ def _pick_among(
         by_node.setdefault(nodes[(s.shaft.id, s.key)], []).append(s)
     if not by_node or not targets:
         return {}, {}
-    closed = dict.fromkeys(
-        np.nonzero((pl.node_comp > 0) & ~pl.node_mop)[0].tolist(), math.inf
-    )  # путь — по коридору, не через квартиры
+    closed = closed_nodes(pl)  # путь — по коридору, не через квартиры и лестницы
     forest = spt(rg, list(by_node), set(targets.values()), extra=closed)
     pick: dict[int, Slot] = {}
     paths: dict[int, list[int]] = {}
@@ -223,6 +224,43 @@ def _lead(pl: Planner, slot: Slot, z: float, node: int) -> None:
     pl.res.lines[-1].size = size_of(slot.entry)
 
 
+def closed_nodes(pl: Planner) -> dict[int, float]:
+    """Узлы, закрытые для коридорных деревьев вентиляции: квартиры и лестничные клетки (v16.2).
+
+    Лестничная клетка — помещение МОП, чьё название в экспликации подходит под
+    vent_closed_room_regex: коллектор вытяжки квартир через неё не идёт, даже если это
+    единственный выход шахты (тогда горизонтали нет и вопрос к документации).
+    """
+    bad = (pl.node_comp > 0) & ~pl.node_mop
+    rx = re.compile(pl.p.text("vent_closed_room_regex"), re.IGNORECASE)
+    stairs = [
+        c.id
+        for c in pl.m.comps.values()
+        if any(
+            (row := pl.L.expl.get(rl.room_id)) is not None and rx.search(row.name)
+            for rl in c.room_labels
+        )
+    ]
+    if stairs:
+        bad = bad | np.isin(pl.node_comp, stairs)
+    return dict.fromkeys(np.nonzero(bad)[0].tolist(), math.inf)
+
+
+def vent_shaft_node(pl: Planner, sh: Shaft, closed: dict[int, float]) -> int | None:
+    """Узел выхода шахты в МОП, не закрытый для вентиляции: ближайший открытый в радиусе."""
+    n = pl.shaft_node(sh)
+    if n is None or n not in closed or sh.mop_exit is None:
+        return n
+    xy = np.asarray(pl.rg.xy)
+    d = np.hypot(xy[:, 0] - sh.mop_exit[0], xy[:, 1] - sh.mop_exit[1])
+    ok = pl.node_mop & (d <= pl.p.num("shaft_node_radius_mm"))
+    if closed:
+        ok[np.fromiter(closed, dtype=np.int64)] = False
+    if not ok.any():
+        return None
+    return int(np.argmin(np.where(ok, d, np.inf)))
+
+
 def grow_tree(pl: Planner, root: int, goals: list[int]) -> list[list[int]]:
     """Пути от корня до целей по коридору; дерево растёт: каждая цель — к ближайшему узлу дерева.
 
@@ -231,9 +269,7 @@ def grow_tree(pl: Planner, root: int, goals: list[int]) -> list[list[int]]:
     Цели берутся по возрастанию цены пути от корня и остаются листьями дерева: путь к другой
     цели через дверной узел не идёт.
     """
-    closed = dict.fromkeys(
-        np.nonzero((pl.node_comp > 0) & ~pl.node_mop)[0].tolist(), math.inf
-    )  # путь — по коридору, не через квартиры
+    closed = closed_nodes(pl)  # путь — по коридору, не через квартиры и лестницы
     first = spt(pl.rg, [root], set(goals), extra=closed)
     parent: dict[int, int | None] = {root: None}
     leaves = set(goals)
@@ -299,7 +335,7 @@ def _lane_offset(
     root: Pt,
     hard: list[list[Pt]],
     z: float,
-) -> float:
+) -> tuple[float, dict[int, float]]:
     """Смещение полосы коридорного дерева (v16: с учётом ширины короба, ductlanes).
 
     hard — линии своей сети: новых пересечений с ними быть не должно. Кандидаты — смещение слоя,
@@ -314,18 +350,42 @@ def _lane_offset(
     offs = ductlanes.candidates(
         pl, base, width, [base * m for m in pl.p.nums("vent_lane_try_mult")]
     )
-    reject = [
-        crossing_count(hard + offset_tree(chains, root, off, False), tol) > was_hard for off in offs
-    ]
+
+    def reject(off: float) -> bool:
+        return crossing_count(hard + offset_tree(chains, root, off, False), tol) > was_hard
+
     best = ductlanes.best_offset(pl, chains, root, width, z, offs, base, reject)
     if best is not None:
-        return best
+        chosen = best
+
+        def reject_per(per: dict[int, float]) -> bool:
+            moved = offset_tree(chains, root, chosen, False, per)
+            return crossing_count(hard + moved, tol) > was_hard
+
+        return best, ductlanes.refine(pl, chains, root, width, z, best, reject_per)
     pl.issue(
         "vent_lane_crossing",
         f"{layer}: полоса коридорного дерева пересекает линии своей сети при всех пробных "
         "смещениях, оставлено смещение слоя",
     )
-    return base
+    return base, {}
+
+
+def _inner_lane(pl: Planner, chains: list[list[Pt]], ai: int, z: float) -> list[list[Pt]]:
+    """Полоса дерева внутри квартиры (v16.2): VZH и МО шли от входной двери к кухне одной линией.
+
+    Дерево от МОП-стороны входной двери смещается целиком (и ветками — ductlanes.refine) туда, где
+    оно меньше ложится на уже проложенные трубы вентиляции на этой отметке и не уходит в стену;
+    без наложений остаётся на месте. Концы у решёток возвращаются на узлы решёток.
+    """
+    if not chains:
+        return chains
+    root = pl.node_xy(pl.entry[ai][2])
+    width = pl.p.num("vent_leadin_dn_mm")
+    offs = ductlanes.candidates(pl, 0.0, width)
+    off = ductlanes.best_offset(pl, chains, root, width, z, offs, 0.0) or 0.0
+    per = ductlanes.refine(pl, chains, root, width, z, off)
+    return offset_tree(chains, root, off, False, per)
 
 
 def _apartments(
@@ -420,12 +480,12 @@ def _apartments(
         chains = tree_chains(rg, grow_tree(pl, n0, [corridor[a][-1] for a in apt_ids]), pl.simplify)
         root = pl.node_xy(n0)
         hard = [c for n, c in fixed if n is None or n == net]
-        off = _lane_offset(pl, layer, chains, root, hard, z)
+        off, per = _lane_offset(pl, layer, chains, root, hard, z)
         base = pl.offsets.get(layer, 0.0)
         pl.offsets[layer] = off  # add_chains берёт смещение слоя из planner
         try:
             first = len(pl.res.lines)
-            pl.add_chains(layer, chains, z, None, root)
+            pl.add_chains(layer, chains, z, None, root, per=per)
         finally:
             pl.offsets[layer] = base
         for ln in pl.res.lines[lead_from:]:
@@ -436,7 +496,7 @@ def _apartments(
     for ai in sorted(pick):
         ap, slot = pl.m.apts[ai], pick[ai]
         reached, paths = inner[ai]
-        for ch in tree_chains(rg, paths, pl.simplify):
+        for ch in _inner_lane(pl, tree_chains(rg, paths, pl.simplify), ai, z):
             pl.res.lines.append(
                 Line3D(layer, [(x, y, z) for x, y in ch], ai, "route", net=_net_of(slot))
             )

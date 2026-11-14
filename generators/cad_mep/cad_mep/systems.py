@@ -174,10 +174,14 @@ class Planner:
         root: Pt,
         drops: dict[tuple[int, int], float] | None = None,
         tips: bool = False,
+        per: dict[int, float] | None = None,
     ) -> None:
-        """Цепочки дерева слоя со смещением слоя; стыки на тройниках и концы — без разрывов."""
+        """Цепочки дерева слоя со смещением слоя; стыки на тройниках и концы — без разрывов.
+
+        per — своё смещение отдельных цепочек (номер цепочки -> смещение), v16.2.
+        """
         off = self.offsets.get(layer, 0.0)
-        for ch, oc in zip(chains, offset_tree(chains, root, off, tips), strict=True):
+        for ch, oc in zip(chains, offset_tree(chains, root, off, tips, per), strict=True):
             pts3: list[Pt3] = [(x, y, z) for x, y in oc]
             if drops:
                 for end in (0, -1):
@@ -290,6 +294,18 @@ class Planner:
     # ---------- подготовка узлов (чтобы деревья путей считались один раз с общим набором целей)
     def _prepare(self) -> None:
         m, rg = self.m, self.rg
+        if m.lifts:
+            names = ", ".join(f"{lf.label} ({lf.area_m2:.1f} м²)" for lf in m.lifts)
+            self.issue(
+                "lift_shaft_closed",
+                f"справка: шахты лифтов, слитые на плане с холлом, закрыты для трасс: {names}",
+            )
+        for miss in m.lift_misses:
+            self.issue(
+                "lift_shaft_not_separated",
+                f"лифт {miss.label}: {miss.reason} — трассы могут пройти через шахту, "
+                "проверить по плану",
+            )
         self.ov_mop = [
             s for s in m.shafts if "ОВ" in s.systems and s.place == "mop" and s.has_contour
         ]
@@ -540,6 +556,7 @@ class Planner:
         elif not any(e.system == "K1" for e in self.registry):
             aptsewer.place_risers(self)
         self.finalize_risers()
+        aircond.under_ducts(self)  # v16.2: фреон не сквозь короб — по окончательным подводкам
         aptsewer.route(self)  # К1 в квартирах: позиции стояков известны после finalize_risers
         return self.res
 

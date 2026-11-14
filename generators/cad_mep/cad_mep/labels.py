@@ -74,6 +74,7 @@ class Labels:
     fallback: bool = False  # резервный режим: марок по room_id_regex на плане нет
     circles: list[RoomCircle] = field(default_factory=list)  # только резервный режим
     plan_areas: dict[str, float] = field(default_factory=dict)  # «14/3» -> площадь с плана, м²
+    lifts: list[Word] = field(default_factory=list)  # подписи лифтов на плане («Л5»), v16.2
 
 
 WHOLE_PART_CODES = ("ПД",)  # шифр только целым токеном: «ПД», «ПД/ОВ»; не «ПД-3», «ПДx», «ОВПД»
@@ -97,9 +98,13 @@ def split_shaft_text(text: str, codes: tuple[str, ...]) -> list[str] | None:
 
 def parse_plan(words: list[Word], params: Params) -> Labels:
     room_re = re.compile(params.text("room_id_regex"))
+    lift_re = re.compile(params.text("lift_label_regex"))
     codes = tuple(sorted(params.texts("shaft_codes"), key=lambda c: (-len(c), c)))
     labels = Labels()
     for w in words:
+        if lift_re.match(w.text):
+            labels.lifts.append(w)
+            continue
         m = room_re.match(w.text)
         if m:
             mop = m.group(3) == "."

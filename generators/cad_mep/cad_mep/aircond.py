@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from dataclasses import dataclass, replace
@@ -21,8 +22,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
+from shapely import STRtree
 from shapely.geometry import LineString, Point
 
+from cad_mep import ductlanes
 from cad_mep.bundle import Bundle, far_to_near
 from cad_mep.dxfin import Door
 from cad_mep.labels import Word
@@ -31,6 +34,7 @@ from cad_mep.params import Params
 from cad_mep.result import Line3D, NodeMark, Pt, Pt3
 from cad_mep.rooms import Apartment, DoorLink, Shaft
 from cad_mep.route import RouteGrid, build_grid, node_path, spt, tree_chains
+from cad_mep.routes3d import half_extent
 
 if TYPE_CHECKING:
     from cad_mep.systems import Planner
@@ -394,6 +398,57 @@ def _shift_bundle(g: Grid2, lay: Layout, shift: float, span: float, approach: fl
                 lay.offs[j][0][k] += shift
 
 
+def _pick_shift(pl: Planner, g: Grid2, lay: Layout, n: int, span: float) -> None:
+    """Смещение пучка в МОП (v16.2): меньше всего ложится на короба вентиляции и ДП.
+
+    Раньше — постоянное layer_offset_mm M-KV-FR (0, по оси коридора, где идут короба): фреон
+    оказывался внутри короба. Кандидаты — смещение слоя и плотный ряд vent_lane_sweep_mm;
+    оценка — площадь в плане, где полосы пучка (с изоляцией и ac_duct_gap_mm) ложатся на короба
+    той же высоты; при равенстве — ближе к смещению слоя. Остаток решают утки под коробом.
+    """
+    p = pl.p
+    base = pl.offsets.get(FR, 0.0)
+    approach = p.num("ac_approach_max_mm")
+    z = pl.levels.slab_bottom_mm - p.num("ac_axis_below_slab_mm")
+    dn = pl.design.nums("cooling", "pipes_mm") if pl.design is not None else None
+    probe = Line3D(FR, [], None, "route", dn_mm=round(max(dn[0])) if dn else None)
+    r = half_extent(probe, p)[0] + p.num("ac_duct_gap_mm")
+    boxes = [b for b, lo, hi in ductlanes.duct_boxes(pl) if lo < z + r and hi > z - r]
+    start = copy.deepcopy(lay.offs)
+    if not boxes:
+        _shift_bundle(g, lay, base, span, approach)
+        return
+    tree = STRtree(boxes)
+    sweep, sstep = p.num("vent_lane_sweep_mm"), p.num("vent_lane_sweep_step_mm")
+    count = math.floor(sweep / sstep)
+    shifts = [base] + [k * sstep for k in range(-count, count + 1)]
+    detour = p.num("ac_shift_detour_weight")
+    best: tuple[int, float, float] | None = None
+    plain: float | None = None
+    for sh in shifts:
+        lay.offs = copy.deepcopy(start)
+        _shift_bundle(g, lay, sh, span, approach)
+        area = length = 0.0
+        for j in range(n):
+            lane = _lane(lay, j)
+            if len(lane) < 2:
+                continue
+            body = LineString(lane).buffer(r, cap_style="flat")
+            length += float(LineString(lane).length)
+            for k in tree.query(body):
+                area += float(body.intersection(boxes[int(k)]).area)
+        if plain is None:
+            plain = length  # первый кандидат — смещение слоя
+        # частично смещённый пучок даёт петли-отростки: лишняя длина — как наложение полосой
+        # шириной трубы с весом ac_shift_detour_weight
+        bad = area + max(length - plain, 0.0) * 2 * r * detour
+        key = (round(bad / 2500.0), abs(sh - base), sh)
+        if best is None or key < best:
+            best = key
+    lay.offs = copy.deepcopy(start)
+    _shift_bundle(g, lay, best[2] if best is not None else base, span, approach)
+
+
 def _fr_lines(
     pl: Planner, g: Grid2, niche: Niche, apts: list[tuple[Apartment, int]], units: list[int]
 ) -> list[Line3D]:
@@ -430,9 +485,8 @@ def _fr_lines(
     free, items = free[:n], items[:n]
     lay_u = Layout(rg, [unit_paths[u] for u in free], [1] * n, step, snap)
     lay_a = Layout(rg, [reached[tg] for _, tg in items], [1] * n, step, snap)
-    shift = pl.offsets.get(FR, 0.0)
     span = n * step / 2
-    _shift_bundle(g, lay_a, shift, span, p.num("ac_approach_max_mm"))
+    _pick_shift(pl, g, lay_a, n, span)
     lanes_u = [_lane(lay_u, j) for j in range(n)]
     lanes_a = [_lane(lay_a, j) for j in range(n)]
     root = g.xy(niche.root)
@@ -472,6 +526,10 @@ def _fr_lines(
                 c = cost(trial)
                 if c < best_cost:
                     best, best_cost, improved = trial, c, True
+    plan = [joined(ju, ja) for ju, ja in best]
+    cut = [_cut_uturns(q, p.num("ac_uturn_max_mm")) for q in plan]
+    if _crossings(cut, root) <= _crossings(plan, root):
+        plan = cut
     z_axis = pl.levels.slab_bottom_mm - p.num("ac_axis_below_slab_mm")
     z_over = pl.zf + p.num("ac_door_top_mm") + p.num("ac_over_door_gap_mm")
     z_door = z_over
@@ -485,9 +543,8 @@ def _fr_lines(
     z_conn = pl.zf + p.num("ac_unit_conn_mm")
     stub = p.num("ac_apt_stub_mm")
     out: list[Line3D] = []
-    for ju, ja in best:
+    for (_ju, ja), xy in zip(best, plan, strict=True):
         ap = items[ja][0]
-        xy = joined(ju, ja)
         ux, uy = xy[0]
         pts: list[Pt3] = [(ux, uy, z_conn)] + [(x, y, z_axis) for x, y in xy]
         door = ap.entry_door
@@ -519,6 +576,37 @@ def _fr_lines(
         pl.res.nodes.append(
             NodeMark("M-NODE", "unit", (ux, uy), z_conn, ap.idx, "cooling", niche.label)
         )
+    return out
+
+
+def _cut_uturns(pts: list[Pt], h_max: float) -> list[Pt]:
+    """Срезка возвратов «П» в ортогональной ломаной (v16.2): A→B→C→D, где CD назад вдоль AB, а
+    поперечный BC не длиннее h_max, — короткий из AB и CD срезается, излом переносится.
+
+    Так у пучка фреона пропадает отросток до двери ниши и обратно, когда дверь ниши (корень
+    пучка) лежит в стороне от пути: полоса блока и полоса квартиры встречаются там, где пути
+    расходятся. Концы ломаной не меняются.
+    """
+    out = list(pts)
+    i = 0
+    while i + 3 < len(out):
+        a, b, c, d = out[i], out[i + 1], out[i + 2], out[i + 3]
+        lab, lbc, lcd = math.dist(a, b), math.dist(b, c), math.dist(c, d)
+        if min(lab, lbc, lcd) < 1e-6 or lbc > h_max:
+            i += 1
+            continue
+        u = ((b[0] - a[0]) / lab, (b[1] - a[1]) / lab)
+        w = ((d[0] - c[0]) / lcd, (d[1] - c[1]) / lcd)
+        if u[0] * w[0] + u[1] * w[1] > -0.999:
+            i += 1
+            continue
+        if lcd <= lab:  # конец «П» короче: излом на AB напротив D
+            mid = (b[0] - u[0] * lcd, b[1] - u[1] * lcd)
+        else:  # начало короче: поперечный ход сразу из A
+            mid = (a[0] + c[0] - b[0], a[1] + c[1] - b[1])
+        out[i + 1 : i + 3] = [mid]
+        out = [q for k, q in enumerate(out) if k == 0 or math.dist(q, out[k - 1]) > 1e-6]
+        i = max(i - 2, 0)
     return out
 
 
@@ -774,4 +862,18 @@ def run(pl: Planner) -> None:
             "ac_ei_box",
             f"справка: фреон по МОП (коридор, лифтовой холл) {mop_m:.1f} м в плане — "
             "участок в глухом коробе EI (СП 60, п. 8.18)",
+        )
+
+
+def under_ducts(pl: Planner) -> None:
+    """Утки фреона под коробами (v16.2) — после finalize_risers: подводки коробов от стояков
+    к тому времени уже на местах стояков и без косых отрезков."""
+    lines = [ln for ln in pl.res.lines if ln.layer == FR and ln.kind != "riser"]
+    gap = pl.p.num("ac_duct_gap_mm")
+    dips = ductlanes.pipes_under_ducts(pl, lines, gap)
+    if dips:
+        pl.issue(
+            "ac_duct_dip",
+            f"справка: фреон пересекает короба вентиляции и ДП в {dips} местах — проходит "
+            f"под коробом «уткой» с зазором {gap:.0f} мм (уточнить в РД)",
         )

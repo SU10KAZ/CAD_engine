@@ -79,6 +79,9 @@ def build_grid(m: Model, doors: list[Door], params: Params) -> RouteGrid:
     zone = raster_polys(m.gr, [d.barrier(0.0, params.num("door_zone_half_t_mm")) for d in doors])
     pas_f |= zone & m.foot
     m.virtual_openings = _virtual_openings(m, params, pas_f)
+    if m.lift_mask is not None:  # v16.2: шахта лифта, слитая с холлом, — не трасса
+        pas_f &= ~m.lift_mask
+        rooms_f &= ~m.lift_mask
     ny, nx = (pas_f.shape[0] // ratio) * ratio, (pas_f.shape[1] // ratio) * ratio
 
     def coarse(fine_mask: BoolArr) -> BoolArr:

@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from itertools import pairwise
 
 from cad_mep.result import Pt
@@ -95,14 +95,20 @@ def _trim_overlap(child: list[Pt], end: Pt, u_par: Pt) -> None:
 
 
 def offset_tree(
-    chains: Sequence[Sequence[Pt]], root: Pt, off: float, tips: bool = False
+    chains: Sequence[Sequence[Pt]],
+    root: Pt,
+    off: float,
+    tips: bool = False,
+    per: Mapping[int, float] | None = None,
 ) -> list[list[Pt]]:
     """Смещённые цепочки в том же порядке и с тем же направлением, что на входе.
 
     tips — концы-цели остаются смещёнными (тупик ветки), иначе к цели добавляется короткий
-    отрезок на исходную точку.
+    отрезок на исходную точку. per — своё смещение цепочки по её номеру во входе (v16.2: ветка
+    короба уходит со своей полосы, где она ложится на чужой короб); стыковка на тройниках та же.
     """
-    if abs(off) < EPS or not chains:
+    per = per or {}
+    if (abs(off) < EPS and all(abs(v) < EPS for v in per.values())) or not chains:
         return [list(c) for c in chains]
     at: dict[KeyT, list[int]] = {}
     for i, c in enumerate(chains):
@@ -136,8 +142,8 @@ def offset_tree(
     for i in order:
         par = parent[i]
         sign[i] = _side(oriented[i]) if par is None else sign[par]
-    shifted = {i: offset_pts(oriented[i], off * sign[i]) for i in oriented}
-    limit = max(4 * abs(off), 300.0)
+    shifted = {i: offset_pts(oriented[i], per.get(i, off) * sign[i]) for i in oriented}
+    limit = max(4 * max([abs(off), *map(abs, per.values())]), 300.0)
     kids: dict[int, list[int]] = {}
     for i in order:
         p = parent[i]

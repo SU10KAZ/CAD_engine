@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import pairwise
 from typing import TYPE_CHECKING
 
@@ -20,7 +20,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 from cad_mep.result import Line3D, Pt
-from cad_mep.routes3d import default_duct_w, parse_size
+from cad_mep.routes3d import default_duct_w, half_extent, parse_size
 from cad_mep.treeoff import offset_tree
 
 if TYPE_CHECKING:
@@ -109,11 +109,16 @@ def _overlap_mm2(chains: Sequence[Sequence[Pt]], width: float, tree: STRtree | N
 
 
 def candidates(pl: Planner, base: float, width: float, extra: Sequence[float] = ()) -> list[float]:
-    """Смещения-кандидаты: смещение слоя, extra и сдвиги на шаг «ширина + зазор» в обе стороны."""
+    """Смещения-кандидаты: смещение слоя, extra, сдвиги на шаг «ширина + зазор» в обе стороны и
+    (v16.2) плотный перебор поперёк коридора от −vent_lane_sweep_mm до +vent_lane_sweep_mm с шагом
+    vent_lane_sweep_step_mm: свободная полоса между уже проложенными коробами находится, даже
+    если она не кратна шагу от смещения слоя."""
     pitch = width + pl.p.num("vent_lane_gap_mm")
     out = [base, *extra]
     for k in range(1, pl.p.count("vent_lane_try_steps") + 1):
         out += [base + k * pitch, base - k * pitch]
+    sweep, sstep = pl.p.num("vent_lane_sweep_mm"), pl.p.num("vent_lane_sweep_step_mm")
+    out += [k * sstep for k in range(-math.floor(sweep / sstep), math.floor(sweep / sstep) + 1)]
     seen: list[float] = []
     for v in out:
         if all(abs(v - s) > 1.0 for s in seen):
@@ -129,26 +134,92 @@ def best_offset(
     z: float,
     offsets: Sequence[float],
     base: float,
-    reject: Sequence[bool] = (),
+    reject: Callable[[float], bool] | None = None,
 ) -> float | None:
     """Смещение из offsets с наименьшим наложением, выходом в стену и отходом от base.
 
-    reject[i] — кандидат i не годится (новые пересечения со своей сетью). Все отвергнуты — None.
+    reject(off) — кандидат не годится (новые пересечения со своей сетью); проверяется по порядку
+    качества, до первого годного. Все отвергнуты — None.
     """
     placed = footprints(pl, z)
     tree = STRtree(placed) if placed else None
-    best: tuple[float, float, float, float] | None = None
-    for i, off in enumerate(offsets):
-        if i < len(reject) and reject[i]:
-            continue
+    keys: list[tuple[int, int, float, float]] = []
+    for off in offsets:
         shifted = offset_tree(chains, root, off, False) if abs(off) > 1e-6 else list(chains)
         overlap = _overlap_mm2(shifted, width, tree)
         # наложение и выход в стену — в одних единицах (мм²): выход × ширина короба
         bad = overlap + _outside_mm(pl, shifted) * width
-        key = (round(bad / 10000.0), abs(off - base), off, 0.0)
-        if best is None or key < best:
-            best = key
-    return None if best is None else best[2]
+        # косой отрезок (ветка, идущая назад вдоль родителя, ушла на другую сторону) — в конец
+        skew = 1 if abs(off) > 1e-6 and _diagonal(shifted) else 0
+        keys.append((skew, round(bad / 10000.0), abs(off - base), off))
+    for _skew, _bad, _dist, off in sorted(keys):
+        if reject is None or not reject(off):
+            return off
+    return None
+
+
+def _diagonal(chains: Sequence[Sequence[Pt]]) -> bool:
+    """Есть косой отрезок (не по осям) — так бывает, если ветка-продолжение ушла с полосы."""
+    return any(
+        abs(b[0] - a[0]) > 1.0 and abs(b[1] - a[1]) > 1.0 for ch in chains for a, b in pairwise(ch)
+    )
+
+
+def refine(
+    pl: Planner,
+    chains: Sequence[Sequence[Pt]],
+    root: Pt,
+    width: float,
+    z: float,
+    off: float,
+    reject: Callable[[dict[int, float]], bool] | None = None,
+) -> dict[int, float]:
+    """Свои смещения веток дерева, которые при общем смещении off ложатся на чужие короба (v16.2).
+
+    Общее смещение одно на дерево, а ветки разных систем идут по разным рядам сетки: часть
+    веток остаётся на чужом коробе. Ветки — по убыванию наложения; для ветки перебирается
+    плотный ряд смещений (vent_lane_sweep_mm), остальные — как есть. Берётся вариант с
+    наименьшим наложением всего дерева (стыковка на тройниках меняет соседей) и выходом в стену,
+    если он лучше хотя бы на vent_lane_refine_min_mm2, без косых отрезков и без новых
+    пересечений со своей сетью (reject).
+    """
+    placed = footprints(pl, z)
+    if not placed or not chains:
+        return {}
+    tree = STRtree(placed)
+    gain = pl.p.num("vent_lane_refine_min_mm2")
+    sweep, sstep = pl.p.num("vent_lane_sweep_mm"), pl.p.num("vent_lane_sweep_step_mm")
+    ring = [k * sstep for k in range(-math.floor(sweep / sstep), math.floor(sweep / sstep) + 1)]
+
+    def score(per: dict[int, float]) -> tuple[float, list[list[Pt]]]:
+        shifted = offset_tree(chains, root, off, False, per)
+        return _overlap_mm2(shifted, width, tree) + _outside_mm(pl, shifted) * width, shifted
+
+    per: dict[int, float] = {}
+    cur, shifted = score(per)
+    if cur < gain:
+        return {}
+    each = sorted(
+        ((_overlap_mm2([c], width, tree), i) for i, c in enumerate(shifted)), reverse=True
+    )
+    for ov, i in each:
+        if ov < gain:
+            break
+        mine = per.get(i, off)
+        best_val, best_off = cur, mine
+        for o in ring:
+            if abs(o - mine) < 1.0:
+                continue
+            trial = {**per, i: o}
+            val, sh = score(trial)
+            if val + gain > best_val or _diagonal(sh):
+                continue
+            if reject is not None and reject(trial):
+                continue
+            best_val, best_off = val, o
+        if best_off != mine:
+            per[i], cur = best_off, best_val
+    return per
 
 
 # кто уходит вниз на пересечении: больший ранг; при равенстве — линия, проложенная позже
@@ -267,3 +338,93 @@ def _apply_dips(
         if not clean or math.dist(v, clean[-1]) > 1e-6:
             clean.append(v)
     return clean
+
+
+def duct_boxes(pl: Planner) -> list[tuple[Polygon, float, float]]:
+    """Горизонтальные участки коробов: полигон в плане и диапазон высот (низ, верх), мм."""
+    out: list[tuple[Polygon, float, float]] = []
+    for ln in pl.res.lines:
+        if ln.layer not in DUCT_LAYERS or ln.kind == "riser":
+            continue
+        half_w, half_h = half_extent(ln, pl.p)
+        for a, b in pairwise(ln.pts):
+            if abs(a[2] - b[2]) > 1.0 or math.hypot(b[0] - a[0], b[1] - a[1]) < 1.0:
+                continue
+            poly = LineString([a[:2], b[:2]]).buffer(half_w, cap_style="flat")
+            if isinstance(poly, Polygon) and not poly.is_empty:
+                out.append((poly, a[2] - half_h, a[2] + half_h))
+    return out
+
+
+def pipes_under_ducts(pl: Planner, lines: Sequence[Line3D], gap: float) -> int:
+    """Трубы (фреон) не проходят сквозь короб (v16.2): «утка» под коробом с зазором gap.
+
+    Горизонтальный участок трубы на высоте короба, чей габарит (с изоляцией) в плане ближе gap
+    к коробу, на этом промежутке опускается так, чтобы верх трубы был на gap ниже низа короба;
+    вертикали — на краях промежутка. Возвращает число уток.
+    """
+    boxes = duct_boxes(pl)
+    if not boxes:
+        return 0
+    tree = STRtree([b[0] for b in boxes])
+    count = 0
+    for ln in lines:
+        r = half_extent(ln, pl.p)[0]
+        out: list[tuple[float, float, float]] = [ln.pts[0]]
+        for p, q in pairwise(ln.pts):
+            seg = LineString([p[:2], q[:2]])
+            if abs(p[2] - q[2]) > 1.0 or seg.length < 1.0:
+                out.append(q)
+                continue
+            near: list[tuple[float, float, float, float]] = []  # (t0, t1, низ, верх) коробов
+            for j in tree.query(seg.buffer(r + gap)):
+                poly, lo, hi = boxes[int(j)]
+                hit = seg.intersection(poly.buffer(r + gap))
+                for g in getattr(hit, "geoms", [hit]):
+                    if g.is_empty or g.length < 1.0:
+                        continue
+                    ts = [seg.project(Point(c)) for c in g.coords]
+                    near.append((min(ts), max(ts), lo, hi))
+            merged: list[list[float]] = []
+            for t0, t1, lo, hi in sorted(near):
+                if hi + gap <= p[2] - r or lo - gap >= p[2] + r:
+                    continue  # короб выше или ниже трубы
+                if merged and t0 <= merged[-1][1] + gap:
+                    merged[-1][1] = max(merged[-1][1], t1)
+                    merged[-1][2] = min(merged[-1][2], lo - gap - r)
+                else:
+                    merged.append([t0, t1, lo - gap - r])
+            for span in merged:  # утка не должна задеть короба ниже (их утки) на своём промежутке
+                moved = True
+                while moved:
+                    moved = False
+                    for t0, t1, lo, hi in near:
+                        if t1 < span[0] or t0 > span[1]:
+                            continue
+                        if lo - gap < span[2] + r and hi + gap > span[2] - r:
+                            span[2], moved = lo - gap - r, True
+            for t0, t1, zl in merged:
+                a, b = seg.interpolate(t0), seg.interpolate(t1)
+                out += [
+                    (a.x, a.y, p[2]),
+                    (a.x, a.y, zl),
+                    (b.x, b.y, zl),
+                    (b.x, b.y, p[2]),
+                ]
+                count += 1
+            out.append(q)
+        clean: list[tuple[float, float, float]] = []
+        for v in out:
+            if clean and math.dist(v, clean[-1]) <= 1e-6:
+                continue
+            # подъём и тут же спуск в одной точке (утки соседних участков на углу) — остаётся низ
+            if (
+                len(clean) >= 2
+                and math.dist(v, clean[-2]) <= 1e-6
+                and math.hypot(v[0] - clean[-1][0], v[1] - clean[-1][1]) <= 1e-6
+            ):
+                clean.pop()
+                continue
+            clean.append(v)
+        ln.pts = clean
+    return count

@@ -200,7 +200,8 @@ def _dp(pl: Planner) -> None:
             width = ductlanes.duct_width(pl, _route(chains[0], z, size))
             offs = ductlanes.candidates(pl, 0.0, width)
             off = ductlanes.best_offset(pl, chains, root, width, z, offs, 0.0) or 0.0
-            shifted = offset_tree(chains, root, off, False) if abs(off) > 1e-6 else chains
+            per = ductlanes.refine(pl, chains, root, width, z, off)  # v16.2: ветки со своей полосой
+            shifted = offset_tree(chains, root, off, False, per)
             for ch in shifted:
                 pl.res.lines.append(_route(ch, z, size))
         pl.res.nodes.append(NodeMark("M-NODE", "grille", pl.node_xy(end), z, None, "smoke"))

@@ -8,6 +8,7 @@ import numpy as np
 from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
+from cad_mep import lifts as lifts_mod
 from cad_mep.dxfin import Door, DxfShaft
 from cad_mep.labels import Labels, RoomLabel, ShaftLabel, is_apartment_word_mark
 from cad_mep.params import Params
@@ -97,6 +98,10 @@ class Model:
     notes: list[str] = field(default_factory=list)
     virtual_openings: list[dict[str, object]] = field(default_factory=list)
     orphans: list[int] = field(default_factory=list)  # помещения без марок вне квартир
+    # v16.2: шахты лифтов, слитые с холлом (нет дверного блока), — непроходимы для трасс
+    lift_mask: BoolArr | None = None
+    lifts: list[lifts_mod.Lift] = field(default_factory=list)
+    lift_misses: list[lifts_mod.LiftMiss] = field(default_factory=list)
 
 
 def build_hull(
@@ -184,7 +189,23 @@ def build(
             c.kind = "shaft"
         elif c.area_m2 < params.num("min_room_area_m2"):
             c.kind = "tiny"
-    return Model(gr, walls, foot, lab, comps, shafts, {}, [], hull, edist)
+    mop_ids = {c.id for c in comps.values() if c.kind == "mop"}
+    lift_mask, lifts, misses = lifts_mod.carve(lab, mop_ids, labels.lifts, step, params)
+    return Model(
+        gr,
+        walls,
+        foot,
+        lab,
+        comps,
+        shafts,
+        {},
+        [],
+        hull,
+        edist,
+        lift_mask=lift_mask if lifts else None,
+        lifts=lifts,
+        lift_misses=misses,
+    )
 
 
 def _assign_dxf_contours(
@@ -476,6 +497,8 @@ def classify_shafts(m: Model, params: Params) -> None:
     adj = params.num("shaft_mop_adj_mm")
     apt_adj = params.num("shaft_apt_adj_mm")
     mop_mask = lookup_mask(m.lab, [c.id for c in m.comps.values() if c.kind == "mop"])
+    if m.lift_mask is not None:  # v16.2: выход шахты в МОП — не через шахту лифта
+        mop_mask &= ~m.lift_mask
     table = np.zeros(int(m.lab.max()) + 1, dtype=np.int16)
     for c in m.comps.values():
         if c.apt:
@@ -483,6 +506,7 @@ def classify_shafts(m: Model, params: Params) -> None:
     apt_lab = table[m.lab]
     near_mop = nearest_true(mop_mask, int(np.ceil(adj / step)))
     near_apt = nearest_true(apt_lab > 0, int(np.ceil(apt_adj / step)))
+    mop_codes = set(params.texts("shaft_mop_only_codes"))
     for sh in m.shafts:
         if sh.comp is None:
             sh.place = "unknown"
@@ -492,7 +516,10 @@ def classify_shafts(m: Model, params: Params) -> None:
         j = int(np.argmin(near_apt.dist[ys, xs]))
         dm = float(near_mop.dist[ys[i], xs[i]]) * step
         da = float(near_apt.dist[ys[j], xs[j]]) * step
-        if dm <= adj and dm <= da:
+        # шахты ДУ, подпора и ПК обслуживают только МОП: при МОП в пределах adj — выход в МОП,
+        # даже если квартира за стеной на клетку ближе (v16.2: раньше «выручала» шахта лифта)
+        mop_only = any(code in mop_codes for code in sh.systems)
+        if dm <= adj and (dm <= da or mop_only):
             sh.place = "mop"
             sh.mop_exit = m.gr.xy(int(near_mop.iy[ys[i], xs[i]]), int(near_mop.ix[ys[i], xs[i]]))
         elif da <= apt_adj:

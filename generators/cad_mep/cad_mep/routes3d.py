@@ -105,6 +105,16 @@ def _insulation(ln: Line3D, params: Params) -> int:
     return round(params.num_map(name).get(ln.layer, 0.0))
 
 
+def half_extent(ln: Line3D, params: Params) -> tuple[float, float]:
+    """Половина габарита горизонтали с изоляцией: (в плане, по высоте), мм — как в routes3d."""
+    shape, dn, w, h, _src = _section(ln, params)
+    ins = float(_insulation(ln, params))
+    if shape == "rect" and w is not None and h is not None:
+        return w / 2 + ins, h / 2 + ins
+    d = float(dn or 0)
+    return d / 2 + ins, d / 2 + ins
+
+
 def polylines_of(
     res: Result, shift: tuple[float, float], levels: Levels, params: Params
 ) -> list[RoutePolyline]:
