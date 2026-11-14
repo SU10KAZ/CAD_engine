@@ -148,3 +148,39 @@ def test_door_in_ring_gap_is_ok(tmp_path: Path) -> None:
     assert _f(op["width_mm"]) == pytest.approx(900, abs=2)
     assert op["host_id"] == con_id
     assert op["adjacent_ids"] == [con_id]
+
+
+def test_collapsed_construction_does_not_break_gap_search() -> None:
+    """Схлопнутая конструкция (нулевая площадь) на линии поиска разрыва пропускается, не роняя лист.
+
+    Её пересечение с линией — пустой отрезок без точек (АР1.2 л.6 ЖК Знаки, v1.14.1: IndexError).
+    """
+    import numpy as np
+    from shapely import STRtree
+
+    from cad_walls.constructions import Construction
+    from cad_walls.openings import _solid_runs
+
+    def con(cid: str, polygon: Polygon) -> Construction:
+        return Construction(
+            id=cid,
+            kind="masonry",
+            family="masonry",
+            polygon=polygon,
+            axis=[[(0.0, 0.0), (10.0, 0.0)]],
+            thickness_measured=100.0,
+            thickness_nominal=100.0,
+            length_axis=10.0,
+        )
+
+    cons = [
+        con("wall", box(0, -50, 2000, 50)),
+        con("collapsed", Polygon([(2500, -50), (2500, 0), (2500, 50), (2500, -50)])),
+        con("next", box(2900, -50, 5000, 50)),
+    ]
+    tree = STRtree([c.polygon for c in cons])
+    runs = _solid_runs(np.array([0.0, 0.0]), np.array([1.0, 0.0]), -100, 6000, cons, tree)
+    assert [(round(a), round(b), cons[o].id, cons[e].id) for a, b, o, e in runs] == [
+        (0, 2000, "wall", "wall"),
+        (2900, 5000, "next", "next"),
+    ]

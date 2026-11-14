@@ -637,7 +637,8 @@ def _solid_runs(
     raw: list[tuple[float, float, int]] = []
     for j in tree.query(line, predicate="intersects"):
         for g in shapely.get_parts(cons[int(j)].polygon.intersection(line)):
-            if g.geom_type != "LineString":
+            # Схлопнутый многоугольник (нулевая площадь) даёт пустой отрезок: точек нет.
+            if g.geom_type != "LineString" or g.is_empty:
                 continue
             ss = sorted(float((np.asarray(xy, dtype=np.float64) - origin) @ d) for xy in g.coords)
             raw.append((ss[0], ss[-1], int(j)))
