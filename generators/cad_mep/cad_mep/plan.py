@@ -33,12 +33,37 @@ def read_json(path: Path, code: str) -> object:
         raise MepError(code, f"{path.name}: не читается ({exc})") from exc
 
 
-def read_scale(path: Path) -> float:
+def _positive(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if value > 0 and math.isfinite(value) else None
+
+
+def read_scale_source(path: Path) -> tuple[float, str]:
+    """Масштаб вида (мм на пт PDF) и поле scale.json, из которого он взят.
+
+    `scale_used_for_geometry` движок пишет при калибровке человеком и при повторе с прежним
+    масштабом. Масштаб, определённый движком по размерным цепочкам (ADR-0045 Quantor), остаётся в
+    `mm_per_pdf_point_fitted`: им построена геометрия DXF, когда `source = dimension_chains` и
+    проверки размеров прошли (`status = dimension_checks_passed`). Других запасных путей нет.
+    """
     raw = read_json(path, "scale_invalid")
-    value = raw.get("scale_used_for_geometry") if isinstance(raw, dict) else None
-    if isinstance(value, bool) or not isinstance(value, int | float) or not value > 0:
-        raise MepError("scale_invalid", "scale.json: нет положительного scale_used_for_geometry")
-    return float(value)
+    data = raw if isinstance(raw, dict) else {}
+    used = _positive(data.get("scale_used_for_geometry"))
+    if used is not None:
+        return used, "scale_used_for_geometry"
+    fitted = _positive(data.get("mm_per_pdf_point_fitted"))
+    if (
+        fitted is not None
+        and data.get("source") == "dimension_chains"
+        and data.get("status") == "dimension_checks_passed"
+    ):
+        return fitted, "mm_per_pdf_point_fitted"
+    raise MepError("scale_invalid", "scale.json: нет положительного scale_used_for_geometry")
+
+
+def read_scale(path: Path) -> float:
+    return read_scale_source(path)[0]
 
 
 def read_preview_bbox(path: Path) -> list[float]:

@@ -575,3 +575,11 @@ Z — от чистого пола. Параметры `params/v1.json` попо
 (`vent_lane_try_steps` в каждую сторону) по наименьшему наложению коробов на этой отметке и выходу в стену. На пересечениях коробов
 в плане короб младшей системы (МО и ДП ниже VZH и ДУ, затем В-МОП) уходит вниз «уткой» на `vent_duct_h_mm` + `vent_tier_gap_mm`
 на ширину встречного короба; замечание `vent_duct_dip` (справка) с числом уток.
+
+## 22. `cad_mep.v16.1`: масштаб вида при автомасштабе движка
+
+Масштаб вида (мм на пт PDF) генератор берёт из `scale.json`: `scale_used_for_geometry`, а без него — `mm_per_pdf_point_fitted`, но только
+когда `source = dimension_chains` и `status = dimension_checks_passed` (масштаб по размерным цепочкам, ADR-0045 Quantor; им построена
+геометрия DXF). В остальных случаях — прежний отказ `scale_invalid`. До v16.1 зоны, трассы и ЭОМ листов с автомасштабом падали с
+«нет положительного scale_used_for_geometry». В `candidate.json` `scale.source` — поле, из которого взят масштаб
+(`scale.json:scale_used_for_geometry` или `scale.json:mm_per_pdf_point_fitted`). Схемы и параметры не меняются.

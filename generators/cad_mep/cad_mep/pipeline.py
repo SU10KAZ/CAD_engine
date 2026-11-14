@@ -29,7 +29,7 @@ from cad_mep import (
 )
 from cad_mep.errors import EXIT_NO_ROUTES, MepError
 from cad_mep.issues import Issue
-from cad_mep.plan import build_plan_model, open_plan
+from cad_mep.plan import build_plan_model, open_plan, read_scale_source
 from cad_mep.raster import raster_polys
 from cad_mep.result import Result
 from cad_mep.routes3d_types import Element
@@ -272,7 +272,7 @@ def generate(args: Args) -> dict[str, object]:
         params,
         frame,
         tie,
-        "scale.json:scale_used_for_geometry",
+        f"scale.json:{read_scale_source(args.scale)[1]}",
         model,
         lab,
         res,
