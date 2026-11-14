@@ -40,6 +40,18 @@ def parse_view_zone(text: str) -> tuple[float, float, float, float]:
     return x0, y0, x1, y1
 
 
+def parse_frame(text: str) -> tuple[float, float, float]:
+    """`OX,OY,K` -> кадр вида (начало DXF в пт страницы, мм на пт); ошибка — `bad_arguments`."""
+    parts = text.split(",")
+    try:
+        values = [float(x) for x in parts]
+    except ValueError:
+        values = []
+    if len(values) != 3 or not all(math.isfinite(v) for v in values) or values[2] <= 0:
+        raise WallsError("bad_arguments", f"--frame: нужно три числа OX,OY,K и K > 0: {text!r}")
+    return values[0], values[1], values[2]
+
+
 def _parser() -> argparse.ArgumentParser:
     p = _JsonArgumentParser(prog="run_walls.py", description="Конструкции кладки и монолита по DXF")
     p.add_argument("--dxf", type=Path, required=True)
@@ -67,6 +79,16 @@ def _parser() -> argparse.ArgumentParser:
             "заголовок плана для отметки и высоты; без параметра - по центру листа"
         ),
     )
+    p.add_argument(
+        "--frame",
+        default=None,
+        metavar="OX,OY,K",
+        help=(
+            "кадр вида: начало координат DXF в пунктах отображаемой страницы и мм DXF на пункт "
+            "(x_mm = (x_pt - OX) * K, y_mm = (OY - y_pt) * K); по нему знаки отметок плана "
+            "раскладываются по участкам плиты (блок levels); без параметра - уровни по заголовку"
+        ),
+    )
     return p
 
 
@@ -78,6 +100,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     started = time.monotonic()
     try:
         view_zone = parse_view_zone(ns.view_zone) if ns.view_zone is not None else None
+        frame = parse_frame(ns.frame) if ns.frame is not None else None
         summary = generate(
             Args(
                 dxf=ns.dxf,
@@ -88,6 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 zones=ns.zones,
                 view_zone=view_zone,
                 control=ns.control,
+                frame=frame,
             )
         )
     except WallsError as exc:

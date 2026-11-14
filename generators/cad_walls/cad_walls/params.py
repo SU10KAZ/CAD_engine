@@ -46,6 +46,12 @@ class Params:
     def count(self, name: str) -> int:
         return round(self.num(name))
 
+    def text(self, name: str) -> str:
+        v = self._v(name)
+        if not isinstance(v, str):
+            raise WallsError("params_invalid", f"параметр {name}: ожидалась строка")
+        return v
+
     def texts(self, name: str) -> tuple[str, ...]:
         v = self._v(name)
         if not isinstance(v, list) or not all(isinstance(x, str) for x in v):

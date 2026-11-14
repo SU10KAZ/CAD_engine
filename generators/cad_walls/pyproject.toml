@@ -42,9 +42,12 @@ ignore_missing_imports = true
 module = [
     "cad_walls.heights",
     "cad_walls.axes",
+    "cad_walls.levels",
+    "cad_walls.pipeline",
     "tests.synth",
     "tests.test_heights",
     "tests.test_axes",
+    "tests.test_levels",
     "cad_mep.elevations",
 ]
 disallow_untyped_calls = false

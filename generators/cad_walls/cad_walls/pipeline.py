@@ -8,17 +8,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import pymupdf
 from shapely.geometry import Polygon
 from shapely.geometry.polygon import orient
 
+from cad_walls import levels as levels_mod
 from cad_walls.axes import read_axes
 from cad_walls.constructions import Construction, build_constructions
 from cad_walls.control import class_area_issues
 from cad_walls.dxfin import read_dxf
-from cad_walls.errors import Issue
+from cad_walls.errors import Issue, WallsError
 from cad_walls.fill import build_fill
 from cad_walls.framed import extract_frame_partitions
-from cad_walls.heights import resolve_heights
+from cad_walls.heights import KIND_ROOF, KIND_ROOF_EXIT, resolve_heights
 from cad_walls.legend import Legend, MaterialHint, material_hints, read_legend
 from cad_walls.openings import (
     Opening,
@@ -56,6 +58,8 @@ class Args:
     zones: Path | None = None
     view_zone: tuple[float, float, float, float] | None = None
     control: Path | None = None
+    # кадр вида (ox, oy, мм на пт): знаки отметок плана -> мм DXF для блока `levels` (v1.15)
+    frame: tuple[float, float, float] | None = None
 
 
 def _r(x: float) -> float:
@@ -272,6 +276,8 @@ def build(args: Args) -> Built:
         _lintel_polygons(openings),
         zone_set.stairs,
     )
+    axes = read_axes(args.pdf, args.page, params)
+    levels = _levels(args, params, heights, axes, slab, cons, _lintel_polygons(openings))
     issues: list[Issue] = [
         *fill.issues,
         *mesh_issues,
@@ -304,13 +310,14 @@ def build(args: Args) -> Built:
         "dxf_sha256": dxf.dxf_sha256,
         "units": "mm",
         "heights": heights,
-        "axes": read_axes(args.pdf, args.page, params),
+        "axes": axes,
         "legend": legend.to_json(),
         "constructions": [_construction(c, hints.get(c.id)) for c in cons],
         "frame_partitions": [_construction(c) for c in frames],
         "openings": [_opening(o, params.num("door_leaf_thickness_mm"), kinds) for o in openings],
         "slab": _slab(slab),
         "slab_holes": _slab_holes(slab),
+        "levels": levels,
         "totals": _totals(cons),
         "checks": {
             "area_union_mm2": _r(area_union),
@@ -320,6 +327,106 @@ def build(args: Args) -> Built:
         },
     }
     return Built(document, len(cons), len(openings), round(residue, 6), len(issues))
+
+
+# Планы, где поверхность кровли выгружена белыми заливками PDF (скаты, `levels.read_facets`).
+# Запас вокруг сетки осей для зоны плана: доля её размера и пт (`_plan_zone`).
+AXES_ZONE_MARGIN = 0.25
+AXES_ZONE_PAD_PT = 20.0
+ROOF_KINDS = (KIND_ROOF, KIND_ROOF_EXIT)
+
+
+def _title_kind(heights: dict[str, object]) -> str | None:
+    title = heights.get("title")
+    kind = title.get("kind") if isinstance(title, dict) else None
+    return kind if isinstance(kind, str) else None
+
+
+def _plan_zone(
+    view_zone: tuple[float, float, float, float] | None, axes: dict[str, object]
+) -> tuple[float, float, float, float] | None:
+    """Где искать знаки отметок и скаты: вид, расширенный сеткой осей листа.
+
+    Прямоугольник вида Quantor строит по содержимому DXF, а на плане кровли в DXF почти ничего нет
+    (кровля К13 объекта 342 — две колонны): сам план — внутри сетки осей с запасом
+    `AXES_ZONE_MARGIN` её размера. Нет обоих направлений осей — только вид.
+    """
+    items = axes.get("items")
+    rows = items if isinstance(items, list) else []
+    xs = [float(r["pos_pt"]) for r in rows if isinstance(r, dict) and r.get("orient") == "vertical"]
+    ys = [
+        float(r["pos_pt"]) for r in rows if isinstance(r, dict) and r.get("orient") == "horizontal"
+    ]
+    if not xs or not ys:
+        return view_zone
+    mx = AXES_ZONE_MARGIN * (max(xs) - min(xs)) + AXES_ZONE_PAD_PT
+    my = AXES_ZONE_MARGIN * (max(ys) - min(ys)) + AXES_ZONE_PAD_PT
+    zone = (min(xs) - mx, min(ys) - my, max(xs) + mx, max(ys) + my)
+    if view_zone is None:
+        return zone
+    return (
+        min(zone[0], view_zone[0]),
+        min(zone[1], view_zone[1]),
+        max(zone[2], view_zone[2]),
+        max(zone[3], view_zone[3]),
+    )
+
+
+def _levels(
+    args: Args,
+    params: Params,
+    heights: dict[str, object],
+    axes: dict[str, object],
+    slab: SlabData,
+    cons: list[Construction],
+    lintels: list[Polygon],
+) -> dict[str, object]:
+    """Блок `levels`; отметки листа нет в заголовке — основной уровень по знакам плана.
+
+    Тогда `heights` получает отметку наибольшего участка со знаками (статус `observed`).
+    """
+    if args.pdf is None or args.page is None:
+        return levels_mod.missing("PDF плана не передан: уровни не определены")
+    try:
+        doc = pymupdf.open(str(args.pdf))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise WallsError("pdf_unreadable", f"PDF не открывается: {exc}") from exc
+    try:
+        if not 0 <= args.page < doc.page_count:
+            raise WallsError("bad_page", f"в PDF нет страницы с индексом {args.page}")
+        page = doc[args.page]
+        zone = _plan_zone(args.view_zone, axes)
+        marks, zero = levels_mod.read_marks(page, params, zone)
+        facets = (
+            levels_mod.read_facets(page, zone, params) if _title_kind(heights) in ROOF_KINDS else []
+        )
+    finally:
+        doc.close()
+    title = heights.get("floor_elevation_mm")
+    finish = heights.get("floor_finish_mm")
+    frame = None if args.frame is None else levels_mod.Frame(*args.frame)
+    out = levels_mod.build_levels(
+        slab,
+        cons,
+        lintels,
+        marks,
+        facets,
+        zero,
+        frame,
+        title if isinstance(title, int) else None,
+        finish if isinstance(finish, int) else 0,
+        params,
+    )
+    base = out.get("base_mm")
+    if title is None and isinstance(base, int) and out.get("base_source") == "marks":
+        heights["floor_elevation_mm"] = base
+        heights["slab_top_elevation_mm"] = base - (finish if isinstance(finish, int) else 0)
+        heights["elevation_status"] = "observed"
+        heights["evidence"] = (
+            f"отметка заголовка не найдена; уровень наибольшего участка плиты по знакам отметок "
+            f"плана ({len(marks)} знаков)"
+        )
+    return out
 
 
 def generate(args: Args) -> dict[str, object]:
