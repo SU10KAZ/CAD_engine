@@ -1,12 +1,15 @@
 """Координационные оси здания по маркам-кружкам листа: текстовый слой и векторные пути PDF.
 
-На плане оси подписаны кружками с маркой («3.1», «3.А», «12», «Б/2»). Линии осей не примыкают к
+На плане оси подписаны кружками с маркой («3.1», «3.А», «12», «Б/2»; общая ось соседних секций —
+«4/5.1», ось на несколько секций — «12-14.Г», ось паркинга — «05», «0Е»). Линии осей не примыкают к
 кружкам, поэтому положение оси берётся из центров кружков, а не из линий. Кружок принимается, если
 это замкнутый почти круговой путь (ломаная из ≥10 отрезков или ≥4 кривых Безье) диаметром в
 заданных пределах и в нём ровно одна марка допустимого вида. Кружки одного диаметра, выстроенные в
 ряд (одинаковый y), задают вертикальные оси (положение — x центра); в колонку (одинаковый x) —
-горизонтальные (положение — y центра). Диаметр, дающий больше всего выстроенных кружков, — марки
-осей; прочие кружки с текстом (выноски, узлы) считаются в `rejected`.
+горизонтальные (положение — y центра). Длина ряда — число разных марок в нём: два кружка одной оси
+на её концах ряда не образуют. Диаметр, дающий больше всего выстроенных кружков, — марки осей;
+группа кружков другого диаметра с рядом и колонкой (оси паркинга и соседних секций на сводном
+плане) добавляет марки, которых ещё нет; прочие кружки с текстом (выноски, узлы) — в `rejected`.
 
 Координаты — в точках PDF, начало в левом верхнем углу ОТОБРАЖАЕМОЙ страницы (как у `heights.py` и
 у привязки кадра чертежа). PyMuPDF отдаёт пути и слова в системе неповёрнутой страницы, поэтому
@@ -28,7 +31,7 @@ import pymupdf
 from cad_walls.errors import WallsError
 from cad_walls.params import Params
 
-LABEL = re.compile(r"(?:\d{1,2}[.\-])?(?:\d{1,3}|[А-ЯЁA-Z]{1,2})(?:/\d{1,2})?")
+LABEL = re.compile(r"(?:\d{1,2}(?:[/\-]\d{1,2})?[.\-])?(?:\d{1,3}|0?[А-ЯЁA-Z]{1,2})(?:/\d{1,2})?")
 LINE_OPS = frozenset({"l", "c"})
 
 
@@ -43,7 +46,8 @@ class Bubble:
 
 
 def is_axis_label(text: str) -> bool:
-    """Марка оси: необязательный номер секции («3.»), затем номер или буква(ы), доля через «/»."""
+    """Марка оси: необязательный номер секции («3.», «4/5.», «12-14.»), затем номер или буква(ы)
+    (у паркинга — с нулём впереди: «0Е»), доля через «/»."""
     return LABEL.fullmatch(text) is not None
 
 
@@ -141,18 +145,25 @@ class Aligned:
 
 
 def _align(group: Sequence[Bubble], p: Params) -> list[Aligned]:
-    """Ряды и колонки группы; кружок — к большему из своих ряда и колонки (равны — к ряду)."""
+    """Ряды и колонки группы; кружок — к большему из своих ряда и колонки (равны — к ряду).
+
+    Длина ряда и колонки — число разных марок: кружки одной оси на обоих её концах лежат на одной
+    линии поперёк оси и ряда не образуют (у паркинга без ряда вертикальных осей они иначе
+    перетягивали горизонтальную ось в вертикальные).
+    """
     d = sum(b.d for b in group) / len(group)
     tol = p.num("axis_align_tol_ratio") * d
     need = p.count("axis_min_in_line")
     rows: dict[int, int] = {}
     cols: dict[int, int] = {}
     for chain in _chains([b.cy for b in group], tol):
+        distinct = len({group[i].label for i in chain})
         for i in chain:
-            rows[i] = len(chain)
+            rows[i] = distinct
     for chain in _chains([b.cx for b in group], tol):
+        distinct = len({group[i].label for i in chain})
         for i in chain:
-            cols[i] = len(chain)
+            cols[i] = distinct
     out: list[Aligned] = []
     for i, b in enumerate(group):
         n_row, n_col = rows[i], cols[i]
@@ -196,6 +207,25 @@ def _absorb(
             continue
         used.add((b.label, orient))
         out.append(Aligned(b, orient, b.cx if on_row else b.cy))
+    return out
+
+
+def _other_diameters(best: Sequence[Aligned], groups: Sequence[Sequence[Aligned]]) -> list[Aligned]:
+    """Оси из групп другого диаметра: на сводном плане паркинг и секции подписаны кружками разного
+    размера (лист 8 АР1.2 объекта 342: секции 16-20 — 22,7 пт, паркинг и секции 8-10 — 16,9 пт).
+
+    Группа берётся, только если в ней есть и ряд, и колонка (выноски и узлы в одну линию осями не
+    становятся), и только марками, которых в этой ориентации ещё нет: основную группу она не
+    перебивает и конфликтов с ней не создаёт.
+    """
+    used = {(a.bubble.label, a.orient) for a in best}
+    out: list[Aligned] = []
+    for aligned in groups:
+        if aligned is best or {a.orient for a in aligned} != {"vertical", "horizontal"}:
+            continue
+        fresh = [a for a in aligned if (a.bubble.label, a.orient) not in used]
+        used.update((a.bubble.label, a.orient) for a in fresh)
+        out.extend(fresh)
     return out
 
 
@@ -254,21 +284,31 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
     bubbles = _to_display(page, _find_bubbles(page, p))
     if not bubbles:
         return _missing("На листе не найдены марки осей (кружки с номером или буквой)")
-    best: list[Aligned] = []
+    main: list[Aligned] = []
     best_d = 0.0
+    groups: list[list[Aligned]] = []
     for group in _by_diameter(bubbles, p.num("axis_diameter_tol")):
         aligned = _align(group, p)
-        if len(aligned) > len(best):
-            best, best_d = aligned, sum(b.d for b in group) / len(group)
-    if not best:
+        groups.append(aligned)
+        if len(aligned) > len(main):
+            main, best_d = aligned, sum(b.d for b in group) / len(group)
+    if not main:
         return _missing("Кружки с марками есть, но не выстроены в ряды или колонки: оси не найдены")
+    best = [*main, *_other_diameters(main, groups)]
     tol = p.num("axis_align_tol_ratio") * best_d
     items, conflicts = _merge(best, tol)
     if items:
-        # Присоединяются только к осям, прошедшим слияние: конфликтные марки линию не задают
+        # Присоединяются только к осям основной группы, прошедшим слияние: конфликтные марки линию
+        # не задают; уже взятые кружки и марки повторно не берутся
         kept = {(str(it["label"]), str(it["orient"])) for it in items}
-        solid = [a for a in best if (a.bubble.label, a.orient) in kept]
-        extra = _absorb(solid, bubbles, best_d, p)
+        solid = [a for a in main if (a.bubble.label, a.orient) in kept]
+        taken = {id(a.bubble) for a in best}
+        used = {(a.bubble.label, a.orient) for a in best}
+        extra = [
+            a
+            for a in _absorb(solid, [b for b in bubbles if id(b) not in taken], best_d, p)
+            if (a.bubble.label, a.orient) not in used
+        ]
         if extra:
             best = [*best, *extra]
             items, conflicts = _merge(best, tol)

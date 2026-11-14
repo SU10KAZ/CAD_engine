@@ -177,6 +177,15 @@ def test_rotated_page_uses_display_coordinates(tmp_path: Path) -> None:
         ("Б/2", True),
         ("12", True),
         ("3-ЯЁ", True),
+        ("4/5.1", True),  # общая ось соседних секций
+        ("1/2.Д", True),
+        ("12-14.Г", True),  # ось на несколько секций
+        ("12/13", True),
+        ("0Е", True),  # буквенная ось паркинга
+        ("05", True),
+        ("010", True),
+        ("00Е", False),
+        ("4/5/6.1", False),
         ("Кв.1", False),
         ("3.", False),
         ("1234", False),
@@ -199,3 +208,50 @@ def test_walls_json_has_axes_block(tmp_path: Path) -> None:
     assert len(cast(list[object], axes["items"])) == 6
     without = synth.run(tmp_path, doc)
     assert cast(dict[str, object], without["axes"])["status"] == "missing"
+
+
+def test_same_label_at_both_ends_is_not_a_row(tmp_path: Path) -> None:
+    # Паркинг («0Е», «0Д»; в синтетике - латиница): горизонтальные оси подписаны на обоих концах,
+    # вертикальных в ряд мало. Пара кружков одной марки на одной высоте ряда не образует - оси
+    # уходят в колонки, а не в вертикальные.
+    circles: list[Circle] = [
+        (100.0, 100.0, D, "0E"),
+        (700.0, 100.0, D, "0E"),
+        (100.0, 200.0, D, "0D"),
+        (700.0, 200.0, D, "0D"),
+        (200.0, 550.0, D, "05"),
+        (300.0, 550.0, D, "06"),
+    ]
+    block = read_axes(make_sheet(tmp_path / "k.pdf", circles), 0, P)
+    assert block["status"] == "found"
+    assert block["conflicts"] == []
+    assert _items(block) == {
+        ("05", "vertical"): pytest.approx(200.0, abs=0.05),
+        ("06", "vertical"): pytest.approx(300.0, abs=0.05),
+        ("0E", "horizontal"): pytest.approx(100.0, abs=0.05),
+        ("0D", "horizontal"): pytest.approx(200.0, abs=0.05),
+    }
+
+
+def test_other_diameter_grid_with_row_and_column_is_added(tmp_path: Path) -> None:
+    # Сводный план: секция 3 - кружки 17 пт, паркинг - 24 пт со своим рядом и колонкой.
+    parking: list[Circle] = [
+        (420.0, 60.0, 24.0, "01"),
+        (520.0, 60.0, 24.0, "02"),
+        (760.0, 150.0, 24.0, "0A"),
+        (760.0, 250.0, 24.0, "0B"),
+    ]
+    block = read_axes(make_sheet(tmp_path / "l.pdf", [*_grid(), *parking]), 0, P)
+    got = _items(block)
+    assert block["diameter_pt"] == pytest.approx(D, abs=0.1)
+    assert len(got) == 10
+    assert got[("01", "vertical")] == pytest.approx(420.0, abs=0.05)
+    assert got[("0B", "horizontal")] == pytest.approx(250.0, abs=0.05)
+
+
+def test_other_diameter_single_row_is_not_axes(tmp_path: Path) -> None:
+    # Ряд выносок другого диаметра без колонки осями не становится.
+    callouts: list[Circle] = [(420.0 + 60 * k, 60.0, 26.0, str(k + 1)) for k in range(3)]
+    block = read_axes(make_sheet(tmp_path / "m.pdf", [*_grid(), *callouts]), 0, P)
+    assert len(_items(block)) == 6
+    assert block["rejected"] == 3
