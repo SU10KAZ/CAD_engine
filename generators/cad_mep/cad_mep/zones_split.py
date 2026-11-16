@@ -139,10 +139,17 @@ class Splitter:
         self.main = LineIndex(lines.main, model.gr.step)
         self.relax = LineIndex(lines.relax, model.gr.step)
         self.mark_seed: dict[str, int] = {}  # марка -> метка области в поле
+        # марка -> все области, где она стоит на плане: больше одной — дубль марки на листе
+        self.mark_alts: dict[str, list[int]] = defaultdict(list)
         self.part_apt: dict[int, int | None] = {}  # метка выделенной части -> квартира
         self.mop_labels: set[int] = set()  # метки областей помещений МОП (помещение или часть)
         self.comp_notes: dict[int, list[str]] = defaultdict(list)
         self.next_id = max(100000, int(model.lab.max()) + 1)
+
+    def _seed(self, mark: str, sid: int) -> None:
+        self.mark_seed[mark] = sid
+        if sid not in self.mark_alts[mark]:
+            self.mark_alts[mark].append(sid)
 
     # --- маски помещений
     def prune_comp(self, c: Comp) -> None:
@@ -252,7 +259,7 @@ class Splitter:
             if c.kind == "mop":
                 self.mop_labels.add(pid)
             for m in marks_p:
-                self.mark_seed[m] = pid
+                self._seed(m, pid)
             if len(marks_p) > 1:
                 notes.append(f"НЕ РАЗДЕЛЕНО: {', '.join(marks_p)}")
         for m in unplaced_left:
@@ -358,7 +365,7 @@ class Splitter:
         for cid, marks in self.comp_marks.items():
             if cid not in multi:
                 for rl in marks:
-                    self.mark_seed[rl.room_id] = cid
+                    self._seed(rl.room_id, cid)
                 if model.comps[cid].kind == "mop":
                     self.mop_labels.add(cid)
 

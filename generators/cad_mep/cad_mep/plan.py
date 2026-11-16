@@ -177,8 +177,8 @@ class PlanModel:
     assigned: list[Issue]
 
 
-def build_plan_model(plan: PlanInput) -> PlanModel:
-    """Заливки стен, подписи, двери, помещения, квартиры и привязка комнат без марки по площади."""
+def read_plan_labels(plan: PlanInput) -> tuple[list[Polygon], labels_mod.Labels]:
+    """Заливки стен и подписи плана: первая часть модели, до растра помещений (секунды)."""
     params, page, frame = plan.params, plan.page, plan.frame
     px0, py0, px1, py1 = plan.zone
     walls = wall_polys(page, frame, plan.zone)
@@ -201,7 +201,28 @@ def build_plan_model(plan: PlanInput) -> PlanModel:
         lab.expl.update(labels_mod.fallback_explication(expl_words, params))
     lab.apt_numbers = labels_mod.parse_apt_numbers(page.words, params)
     lab.elevation_marks_mm = labels_mod.parse_elevations(page.words, params)
+    return walls, lab
 
+
+def has_apartment_marks(lab: labels_mod.Labels) -> bool:
+    """Есть ли среди подписей плана марка комнаты квартиры.
+
+    Квартира собирается только из помещения с такой маркой (`rooms.build`: вид `room`), поэтому
+    без неё `build_plan_model` заведомо закончится отказом `no_apartments`.
+    """
+    return any(not rl.mop or labels_mod.is_apartment_word_mark(rl) for rl in lab.rooms)
+
+
+def build_plan_model(
+    plan: PlanInput, labels: tuple[list[Polygon], labels_mod.Labels] | None = None
+) -> PlanModel:
+    """Заливки стен, подписи, двери, помещения, квартиры и привязка комнат без марки по площади.
+
+    `labels` — уже прочитанный результат `read_plan_labels` (разметка зон читает подписи раньше,
+    чтобы не строить растр помещений на листе без квартир); не задан — читается здесь.
+    """
+    params = plan.params
+    walls, lab = labels if labels is not None else read_plan_labels(plan)
     if lab.fallback:  # перегородки в PDF не закрашены: добавляем штриховки стен из DXF вида
         walls = [
             *walls,

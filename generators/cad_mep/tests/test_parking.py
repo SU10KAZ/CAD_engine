@@ -222,17 +222,22 @@ def test_parking_type_from_label(label: str, expected: str | None) -> None:
     assert parking_type(label) == expected
 
 
+def add_stalls(pdf: Path) -> None:
+    """Дорисовывает на лист синтетического этажа ряд из трёх мест в свободной части рамки плана."""
+    doc = pymupdf.open(str(pdf))
+    px, py = synth._pt(14500.0, 3500.0)
+    _row(doc[0], px, py, 90, [("a", False)] * 3)
+    doc.saveIncr()
+    doc.close()
+
+
 def _zone_inputs(folder: Path, with_stalls: bool) -> ZoneArgs:
     """Этаж без экспликации квартир; места (если нужны) — в свободной части рамки плана."""
     floor, _ = synth.build_zones_floor()
     floor.expl = []
     files = synth.write_inputs(floor, folder)
     if with_stalls:
-        doc = pymupdf.open(str(files["pdf"]))
-        px, py = synth._pt(14500.0, 3500.0)
-        _row(doc[0], px, py, 90, [("a", False)] * 3)
-        doc.saveIncr()
-        doc.close()
+        add_stalls(files["pdf"])
     out = folder / "zones.json"
     return ZoneArgs(files["pdf"], 0, files["dxf"], files["scale"], files["preview"], None, out)
 

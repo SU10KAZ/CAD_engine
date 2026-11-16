@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from shapely.geometry import Polygon
 
 from cad_mep import pdfsrc
@@ -23,7 +24,15 @@ from cad_mep.labels import ExplRow, RoomLabel, is_apartment_word_mark
 from cad_mep.params import Params
 from cad_mep.parking import find_parking
 from cad_mep.parking_legend import Zone
-from cad_mep.plan import PlanInput, PlanModel, build_plan_model, open_plan, read_scale
+from cad_mep.plan import (
+    PlanInput,
+    PlanModel,
+    build_plan_model,
+    has_apartment_marks,
+    open_plan,
+    read_plan_labels,
+    read_scale,
+)
 from cad_mep.version import GENERATOR_VERSION
 from cad_mep.zones_gaps import gap_notes
 from cad_mep.zones_grow import (
@@ -106,6 +115,24 @@ class _Mark:
     order: tuple[int, int, int]
     row: ExplRow
     mop: bool = False
+
+
+# Отказы модели помещений «на листе нет квартир»: при найденных машино-местах — не ошибка.
+_NO_ROOMS_CODES = ("no_apartments", "plan_not_found")
+
+
+def _plan_model(plan: PlanInput) -> PlanModel:
+    """Модель помещений; лист без марок квартир отказывает сразу, без растра помещений.
+
+    Отказ тот же, что даёт `build_plan_model` в конце (`no_apartments`), но до `rooms.build`:
+    на листе первого этажа или автостоянки растр и граф дверей занимают минуты.
+    """
+    labels = read_plan_labels(plan)
+    if not has_apartment_marks(labels[1]):
+        raise MepError(
+            "no_apartments", "квартиры на плане не найдены (нет марок помещений)", EXIT_NO_ROUTES
+        )
+    return build_plan_model(plan, labels)
 
 
 def _validate(args: ZoneArgs) -> None:
@@ -217,6 +244,70 @@ def _build_field(
     return fld, sp, notes, pockets
 
 
+def _resolve_duplicate_marks(sp: Splitter, fld: Field, by_id: dict[str, _Mark]) -> dict[str, str]:
+    """Дубль марки на листе: марка остаётся за областью, чья площадь ближе к экспликации.
+
+    Одна и та же марка на двух помещениях — опечатка чертежа («3-2/2» на гостиной и у санузла):
+    раньше побеждала последняя по порядку обхода. Возвращает заметки по маркам.
+    """
+    cell_m2 = fld.f * fld.f / 1e6
+    notes: dict[str, str] = {}
+    for mark in sorted(sp.mark_alts):
+        seeds = sp.mark_alts[mark]
+        if len(seeds) < 2 or mark not in by_id:
+            continue
+        expl = by_id[mark].row.area_m2
+        areas = {sid: float(np.count_nonzero(fld.gi == sid)) * cell_m2 for sid in seeds}
+        best = min(seeds, key=lambda sid: (abs(areas[sid] - expl), sid))
+        sp.mark_seed[mark] = best
+        other = ", ".join(f"{areas[sid]:.2f}" for sid in seeds if sid != best)
+        notes[mark] = (
+            f"дубль марки {mark} на листе: выбрана область {areas[best]:.2f} м² (ближе к "
+            f"экспликации {expl:.2f} м²), не выбраны области {other} м²"
+        )
+    return notes
+
+
+def _owner(mk: _Mark) -> tuple[str, int] | None:
+    """Владелец помещения: квартира (секция, номер в секции); у помещения МОП — None."""
+    return None if mk.mop else (mk.section, mk.k)
+
+
+def _split_owners(
+    seed_marks: dict[int, list[str]], by_id: dict[str, _Mark], polys: dict[int, Polygon]
+) -> tuple[dict[int, list[str]], dict[str, str]]:
+    """Одна область — одна зона одного владельца (квартиры или МОП).
+
+    Область, в которую попали марки разных квартир или квартиры и МОП, остаётся за тем
+    владельцем, чья сумма площадей экспликации ближе к площади области; марки остальных — в
+    `unmatched_marks` с причиной. Возвращает марки зоны по областям и причины по маркам.
+    """
+    keep: dict[int, list[str]] = {}
+    lost: dict[str, str] = {}
+    for sid, group in seed_marks.items():
+        owners: dict[tuple[str, int] | None, list[str]] = {}
+        for g in sorted(group):
+            if g in by_id:
+                owners.setdefault(_owner(by_id[g]), []).append(g)
+        pools = list(owners.values())
+        if len(pools) < 2 or sid not in polys:
+            keep[sid] = [g for pool in pools for g in pool]
+            continue
+        area = polys[sid].area / 1e6
+        best = min(
+            pools, key=lambda pool: (abs(sum(by_id[g].row.area_m2 for g in pool) - area), pool[0])
+        )
+        keep[sid] = best
+        for pool in pools:
+            if pool is not best:
+                for g in pool:
+                    lost[g] = (
+                        f"область {area:.2f} м² общая с зоной {'+'.join(best)} другой квартиры "
+                        "или МОП: зоны разных владельцев не объединяются"
+                    )
+    return keep, lost
+
+
 def _apartment_number(plan_model: PlanModel, mark: _Mark) -> str:
     for ap in plan_model.model.apts.values():
         if ap.section == mark.section and ap.k == mark.k:
@@ -290,12 +381,18 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
         if not parking["parking_spaces"]:
             raise  # сбой поиска мест не маскирует исходную ошибку frame_mismatch
         return _output(args, scale, [], [], parking, warnings)
-    pm = build_plan_model(plan)
-    marks, extra = _apartment_marks(pm, plan.params)
-    mop_marks = _expl_marks(pm, plan.params, mop=True)
-    # поиск мест читает пути до поворота листа, а рамка плана — в отображаемом виде
+    # Машино-места — до модели помещений: лист автостоянки без квартир даёт «только места».
+    # Поиск мест читает пути до поворота листа, а рамка плана — в отображаемом виде.
     park_zone = pdfsrc.zone_to_page(plan.page.rotation, plan.zone)
     parking, warnings = _parking_or_empty(args.pdf, args.page_index, park_zone, plan.frame.scale)
+    try:
+        pm = _plan_model(plan)
+    except MepError as exc:
+        if exc.code not in _NO_ROOMS_CODES or not parking["parking_spaces"]:
+            raise
+        return _output(args, plan.frame.scale, [], [], parking, warnings)
+    marks, extra = _apartment_marks(pm, plan.params)
+    mop_marks = _expl_marks(pm, plan.params, mop=True)
     if not marks:
         if parking["parking_spaces"]:
             # автостоянка: только места
@@ -307,15 +404,17 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
                 EXIT_NO_ROUTES,
             )
     fld, sp, absorbed_notes, pockets = _build_field(plan, pm, args)
+    by_id = {mk.room_id: mk for mk in [*marks, *mop_marks]}
+    dup_notes = _resolve_duplicate_marks(sp, fld, by_id)
     shapes = _shapes(sp, fld, absorbed_notes)
     polys = shapes.polys
     width_pt, height_pt, scale = plan.page.width, plan.page.height, plan.frame.scale
     extra_mop = _marks_not_in_expl(pm, mop_marks, mop=True)
-    by_id = {mk.room_id: mk for mk in [*marks, *mop_marks]}
     seed_marks: dict[int, list[str]] = {}
     for m, seed in sp.mark_seed.items():
         seed_marks.setdefault(seed, []).append(m)
     gaps = gap_notes(pockets, polys, sp.mop_labels, lambda sid: "+".join(sorted(seed_marks[sid])))
+    keep, lost = _split_owners(seed_marks, by_id, polys)
 
     zones: list[_Zone] = []
     unmatched: list[dict[str, object]] = []
@@ -324,8 +423,11 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
         if sid is None or sid not in polys:
             unmatched.append(_unmatched(mk, "полигон не построен"))
             continue
+        if mk.room_id in lost:
+            unmatched.append(_unmatched(mk, lost[mk.room_id]))
+            continue
         group = sorted(seed_marks[sid])
-        members = [g for g in group if g in by_id and by_id[g].mop == mk.mop]
+        members = keep[sid]
         if members[0] != mk.room_id:
             continue  # одна запись на объединённый полигон
         poly, fixed = fix_invalid(polys[sid])
@@ -344,6 +446,13 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
             notes.append("исправлена невалидность buffer(0)")
         if len(members) > 1:
             notes.append(f"НЕ РАЗДЕЛЕНО: одна область на марки {', '.join(members)}")
+        notes += [dup_notes[g] for g in members if g in dup_notes]
+        foreign = [g for g in group if g in lost]
+        if foreign:
+            notes.append(
+                f"в области стоят марки другой квартиры или МОП ({', '.join(foreign)}): "
+                "зона оставлена за этой маркой, остальные — без зоны"
+            )
         delta = (area - expl_area) / expl_area * 100 if expl_area else 0.0
         if abs(delta) > zc.MARK_AREA_NOTE_PCT:
             notes.append(f"площадь отличается от экспликации на {delta:+.1f} %")
