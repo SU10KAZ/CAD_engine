@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pymupdf
@@ -23,8 +24,14 @@ PLANS = [
     "Корпус 1. Секция 2. План 4 этажа на отм. +9,900",
 ]
 FONT = pymupdf.Font("helv")
-MARKS_X, CHAIN_X, MARK_STEP, LINK_STEP = 900.0, 800.0, 100.0, 25.0
-TYPICAL = [3400, 840, *([3000, 300] * 4)]  # лишние звенья сверху и четыре этажа
+MARKS_X, CHAIN_X, MARK_STEP = 900.0, 800.0, 100.0
+Y_TOP = 250.0  # y линии уровня верхней отметки
+MARK_RISE = 5.0  # базовая линия текста отметки над линией уровня (текст на полке)
+TYPICAL = [
+    3400,
+    840,
+    *([300, 3000] * 4),
+]  # сверху вниз: лишние звенья и четыре этажа (плита, чистая)
 TYPICAL_MARKS = [19800, 16500, 13200, 9900, 6600]  # сверху вниз, шаг 3300
 
 
@@ -44,6 +51,37 @@ def _text(page: pymupdf.Page, at: tuple[float, float], text: str, rotated: bool 
     tw.write_text(page, morph=(pymupdf.Point(*at), pymupdf.Matrix(90)) if rotated else None)
 
 
+def _level_y(mm: float, top: int, k: float) -> float:
+    """y линии уровня отметки mm: верхняя отметка top — на Y_TOP, k pt на мм."""
+    return Y_TOP + (top - mm) * k
+
+
+def _put_marks(page: pymupdf.Page, marks: list[int], x: float, k: float) -> None:
+    """Отметки: текст на полке над линией своего уровня."""
+    for mm in marks:
+        _text(page, (x, _level_y(mm, marks[0], k) - MARK_RISE), _mark(mm))
+
+
+def _put_chain(
+    page: pymupdf.Page,
+    links: list[int],
+    x: float,
+    bottom: int,
+    top: int,
+    k: float,
+    minor_dx: float = 0.0,
+) -> None:
+    """Размерная цепочка сверху вниз, нижний край — отметка bottom; текст — посередине звена.
+
+    Мелкий размер (меньше 1000 мм) смещён вбок на minor_dx, как на листе.
+    """
+    edge = bottom + sum(links)
+    for mm in links:
+        y = _level_y(edge - mm / 2, top, k) + FONT.text_length(_dim(mm), 8) / 2
+        _text(page, (x + (minor_dx if mm < 1000 else 0), y), _dim(mm), rotated=True)
+        edge -= mm
+
+
 def _pdf(
     path: Path,
     marks: list[int],
@@ -55,18 +93,19 @@ def _pdf(
     chain_x: float = CHAIN_X,
     minor_dx: float = 14,
 ) -> Path:
-    """Листы планов, лист разреза (повёрнутые размеры, горизонтальные отметки) и пустой лист."""
+    """Листы планов, лист разреза (повёрнутые размеры, горизонтальные отметки) и пустой лист.
+
+    Геометрия как на листе: шаг 3300 мм = MARK_STEP pt, цепочка кончается на нижней отметке.
+    """
+    k = MARK_STEP / 3300
     doc = pymupdf.open()
     for text in PLANS if plans is None else plans:
         _text(doc.new_page(width=1200, height=1000), (50, 950), text)
     page = doc.new_page(width=1200, height=1000)
     if title:
         _text(page, (50, 950), title)
-    for i, mm in enumerate(marks):
-        _text(page, (marks_x, 120 + MARK_STEP * i), _mark(mm))
-    for i, mm in enumerate(links):
-        x = chain_x + (minor_dx if i % 2 else 0)  # мелкий размер вынесен вбок от основного столбца
-        _text(page, (x, 60 + LINK_STEP * i), _dim(mm), rotated=True)
+    _put_marks(page, marks, marks_x, k)
+    _put_chain(page, links, chain_x, marks[-1], marks[0], k, minor_dx)
     _text(doc.new_page(width=1200, height=1000), (50, 500), "Пояснительная записка")
     doc.save(str(path))
     doc.close()
@@ -111,7 +150,7 @@ def _levels(data: dict[str, object]) -> list[dict[str, object]]:
 
 def test_typical_chain_gives_levels_with_floors(tmp_path: Path) -> None:
     data = extract_sections(_pdf(tmp_path / "a.pdf", TYPICAL_MARKS, TYPICAL), None, None)
-    assert data["schema"] == "cad_sections.v3" and data["generator_version"] == "cad_mep.v16.4.3"
+    assert data["schema"] == "cad_sections.v3" and data["generator_version"] == "cad_mep.v16.5"
     section = _section(data)
     assert (section["page_index"], section["corps"], section["section"]) == (2, "1", "2")
     assert section["title"] == TITLE and section["cuts"] == ["1-1"]
@@ -257,10 +296,9 @@ def _page_with_two_cuts(path: Path) -> Path:
         (400.0, 300.0, [9900, 6600, 3300]),
         (1000.0, 900.0, [10200, 6900, 3600]),
     ):
-        for i, mm in enumerate(marks):
-            _text(page, (x_marks, 120 + MARK_STEP * 3 * i), _mark(mm))
-        for i, mm in enumerate([3000, 300, 3000, 300]):
-            _text(page, (x_chain + (14 if i % 2 else 0), 60 + 150 * i), _dim(mm), rotated=True)
+        k = MARK_STEP * 3 / 3300
+        _put_marks(page, marks, x_marks, k)
+        _put_chain(page, [300, 3000, 300, 3000], x_chain, marks[-1], marks[0], k, 14)
     doc.save(str(path))
     doc.close()
     return path
@@ -275,18 +313,24 @@ def test_markup_is_normalized_and_band_covers_marks_and_dims(tmp_path: Path) -> 
         band = _rect(markup["band"])
         upper, lower = _rect(markup["upper_mark"]), _rect(markup["lower_mark"])
         dims = markup["dims"]
-        assert isinstance(dims, list) and [d["role"] for d in dims] == ["clear", "structure"]
-        assert [d["value_mm"] for d in dims] == [3000, 300]
+        assert isinstance(dims, list) and [d["role"] for d in dims] == ["structure", "clear"]
+        assert [d["value_mm"] for d in dims] == [300, 3000]  # сверху вниз: плита, чистая
         boxes = [upper, lower, *(_rect(d["bbox"]) for d in dims)]
         for box in [band, *boxes]:
             assert all(0 <= v <= 1 for v in box) and box[0] < box[2] and box[1] < box[3]
-        # по x охватывает звенья и отметки; по y — от центра верхней отметки до центра нижней
+        # по x охватывает звенья и отметки; по y — от линии верхнего уровня до линии нижнего
+        # (текст отметки стоит на полке выше линии и в полосу этажа не сдвигает её)
         assert band[0] <= min(b[0] for b in boxes) and band[2] >= max(b[2] for b in boxes)
-        assert band[1] == pytest.approx((upper[1] + upper[3]) / 2, abs=1e-6)
-        assert band[3] == pytest.approx((lower[1] + lower[3]) / 2, abs=1e-6)
-    first = _rect(_markup(_levels(data)[0])["upper_mark"])  # «+9,900»: строка (900, 120 + 100·3)
+        k = MARK_STEP / 3300
+        top = TYPICAL_MARKS[0]
+        y_up = _level_y(int(str(level["upper_elevation_mm"])), top, k) / 1000
+        y_low = _level_y(int(str(level["elevation_mm"])), top, k) / 1000
+        assert band[1] == pytest.approx(y_up, abs=0.003)
+        assert band[3] == pytest.approx(y_low, abs=0.003)
+        assert band[1] > upper[3] and band[3] > lower[3]  # линия уровня ниже текста отметки
+    first = _rect(_markup(_levels(data)[0])["upper_mark"])  # «+9,900»: полка над y = 250 + 300
     assert first[0] == pytest.approx(900 / 1200, abs=0.01) and first[1] == pytest.approx(
-        0.41, abs=0.02
+        0.54, abs=0.02
     )
 
 
@@ -361,7 +405,7 @@ def test_issues_have_bbox_only_when_tied_to_a_place(tmp_path: Path) -> None:
 
 def _window_data(tmp_path: Path, links: list[int], name: str = "w.pdf") -> dict[str, object]:
     """Один этаж 3300 между отметками +9,900 и +6,600; звенья сверху вниз."""
-    return extract_sections(_pdf(tmp_path / name, [9900, 6600], links), None, None)
+    return extract_sections(_pdf(tmp_path / name, [9900, 6600], links, minor_dx=0), None, None)
 
 
 def _dims(level: dict[str, object]) -> list[dict[str, object]]:
@@ -438,19 +482,18 @@ def test_window_chain_without_clear_slab_is_other(tmp_path: Path) -> None:
 
 def test_window_chain_merges_into_main_chain_level(tmp_path: Path) -> None:
     """Основная и оконная цепочки одного интервала — один уровень, индексы dims верны."""
-    pdf = _pdf(tmp_path / "m.pdf", [9900, 6600], [3000, 300])
+    pdf = _pdf(tmp_path / "m.pdf", [9900, 6600], [300, 3000])
     with pymupdf.open(str(pdf)) as doc:
         page = doc[2]
-        for i, mm in enumerate([300, 600, 1500, 900]):
-            _text(page, (400.0, 60 + LINK_STEP * i), _dim(mm), rotated=True)
-        for i, mm in enumerate([9900, 6600]):
-            _text(page, (500.0, 120 + MARK_STEP * i), _mark(mm))
+        k = MARK_STEP / 3300
+        _put_chain(page, [300, 600, 1500, 900], 400.0, 6600, 9900, k)
+        _put_marks(page, [9900, 6600], 500.0, k)
         doc.save(str(tmp_path / "m2.pdf"))
     data = extract_sections(tmp_path / "m2.pdf", None, None)
     (level,) = _levels(data)
     (window,) = _windows(level)
     dims = _dims(level)
-    assert [d["value_mm"] for d in dims[:2]] == [3000, 300]
+    assert [d["value_mm"] for d in dims[:2]] == [300, 3000]
     assert [dims[i]["role"] for i in _idx(window)] == ["sill", "window", "above_window"]
     assert [dims[i]["value_mm"] for i in _idx(window)] == [900, 1500, 600]
 
@@ -460,3 +503,103 @@ def test_levels_without_window_chains_have_empty_windows(tmp_path: Path) -> None
     found = _levels(data)
     assert len(found) == 4 and all(lv["windows"] == [] for lv in found)
     assert data["issues"] == []
+
+
+def _sheet(path: Path, draw: Callable[[pymupdf.Page], None]) -> Path:
+    """Лист разреза без планов: заголовок и то, что рисует draw."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=1200, height=1000)
+    _text(page, (50, 950), TITLE)
+    draw(page)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_parallel_dimension_lines_in_one_column(tmp_path: Path) -> None:
+    """Высота этажа, «плита + чистая» и окна — три размерные линии в одном столбце, вперемешку.
+
+    Порядок звеньев по y перемешан, раскладка по сумме подряд не сходится; по положению — сходится.
+    """
+    k = MARK_STEP / 3300
+    marks = [16500, 13200, 9900, 6600]
+
+    def draw(page: pymupdf.Page) -> None:
+        _put_marks(page, marks, MARKS_X, k)
+        _put_chain(page, [3300] * 3, CHAIN_X, 6600, marks[0], k)
+        _put_chain(page, [300, 3000] * 3, CHAIN_X + 8, 6600, marks[0], k)
+        _put_chain(page, [300, 600, 1500, 900] * 3, CHAIN_X + 16, 6600, marks[0], k)
+
+    data = extract_sections(_sheet(tmp_path / "a.pdf", draw), None, None)
+    found = _levels(data)
+    assert [lv["elevation_mm"] for lv in found] == [6600, 9900, 13200]
+    assert [(lv["clear_height_mm"], lv["structure_mm"]) for lv in found] == [(3000, 300)] * 3
+    assert all(len(_windows(lv)) == 1 for lv in found)
+    assert _codes(data) == []
+
+
+def test_slab_text_moved_beside_clear_text(tmp_path: Path) -> None:
+    """Текст «300» вынесен к середине этажа рядом с «3000» (как часто на листе) — уровень есть."""
+    k = MARK_STEP / 3300
+    marks = [13200, 9900, 6600]
+
+    def draw(page: pymupdf.Page) -> None:
+        _put_marks(page, marks, MARKS_X, k)
+        _put_chain(page, [3000, 3000], CHAIN_X, 6600, marks[0], k)  # чистые без плиты
+        for low in (6600, 9900):  # «300» рядом с центром «3000», а не у плиты
+            y = _level_y(low + 1300, marks[0], k) + FONT.text_length("300", 8) / 2
+            _text(page, (CHAIN_X + 12, y), "300", rotated=True)
+
+    found = _levels(extract_sections(_sheet(tmp_path / "a.pdf", draw), None, None))
+    assert [(lv["clear_height_mm"], lv["structure_mm"]) for lv in found] == [(3000, 300)] * 2
+
+
+def test_absolute_mark_in_column_is_ignored(tmp_path: Path) -> None:
+    """Абсолютная отметка в столбце относительных не даёт интервала: выпадает с замечанием."""
+    k = MARK_STEP / 3300
+
+    def draw(page: pymupdf.Page) -> None:
+        _put_marks(page, TYPICAL_MARKS, MARKS_X, k)
+        _text(page, (MARKS_X, 150), "+185,200")  # над верхней отметкой, не на шкале
+        _put_chain(page, TYPICAL, CHAIN_X, 6600, TYPICAL_MARKS[0], k, 14)
+
+    data = extract_sections(_sheet(tmp_path / "a.pdf", draw), None, None)
+    assert [lv["elevation_mm"] for lv in _levels(data)] == [6600, 9900, 13200, 16500]
+    assert _codes(data) == ["section_mark_ignored"]
+    assert "+185,200" in str(_issues(data)[0]["message"])
+
+
+def test_chain_takes_column_it_fits_not_nearest(tmp_path: Path) -> None:
+    """Ближе к цепочке — отметки площадок (сдвиг на полэтажа); цепочка ложится на дальние."""
+    k = MARK_STEP / 3300
+    landings = [m - 1650 for m in TYPICAL_MARKS]
+
+    def draw(page: pymupdf.Page) -> None:
+        _put_marks(page, TYPICAL_MARKS, CHAIN_X + 300, k)
+        for mm in landings:
+            _text(page, (CHAIN_X + 60, _level_y(mm, TYPICAL_MARKS[0], k) - MARK_RISE), _mark(mm))
+        _put_chain(page, TYPICAL, CHAIN_X, 6600, TYPICAL_MARKS[0], k, 14)
+
+    found = _levels(extract_sections(_sheet(tmp_path / "a.pdf", draw), None, None))
+    assert [lv["elevation_mm"] for lv in found] == [6600, 9900, 13200, 16500]
+
+
+def test_band_follows_level_lines_when_mark_text_is_high(tmp_path: Path) -> None:
+    """Текст отметки высоко над линией уровня (четверть этажа, три высоты текста): полоса — между
+    линиями уровня, а не от середины этажа до середины следующего."""
+    k = MARK_STEP / 3300
+    rise = 25.0  # pt
+
+    def draw(page: pymupdf.Page) -> None:
+        for mm in TYPICAL_MARKS:
+            _text(page, (MARKS_X, _level_y(mm, TYPICAL_MARKS[0], k) - rise), _mark(mm))
+        _put_chain(page, TYPICAL, CHAIN_X, 6600, TYPICAL_MARKS[0], k, 14)
+
+    found = _levels(extract_sections(_sheet(tmp_path / "a.pdf", draw), None, None))
+    assert [(lv["clear_height_mm"], lv["structure_mm"]) for lv in found] == [(3000, 300)] * 4
+    for level in found:
+        band = _rect(_markup(level)["band"])
+        y_up = _level_y(int(str(level["upper_elevation_mm"])), TYPICAL_MARKS[0], k) / 1000
+        y_low = _level_y(int(str(level["elevation_mm"])), TYPICAL_MARKS[0], k) / 1000
+        assert band[1] == pytest.approx(y_up, abs=0.003)
+        assert band[3] == pytest.approx(y_low, abs=0.003)

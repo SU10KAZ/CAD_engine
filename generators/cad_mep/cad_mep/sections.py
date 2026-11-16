@@ -5,16 +5,20 @@
 В расчёт значение идёт только после принятия человеком на стороне потребителя
 (`run_mep.py --clear-height-mm`).
 
-Масштаб и перевод pt в мм не используются: длина звена — число с листа, положение текста по y —
-только порядок и привязка к столбцу отметок, допуски компоновки (pt) лежат в params/v1.json.
-Звенья цепочки раскладываются по интервалам между соседними отметками по сумме: интервал
-сходится, когда сумма звеньев равна разности отметок точно. Векторная геометрия не читается.
+Масштаб и перевод pt в мм не используются: длина звена — число с листа. Положение текста — только
+расклад по местам (v16.5): столбец отметок даёт шкалу листа «y надписи ↔ отметка» (прямая по самим
+отметкам; абсолютные и чужие отметки выпадают), звено размера попадает в интервал между соседними
+отметками, где стоит центр его текста. Текст отметки стоит на полке над линией уровня: сдвиг
+находится по звеньям, полоса уровня — между линиями уровня, а не между надписями. Интервал сходится,
+когда набор его звеньев (до 4) даёт разность отметок точно, а опорное звено стоит на своём месте;
+так разбираются и несколько параллельных размерных линий в одном столбце (высота этажа, плита и
+чистая, окна). Векторная геометрия не читается; допуски компоновки (pt) — в params/v1.json.
 
-Высоты окон (v3): интервал ровно из 4 звеньев — плита, подоконник, окно, надоконная часть.
-Раскладка только по тому, что видно на листе: плита — единственное наименьшее звено (не больше
-section_structure_max_mm), остальные три снизу вверх — подоконник, окно, остаток. Иначе роли other
-и замечание section_window_chain_unclear. Цепочка из 3 звеньев окном не считается (поведение v2:
-section_chain_complex). Окно меряется от чистого пола (нижняя отметка интервала).
+Высоты окон (v3): набор ровно из 4 звеньев одной размерной линии — плита, подоконник, окно,
+надоконная часть. Плита — единственное наименьшее звено (не больше section_structure_max_mm),
+остальные три снизу вверх — подоконник, окно, остаток. Иначе роли other и замечание
+section_window_chain_unclear. Набор из 3 звеньев окном не считается (section_chain_complex). Окно
+меряется от чистого пола (нижняя отметка интервала).
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 
 import pymupdf
@@ -38,6 +43,17 @@ SECTIONS_SCHEMA = "cad_sections.v3"
 _DIRECTION_EPS = 0.1
 _MINUS_SIGNS = ("-", "−")
 _COORD_DIGITS = 6
+# Раскладка по положению (доли, не масштаб и не pt): звеньев в интервале на перебор, допуск места
+# опорного звена (доля интервала), предел и шаг сдвига текста отметки (доли шага отметок и высоты
+# текста), число проверяемых сдвигов, запас длины размера над длиной его текста.
+_MAX_INSIDE = 16
+_ANCHOR_TOL = 0.08
+_DELTA_MIN = 0.0  # текст отметки стоит на полке над линией уровня: сдвиг не отрицателен
+_DELTA_MAX = 0.6
+_DELTA_TEXT_H = 4.0  # линия уровня не дальше четырёх высот текста отметки от центра надписи
+_DELTA_BIN = 0.02
+_DELTA_CANDIDATES = 10
+_TEXT_FIT = 1.2
 
 # Прямоугольник текста: (x0, y0, x1, y1) в системе страницы до поворота, pt (как отдаёт get_text).
 _Box = tuple[float, float, float, float]
@@ -68,15 +84,41 @@ class _Item:
 
 
 @dataclass(frozen=True)
-class _Column:
-    cx: float
+class _Scale:
+    """Столбец отметок как шкала листа: y центра текста отметки = a + b·мм (b < 0).
+
+    Текст отметки стоит на полке над линией уровня, поэтому линия уровня ниже текста на постоянный
+    сдвиг: он находится по размерным звеньям (`_Geo.delta`). Отметки, не легшие на шкалу
+    (абсолютные, из соседнего вида), из столбца выпадают.
+    """
+
+    a: float
+    b: float
     marks: tuple[_Item, ...]  # сверху вниз, отметки строго убывают
+    cx: float
+    y0: float
+    y1: float
+    text_h: float  # медианная высота текста отметки, pt
+
+    def y(self, mm: float) -> float:
+        return self.a + self.b * mm
+
+    def mm(self, y: float) -> float:
+        return (y - self.a) / self.b
+
+
+# Интервал листа: (разрез, нижняя отметка, верхняя отметка).
+_Interval = tuple[str | None, int, int]
 
 
 @dataclass(frozen=True)
-class _Fit:
-    start: int
-    count: int  # 0 — интервал не сошёлся
+class _Geo:
+    """Раскладка цепочки по шкале: звено — в интервал, где лежит центр его текста."""
+
+    delta: float  # мм: истинная отметка центра звена = отметка по шкале текста + delta
+    tilings: dict[int, list[tuple[_Item, ...]]]  # интервал → наборы звеньев (сверху вниз)
+    loose: tuple[int, ...]  # интервалы со звеньями цепочки, но без набора с точной суммой
+    score: int
 
 
 @dataclass(frozen=True)
@@ -97,6 +139,7 @@ class _Issue:
     message: str
     page_index: int
     bbox: _NormRect | None = None  # место на листе (нормализованный прямоугольник); None — нет
+    interval: tuple[str | None, int, int] | None = None  # интервал листа; в JSON не выдаётся
 
     def out(self) -> dict[str, object]:
         return {
@@ -132,7 +175,6 @@ class _Rules:
     chain_min_links: int
     marks_x_tol: float
     marks_max_dx: float
-    max_shift: int
     max_links: int
     clear_min: int
     clear_max: int
@@ -154,7 +196,6 @@ class _Rules:
             chain_min_links=params.count("section_chain_min_links"),
             marks_x_tol=params.num("section_marks_x_tol_pt"),
             marks_max_dx=params.num("section_marks_max_dx_pt"),
-            max_shift=params.count("section_chain_max_shift"),
             max_links=params.count("section_interval_max_links"),
             clear_min=params.count("section_clear_min_mm"),
             clear_max=params.count("section_clear_max_mm"),
@@ -222,21 +263,6 @@ def _union(rects: Sequence[_NormRect]) -> _NormRect:
     ]
 
 
-def _band(
-    up: _NormRect, low: _NormRect, chain: Sequence[_NormRect], marks: Sequence[_NormRect]
-) -> _NormRect:
-    """Интервал для подсветки: по y — от центра верхней отметки до центра нижней, по x — звенья
-    цепочки и отметки столбца (охватывает и то, и другое)."""
-    ys = sorted([(up[1] + up[3]) / 2, (low[1] + low[3]) / 2])
-    xs = _union([*chain, *marks])
-    return [
-        xs[0],
-        round(ys[0], _COORD_DIGITS),
-        xs[2],
-        round(ys[1], _COORD_DIGITS),
-    ]
-
-
 def _cut_name(raw: str) -> str:
     return re.sub(r"\s*[–-]\s*", "-", raw).upper()
 
@@ -298,70 +324,179 @@ def _mean_x(items: Sequence[_Item]) -> float:
     return sum(i.cx for i in items) / len(items)
 
 
-def _decreasing(marks: list[_Item]) -> list[_Item]:
-    """Наибольшая цепочка строго убывающих сверху вниз отметок; прочие (абсолютные) выпадают."""
-    ordered = sorted(marks, key=lambda i: i.cy)
-    best = [1] * len(ordered)
-    prev = [-1] * len(ordered)
-    for i, cur in enumerate(ordered):
-        for j in range(i):
-            if ordered[j].mm > cur.mm and best[j] + 1 > best[i]:
-                best[i], prev[i] = best[j] + 1, j
-    if not ordered:
-        return []
-    end = max(range(len(ordered)), key=lambda i: (best[i], -i))
-    chain: list[_Item] = []
-    while end != -1:
-        chain.append(ordered[end])
-        end = prev[end]
-    return chain[::-1]
+def _median(values: Sequence[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
 
 
-def _try(links: Sequence[int], start: int, target: int, max_links: int) -> int | None:
-    """Сколько звеньев с `start` дают сумму ровно `target` (не больше max_links), иначе None."""
-    total = 0
-    for k in range(1, max_links + 1):
-        if start + k > len(links):
-            return None
-        total += links[start + k - 1]
-        if total == target:
-            return k
-        if total > target:
-            return None
-    return None
+def _height(item: _Item) -> float:
+    return item.box[3] - item.box[1]
 
 
-def _fit(links: Sequence[int], targets: Sequence[int], shift: int, rules: _Rules) -> list[_Fit]:
-    """Раскладка звеньев сверху вниз по интервалам; после несошедшегося — повторная привязка."""
-    out: list[_Fit] = []
-    pos = shift
-    for i, target in enumerate(targets):
-        k = _try(links, pos, target, rules.max_links)
-        if k is not None:
-            out.append(_Fit(pos, k))
-            pos += k
+def _line_fit(items: Sequence[_Item]) -> tuple[float, float] | None:
+    """МНК y = a + b·мм; меньше двух разных отметок или b ≥ 0 — None."""
+    n = len(items)
+    mean_x = sum(i.mm for i in items) / n
+    mean_y = sum(i.cy for i in items) / n
+    sxx = sum((i.mm - mean_x) ** 2 for i in items)
+    if sxx == 0:
+        return None
+    b = sum((i.mm - mean_x) * (i.cy - mean_y) for i in items) / sxx
+    return (mean_y - b * mean_x, b) if b < 0 else None
+
+
+def _scale_of(group: list[_Item]) -> tuple[_Scale | None, list[_Item]]:
+    """Шкала столбца отметок и выпавшие отметки.
+
+    Прямая подбирается по парам отметок (наибольшее число отметок в пределах половины высоты
+    текста), затем уточняется МНК. Отметка остаётся, если отстоит от прямой не больше чем на
+    половину шага отметок столбца: текст, сдвинутый проектировщиком, остаётся, абсолютная отметка
+    или отметка другого вида — выпадает. Одинаковые отметки — одна, ближайшая к прямой.
+    """
+    tol = 0.5 * _median([_height(i) for i in group])
+    best: tuple[int, float, float, float] | None = None  # (число, -невязка, a, b)
+    for i, p in enumerate(group):
+        for q in group[i + 1 :]:
+            if p.mm == q.mm:
+                continue
+            b = (q.cy - p.cy) / (q.mm - p.mm)
+            if b >= 0:
+                continue
+            a = p.cy - b * p.mm
+            inl = [r for r in (abs(m.cy - a - b * m.mm) for m in group) if r <= tol]
+            key = (len(inl), -sum(inl), a, b)
+            if best is None or key[:2] > best[:2]:
+                best = key
+    if best is None:
+        return None, group
+    _, _, a, b = best
+    fitted = _line_fit([m for m in group if abs(m.cy - a - b * m.mm) <= tol])
+    if fitted is not None:
+        a, b = fitted
+    by_mm: dict[int, _Item] = {}
+    for m in group:
+        cur = by_mm.get(m.mm)
+        if cur is None or abs(m.cy - a - b * m.mm) < abs(cur.cy - a - b * cur.mm):
+            by_mm[m.mm] = m
+    ordered = sorted(by_mm.values(), key=lambda m: -m.mm)
+    steps = [ordered[k].mm - ordered[k + 1].mm for k in range(len(ordered) - 1)]
+    pitch = abs(b) * _median(steps) if steps else 0.0
+    kept = [m for m in ordered if abs(m.cy - a - b * m.mm) <= max(tol, 0.5 * pitch)]
+    dropped = [m for m in group if m not in kept]
+    if len(kept) < 2:
+        return None, group
+    scale = _Scale(
+        a,
+        b,
+        tuple(kept),
+        _mean_x(kept),
+        min(m.box[1] for m in kept),
+        max(m.box[3] for m in kept),
+        _median([_height(m) for m in kept]),
+    )
+    return scale, dropped
+
+
+def _anchor(combo: Sequence[_Item], low: int, scale: _Scale, delta: float) -> tuple[_Item, float]:
+    """Опорное звено набора и отметка его центра, если набор лежит от нижней отметки вверх.
+
+    Опорное — наибольшее звено (из равных — нижнее на листе): его текст стоит посередине размера.
+    Место — по порядку звеньев на листе снизу вверх; у двух звеньев ещё и «чистая высота снизу,
+    плита сверху» (текст мелкого размера часто вынесен в сторону) — берётся ближайшее к тексту.
+    """
+    anchor = max(combo, key=lambda ln: (ln.mm, ln.cy))
+    below = 0
+    for ln in sorted(combo, key=lambda ln: -ln.cy):  # снизу вверх
+        if ln is anchor:
+            break
+        below += ln.mm
+    options = [low + below + anchor.mm / 2]
+    if len(combo) == 2:
+        options.append(low + anchor.mm / 2)
+    at = scale.mm(anchor.cy) + delta
+    return anchor, min(options, key=lambda e: abs(e - at))
+
+
+def _one_line(combo: Sequence[_Item], rules: _Rules) -> bool:
+    """Звенья на одной размерной линии: центры текста по x в пределах четверти допуска цепочки
+    у всех, кроме, может быть, одного (текст мелкого размера вынесен в сторону)."""
+    xs = sorted(ln.cx for ln in combo)
+    need = len(xs) - 1
+    return any(xs[i + need - 1] - xs[i] <= rules.chain_x_tol / 4 for i in range(len(xs) - need + 1))
+
+
+def _geo_at(links: Sequence[_Item], scale: _Scale, delta: float, rules: _Rules) -> _Geo:
+    """Звенья по интервалам при сдвиге delta и наборы с точной суммой в каждом интервале.
+
+    Набор годится, если его опорное звено стоит там, где ему положено (в пределах пятой части
+    интервала); четыре звена — только с одной размерной линии (окно).
+    """
+    marks = scale.marks
+    tilings: dict[int, list[tuple[_Item, ...]]] = {}
+    loose: list[int] = []
+    for i in range(len(marks) - 1):
+        up, low = marks[i].mm, marks[i + 1].mm
+        target = up - low
+        inside = [ln for ln in links if low < scale.mm(ln.cy) + delta < up and ln.mm <= target]
+        if not inside:
             continue
-        out.append(_Fit(pos, 0))
-        step = 1
-        if i + 1 < len(targets):
-            for j in range(1, rules.max_shift + 1):
-                if _try(links, pos + j, targets[i + 1], rules.max_links) is not None:
-                    step = j
-                    break
-        pos += step
-    return out
+        mid = (up + low) / 2
+        inside = sorted(inside, key=lambda ln: abs(scale.mm(ln.cy) + delta - mid))[:_MAX_INSIDE]
+        found: dict[tuple[int, ...], tuple[float, tuple[_Item, ...]]] = {}
+        for k in range(1, rules.max_links + 1):
+            for combo in combinations(inside, k):
+                if sum(ln.mm for ln in combo) != target or (k == 4 and not _one_line(combo, rules)):
+                    continue
+                anchor, expected = _anchor(combo, low, scale, delta)
+                if abs(scale.mm(anchor.cy) + delta - expected) > _ANCHOR_TOL * target:
+                    continue
+                spread = max(ln.cx for ln in combo) - min(ln.cx for ln in combo)
+                key = tuple(sorted(ln.mm for ln in combo))
+                if key not in found or spread < found[key][0]:
+                    found[key] = (spread, tuple(sorted(combo, key=lambda ln: ln.cy)))
+        if found:
+            tilings[i] = [combo for _, combo in found.values()]
+        else:
+            loose.append(i)
+    return _Geo(delta, tilings, tuple(loose), len(tilings))
 
 
-def _best_fit(links: Sequence[int], targets: Sequence[int], rules: _Rules) -> list[_Fit]:
-    """Сдвиг начала (звенья выше верхней отметки пропускаются): сошлось больше интервалов."""
-    best: list[_Fit] = []
-    best_score = -1
-    for shift in range(min(rules.max_shift, max(len(links) - 1, 0)) + 1):
-        fit = _fit(links, targets, shift, rules)
-        score = sum(1 for f in fit if f.count)
-        if score > best_score:
-            best, best_score = fit, score
-    return best
+def _geo_fit(links: Sequence[_Item], scale: _Scale, rules: _Rules) -> _Geo:
+    """Сдвиг текста отметки над линией уровня и раскладка цепочки при нём.
+
+    Кандидаты сдвига — положения, при которых звено начинается или кончается на отметке; из них
+    берётся дающий больше интервалов с точной суммой (при равенстве — меньший по модулю). Затем
+    сдвиг уточняется медианой по опорным звеньям, текст которых умещается в размер.
+    """
+    marks = scale.marks
+    pitch = _median([marks[i].mm - marks[i + 1].mm for i in range(len(marks) - 1)])
+    low_d = _DELTA_MIN * pitch
+    high_d = min(_DELTA_MAX * pitch, _DELTA_TEXT_H * scale.text_h / abs(scale.b))
+    step = max(_DELTA_BIN * pitch, 1.0)
+    bins: dict[int, list[float]] = {}
+    for ln in links:
+        at = scale.mm(ln.cy)
+        for m in marks:
+            for d in (m.mm + ln.mm / 2 - at, m.mm - ln.mm / 2 - at):
+                if low_d <= d <= high_d:
+                    bins.setdefault(round(d / step), []).append(d)
+    ranked = sorted(bins.values(), key=len, reverse=True)[:_DELTA_CANDIDATES]
+    best = _geo_at(links, scale, 0.0, rules)
+    for group in ranked:
+        geo = _geo_at(links, scale, sum(group) / len(group), rules)
+        if (geo.score, -abs(geo.delta)) > (best.score, -abs(best.delta)):
+            best = geo
+    shifts: list[float] = []
+    for i, found in best.tilings.items():
+        anchor, expected = _anchor(found[0], marks[i + 1].mm, scale, best.delta)
+        if anchor.mm * abs(scale.b) >= _TEXT_FIT * _height(anchor):
+            shifts.append(expected - scale.mm(anchor.cy))
+    refined = _median(shifts) if shifts else best.delta
+    if not shifts or not low_d <= refined <= high_d:
+        return best
+    geo = _geo_at(links, scale, refined, rules)
+    return geo if geo.score >= best.score else best
 
 
 def _section_numbers(raw: str) -> set[int]:
@@ -493,6 +628,7 @@ def _interval_level(
                 "высоты не отделена",
                 page,
                 mark.band,
+                (mark.cut, low.mm, up.mm),
             )
         )
     elif len(links) == 2:
@@ -575,69 +711,121 @@ def _interval_level(
     }
 
 
+def _geo_levels(
+    pg: pymupdf.Page,
+    headings: list[tuple[str, float]],
+    chain: list[_Item],
+    scale: _Scale,
+    geo: _Geo,
+    floors: dict[int, int],
+    rules: _Rules,
+    issues: list[_Issue],
+    pending: list[tuple[_Interval, _Issue]],
+) -> list[dict[str, object]]:
+    """Уровни по раскладке цепочки по положению.
+
+    Интервал: наборы из двух звеньев (плита + чистая) — уровни (разные значения — разные уровни,
+    разногласие решает человек); набор из четырёх звеньев одной линии — оконная цепочка; иначе одно
+    звено — уровень без разделения; три звена — замечание. Полоса — между линиями уровня (текст
+    отметки сдвинут на `geo.delta`), не между центрами надписей. Несхождение интервала откладывается
+    в `pending`: оно выдаётся, только если интервал не закрыла другая цепочка листа.
+    """
+    page = pg.number
+    marks = scale.marks
+    raw_x = [*(ln.box[0] for ln in chain), *(m.box[0] for m in marks)]
+    raw_x1 = [*(ln.box[2] for ln in chain), *(m.box[2] for m in marks)]
+    x0, x1 = min(raw_x), max(raw_x1)
+    chain_x = _union([_norm_rect(pg, ln.box) for ln in chain])
+    cut = _nearest_cut(headings, (chain_x[0] + chain_x[2]) / 2)
+    out: list[dict[str, object]] = []
+    for i in sorted({*geo.tilings, *geo.loose}):
+        up, low = marks[i], marks[i + 1]
+        y_up, y_low = scale.y(up.mm - geo.delta), scale.y(low.mm - geo.delta)
+        band = _norm_rect(pg, (x0, min(y_up, y_low), x1, max(y_up, y_low)))
+        mark = _Markup(pg, band, cut, _norm_rect(pg, up.box), _norm_rect(pg, low.box))
+        found = geo.tilings.get(i, [])
+        if not found:
+            seen = sorted(
+                (ln for ln in chain if low.mm < scale.mm(ln.cy) + geo.delta < up.mm),
+                key=lambda ln: ln.cy,
+            )
+            issue = _Issue(
+                "section_chain_mismatch",
+                f"стр. {page + 1}: интервал {fmt_mark(low.mm)} … {fmt_mark(up.mm)} = "
+                f"{up.mm - low.mm} мм не сходится со звеньями цепочки "
+                f"({', '.join(str(ln.mm) for ln in seen[: rules.max_links * 2])})",
+                page,
+                mark.band,
+            )
+            pending.append(((cut, low.mm, up.mm), issue))
+            continue
+        sized = {k: [t for t in found if len(t) == k] for k in range(1, rules.max_links + 1)}
+        chosen = [*sized.get(2, []), *sized.get(4, [])] or sized[1][:1] or sized.get(3, [])[:1]
+        for links in chosen:
+            level = _interval_level(page, links, low, up, floors, rules, issues, mark)
+            if level is not None:
+                out.append(level)
+    return out
+
+
+def _pick_scales(
+    chain: list[_Item], scales: list[_Scale], rules: _Rules
+) -> tuple[list[tuple[_Scale, _Geo]], bool]:
+    """Шкалы для цепочки и есть ли шкалы рядом вообще.
+
+    Кандидаты — рядом по x и перекрываются по y; выбираются по числу сошедшихся интервалов (при
+    равенстве — ближайшая), несколько — если не перекрываются по y (виды друг под другом).
+    """
+    cx = _mean_x(chain)
+    y0, y1 = min(ln.box[1] for ln in chain), max(ln.box[3] for ln in chain)
+    near = [s for s in scales if abs(s.cx - cx) <= rules.marks_max_dx and s.y0 <= y1 and y0 <= s.y1]
+    if not near:
+        return [], False
+    ranked = sorted(
+        ((s, _geo_fit(chain, s, rules)) for s in near),
+        key=lambda sg: (-sg[1].score, abs(sg[0].cx - cx)),
+    )
+    picked: list[tuple[_Scale, _Geo]] = []
+    for s, geo in ranked:
+        if geo.score and all(s.y1 < p.y0 or p.y1 < s.y0 for p, _ in picked):
+            picked.append((s, geo))
+    return picked, True
+
+
 def _nearest_cut(headings: list[tuple[str, float]], x: float) -> str | None:
     """Номер разреза по ближайшему по x заголовку разреза страницы; заголовков нет — None."""
     return min(headings, key=lambda h: abs(h[1] - x))[0] if headings else None
 
 
-def _chain_levels(
-    pg: pymupdf.Page,
-    headings: list[tuple[str, float]],
-    chain: list[_Item],
-    column: _Column,
-    floors: dict[int, int],
-    rules: _Rules,
-    issues: list[_Issue],
-) -> list[dict[str, object]]:
-    page = pg.number
-    links = sorted(chain, key=lambda i: i.cy)  # сверху вниз
-    marks = column.marks
-    link_rects = [_norm_rect(pg, ln.box) for ln in links]
-    mark_rects = [_norm_rect(pg, m.box) for m in marks]
-    chain_x = _union(link_rects)
-    cut = _nearest_cut(headings, (chain_x[0] + chain_x[2]) / 2)
-    targets = [marks[i].mm - marks[i + 1].mm for i in range(len(marks) - 1)]
-    sizes = [ln.mm for ln in links]
-    out: list[dict[str, object]] = []
-    fits = _best_fit(sizes, targets, rules)
-    for i, fit in enumerate(fits):
-        up, low = marks[i], marks[i + 1]
-        mark = _Markup(
-            pg,
-            _band(mark_rects[i], mark_rects[i + 1], link_rects, mark_rects),
-            cut,
-            mark_rects[i],
-            mark_rects[i + 1],
-        )
-        if fit.count == 0:
-            seen = ", ".join(str(s) for s in sizes[fit.start : fit.start + rules.max_links])
-            issues.append(
-                _Issue(
-                    "section_chain_mismatch",
-                    f"стр. {page + 1}: интервал {fmt_mark(low.mm)} … {fmt_mark(up.mm)} = "
-                    f"{targets[i]} мм не сходится со звеньями цепочки ({seen or 'звеньев нет'})",
-                    page,
-                    mark.band,
-                )
-            )
-            continue
-        level = _interval_level(
-            page, links[fit.start : fit.start + fit.count], low, up, floors, rules, issues, mark
-        )
-        if level is not None:
-            out.append(level)
-    if len(sizes) == 4 and not any(f.count for f in fits):
-        # цепочка из 4 звеньев (одно окно на этаже) не даёт суммы ни одного интервала
+def _unmatched(pg: pymupdf.Page, chain: list[_Item], issues: list[_Issue]) -> None:
+    """Цепочка не легла по положению ни на одну шкалу рядом: одно замечание на цепочку, уровней нет.
+
+    Раскладки по порядку звеньев нет: на чужом столбце (отметки площадок, соседний вид) сумма
+    звеньев сходится случайно и дала бы правдоподобный, но неверный уровень.
+    """
+    ordered = sorted(chain, key=lambda ln: ln.cy)
+    sizes = [ln.mm for ln in ordered]
+    box = _union([_norm_rect(pg, ln.box) for ln in chain])
+    if len(sizes) == 4:  # цепочка одного этажа с окном
         issues.append(
             _Issue(
                 "section_window_chain_unclear",
-                f"стр. {page + 1}: цепочка из {len(sizes)} звеньев ({' + '.join(map(str, sizes))} "
-                "мм) не сходится ни с одним интервалом отметок, окно не выдано",
-                page,
-                chain_x,
+                f"стр. {pg.number + 1}: цепочка из 4 звеньев ({' + '.join(map(str, sizes))} мм) "
+                "не сходится ни с одним интервалом отметок, окно не выдано",
+                pg.number,
+                box,
             )
         )
-    return out
+    shown = ", ".join(str(mm) for mm in sizes[:8]) + (", …" if len(sizes) > 8 else "")
+    issues.append(
+        _Issue(
+            "section_chain_mismatch",
+            f"стр. {pg.number + 1}: размерная цепочка из {len(sizes)} звеньев ({shown}) не "
+            "сходится ни с одним интервалом отметок рядом, уровни не выданы",
+            pg.number,
+            box,
+        )
+    )
 
 
 def _section_page(
@@ -650,6 +838,7 @@ def _section_page(
 ) -> dict[str, object] | None:
     """Разрез страницы; None — в автопоиске страница без размерных цепочек (ведомость и т.п.)."""
     index = page.number
+    start = len(issues)
     head = next(ln.text for ln in lines if rules.title.search(ln.text))
     cuts = list(
         dict.fromkeys(_cut_name(m.group(1)) for ln in lines for m in rules.cut.finditer(ln.text))
@@ -660,9 +849,22 @@ def _section_page(
     floors = _floor_by_mark(titles, corps, section)
     headings = _cut_headings(page, lines, rules)
 
-    columns = [
-        grp for grp in _cluster_x(_marks_of(lines, rules), rules.marks_x_tol) if len(grp) >= 2
-    ]
+    scales: list[_Scale] = []
+    for grp in _cluster_x(_marks_of(lines, rules), rules.marks_x_tol):
+        if len(grp) < 2:
+            continue
+        scale, dropped = _scale_of(grp)
+        if scale is not None:
+            scales.append(scale)
+        for item in dropped:
+            issues.append(
+                _Issue(
+                    "section_mark_ignored",
+                    f'стр. {index + 1}: отметка "{item.text}" не ложится на шкалу столбца '
+                    "отметок (абсолютная, из другого вида или повтор), не использована",
+                    index,
+                )
+            )
     chains = [
         grp
         for grp in _cluster_x(_dims_of(lines, rules), rules.chain_x_tol)
@@ -672,10 +874,10 @@ def _section_page(
         return None
     levels: dict[tuple[str | None, int, int, int | None, int | None], dict[str, object]] = {}
     window_levels: list[dict[str, object]] = []
+    pending: list[tuple[_Interval, _Issue]] = []
     for chain in chains:
-        cx = _mean_x(chain)
-        near = min(columns, key=lambda g: abs(_mean_x(g) - cx), default=None)
-        if near is None or abs(_mean_x(near) - cx) > rules.marks_max_dx:
+        picked, has_near = _pick_scales(chain, scales, rules)
+        if not has_near:
             issues.append(
                 _Issue(
                     "section_chain_without_marks",
@@ -687,21 +889,16 @@ def _section_page(
                 )
             )
             continue
-        marks = _decreasing(near)
-        for dropped in (m for m in near if m not in marks):
-            issues.append(
-                _Issue(
-                    "section_mark_ignored",
-                    f'стр. {index + 1}: отметка "{dropped.text}" нарушает порядок столбца '
-                    "(не убывает сверху вниз), не использована",
-                    index,
-                )
+        found = [
+            level
+            for scale, geo in picked
+            for level in _geo_levels(
+                page, headings, chain, scale, geo, floors, rules, issues, pending
             )
-        if len(marks) < 2:
-            continue
-        for level in _chain_levels(
-            page, headings, chain, _Column(_mean_x(marks), tuple(marks)), floors, rules, issues
-        ):
+        ]
+        if not picked:
+            _unmatched(page, chain, issues)
+        for level in found:
             if _dim_count(level) == 4:
                 window_levels.append(level)  # оконная цепочка: сводится с уровнями основной после
             else:
@@ -709,6 +906,18 @@ def _section_page(
                 levels.setdefault(_level_key(level), level)
     for level in window_levels:
         _add_window_level(levels, level)
+    split = {key[:3] for key in levels if key[3] is not None}
+    for key in [k for k in levels if k[3] is None and k[:3] in split]:
+        del levels[key]  # высота этажа одним размером при разложенном другой цепочкой интервале
+    issues[start:] = [
+        i for i in issues[start:] if i.code != "section_no_slab_split" or i.interval not in split
+    ]
+    closed = {key[:3] for key in levels}
+    reported: set[_Interval] = set()
+    for interval, issue in pending:
+        if interval not in closed and interval not in reported:
+            reported.add(interval)
+            issues.append(issue)
     if not levels:
         issues.append(
             _Issue(
