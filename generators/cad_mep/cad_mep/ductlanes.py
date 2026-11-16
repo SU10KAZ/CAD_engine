@@ -369,7 +369,9 @@ def dip_crossings(pl: Planner) -> int:
     трасса остаётся на своей отметке (проход над дверями не меняется). Возвращает число уток.
 
     v16.4: пересечение через вершину только одной из линий (короб проходит через тройник или
-    отвод другой системы) — тоже пересечение; пропускается только общая вершина обеих линий.
+    отвод другой системы) — тоже пересечение; общая вершина обеих линий пропускается только у
+    линий одного слоя, где сеть не различается (стык), а общий угол разных сетей — тоже
+    пересечение (v16.4.1).
     """
     h = pl.p.num("vent_duct_h_mm")
     gap = pl.p.num("vent_lane_gap_mm")
@@ -405,8 +407,11 @@ def dip_crossings(pl: Planner) -> int:
                     if not isinstance(hit, Point):
                         continue
                     pt = (float(hit.x), float(hit.y))
-                    # общая вершина обеих линий — стык; через вершину одной — пересечение (v16.4)
-                    if _near_vertex(pt, low.pts, 5.0) and _near_vertex(pt, high.pts, 5.0):
+                    # общая вершина линий одного слоя без различения сетей — стык; через вершину
+                    # одной линии или общий угол разных сетей — пересечение (v16.4, v16.4.1)
+                    shared = _near_vertex(pt, low.pts, 5.0) and _near_vertex(pt, high.pts, 5.0)
+                    one_net = low.layer == high.layer and None in (low.net, high.net)
+                    if shared and one_net:
                         continue
                     dips.setdefault(id(low), []).append(
                         (si, float(seg.project(hit)), w_high / 2 + gap)

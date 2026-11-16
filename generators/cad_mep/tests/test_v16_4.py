@@ -73,3 +73,13 @@ def test_crossing_through_tee_of_other_system_dips() -> None:
     assert ductlanes.dip_crossings(pl) >= 1
     assert min(p[2] for p in mo.pts) == Z - _drop(pl)
     assert {p[2] for p in left.pts + right.pts} == {Z}
+
+
+def test_shared_corner_of_two_systems_dips() -> None:
+    """v16.4.1: короба VZH и MO поворачивают в одной точке — общий угол тоже пересечение."""
+    vzh = Line3D("M-OV-VZH", [(0.0, 0.0, Z), (3000.0, 0.0, Z), (3000.0, 3000.0, Z)], net="a")
+    mo = Line3D("M-OV-MO", [(3000.0, -3000.0, Z), (3000.0, 0.0, Z), (6000.0, 0.0, Z)], net="b")
+    pl, _said = _planner([vzh, mo])
+    assert ductlanes.dip_crossings(pl) >= 1
+    assert min(p[2] for p in mo.pts) == Z - _drop(pl)
+    assert {p[2] for p in vzh.pts} == {Z}
