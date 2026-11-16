@@ -5,6 +5,7 @@ source evidence. Selection is conservative: a non-default profile is chosen only
 `selection` block holds, otherwise the default (historical) profile is used.
 """
 from __future__ import annotations
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -15,6 +16,22 @@ GRAY_FIELDS=('monolith_fill_gray','shaft_fill_gray','masonry_hatch_gray','concre
 ACCEPTANCE_FIELDS=('min_area_mm2','min_effective_width_mm','min_hatch_lines','min_hatch_density','min_boundary_fraction','max_effective_width_mm')
 
 
+def check_profile_fields(profile,name):
+    """Shared field checks for built-in and operator profiles; ValueError names the profile and the field."""
+    for field in GRAY_FIELDS:
+        values=profile.get(field)
+        if not isinstance(values,list)or any(isinstance(v,bool)or not isinstance(v,(int,float))or not 0<=v<=1 for v in values):
+            raise ValueError(f'{name}: {field} must be a list of grays in [0, 1]')
+    pen=profile.get('door_pen_max_width')
+    if isinstance(pen,bool)or not isinstance(pen,(int,float))or pen<=0:raise ValueError(f'{name}: door_pen_max_width must be a positive number')
+    for flag in('door_stitch_segments','door_grid_tolerance'):
+        if not isinstance(profile.get(flag),bool):raise ValueError(f'{name}: {flag} must be a boolean')
+    acceptance=profile.get('masonry_acceptance')or{}
+    if set(acceptance)!=set(ACCEPTANCE_FIELDS):raise ValueError(f'{name}: masonry_acceptance fields')
+    labels=profile.get('shaft_labels')
+    if not isinstance(labels,list)or any(not isinstance(v,str)for v in labels):raise ValueError(f'{name}: shaft_labels must be a list of strings')
+
+
 def load_template(path=TEMPLATE):
     template=json.loads(Path(path).read_text(encoding='utf-8'))
     profiles=template.get('profiles')
@@ -22,17 +39,63 @@ def load_template(path=TEMPLATE):
     ids=[profile['id']for profile in profiles]
     if len(set(ids))!=len(ids):raise ValueError('Material profile ids must be unique')
     if template.get('default_profile')not in ids:raise ValueError('Default material profile is not defined')
-    for profile in profiles:
-        for field in GRAY_FIELDS:
-            if not isinstance(profile.get(field),list)or any(not isinstance(v,(int,float))for v in profile[field]):
-                raise ValueError(f'Material profile {profile["id"]}: {field} must be a list of grays')
-        pen=profile.get('door_pen_max_width')
-        if isinstance(pen,bool)or not isinstance(pen,(int,float))or pen<=0:raise ValueError(f'Material profile {profile["id"]}: door_pen_max_width must be a positive number')
-        for flag in('door_stitch_segments','door_grid_tolerance'):
-            if not isinstance(profile.get(flag),bool):raise ValueError(f'Material profile {profile["id"]}: {flag} must be a boolean')
-        acceptance=profile.get('masonry_acceptance')or{}
-        if set(acceptance)!=set(ACCEPTANCE_FIELDS):raise ValueError(f'Material profile {profile["id"]}: masonry_acceptance fields')
+    for profile in profiles:check_profile_fields(profile,f'Material profile {profile["id"]}')
     return template
+
+
+STYLE_SCHEMA='cad_engine.style_profile.v1'
+OPERATOR_FIELDS=GRAY_FIELDS+('door_pen_max_width','door_stitch_segments','door_grid_tolerance','masonry_acceptance','shaft_labels')
+_OPERATOR_ID=re.compile(r'[A-Za-z0-9._-]{1,64}')
+_operator_active=None
+
+
+def operator_profile_hash(style):
+    canonical=json.dumps(style,sort_keys=True,ensure_ascii=False,separators=(',',':'))
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def validate_operator_profile(style):
+    """Check an operator style profile {schema,id,version,profile}; returns the internal profile (id operator:<id>@v<version>)."""
+    if not isinstance(style,dict)or set(style)!={'schema','id','version','profile'}:
+        raise ValueError('Профиль оформления: нужен объект с полями schema, id, version, profile.')
+    if style['schema']!=STYLE_SCHEMA:raise ValueError(f'Профиль оформления: schema должна быть {STYLE_SCHEMA}.')
+    ident=style['id']
+    if not isinstance(ident,str)or not _OPERATOR_ID.fullmatch(ident):
+        raise ValueError('Профиль оформления: id — строка 1..64 из символов A-Z, a-z, 0-9, точки, подчёркивания и дефиса.')
+    version=style['version']
+    if isinstance(version,bool)or not isinstance(version,int)or version<1:raise ValueError('Профиль оформления: version — целое число от 1.')
+    body=style['profile']
+    if not isinstance(body,dict):raise ValueError('Профиль оформления: profile должен быть объектом.')
+    extra=set(body)-set(OPERATOR_FIELDS)-{'title'}
+    if extra:raise ValueError(f'Профиль оформления: лишние поля профиля: {", ".join(sorted(extra))}.')
+    missing=[field for field in OPERATOR_FIELDS if field not in body]
+    if missing:raise ValueError(f'Профиль оформления: не заданы поля: {", ".join(missing)}.')
+    title=body.get('title')
+    if title is not None and not isinstance(title,str):raise ValueError('Профиль оформления: title должен быть строкой.')
+    internal_id=f'operator:{ident}@v{version}'
+    check_profile_fields(body,f'Профиль оформления {internal_id}')
+    return {**body,'id':internal_id,'title':title or internal_id,'selection':None}
+
+
+def operator_profile_info(style):
+    return {'id':style['id'],'version':style['version'],'sha256':operator_profile_hash(style)}
+
+
+def set_operator_profile(style):
+    """Make the validated operator profile the active one until clear_operator_profile."""
+    global _operator_active
+    profile=validate_operator_profile(style)
+    _operator_active=(profile,operator_profile_info(style))
+    return profile
+
+
+def clear_operator_profile():
+    global _operator_active
+    _operator_active=None
+
+
+def active_operator_profile():
+    return _operator_active[0]if _operator_active else None
 
 
 def default_profile(template=None):
@@ -112,6 +175,9 @@ def evaluate_selection(profile,drawings,words,page,crop,scale,tolerance=.018):
 
 def select_profile(drawings,words,page,crop,scale=None,template=None):
     """(profile, evidence). `scale` is mm per PDF point; None skips the shaft size rule (region search, scale unknown)."""
+    if _operator_active:
+        profile,info=_operator_active
+        return profile,{'selected':profile['id'],'default':False,'source':'operator','operator_profile':dict(info),'candidates':{}}
     template=template or load_template();tolerance=template.get('gray_tolerance',.018)
     candidates={}
     for profile in template['profiles']:
@@ -139,4 +205,5 @@ def profile_for_data(data,template=None):
     """Profile recorded by plan_layers.analyze in the data summary; data without one predate profiles (default)."""
     template=template or load_template()
     recorded=(data.get('summary')or{}).get('material_profile')
+    if recorded and _operator_active and recorded['id']==_operator_active[0]['id']:return _operator_active[0]
     return profile_by_id(recorded['id'],template)if recorded else default_profile(template)

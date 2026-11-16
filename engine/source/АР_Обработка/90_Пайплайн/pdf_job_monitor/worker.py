@@ -125,6 +125,16 @@ def read_operator_scales(job):
     return result
 
 
+def read_operator_style_profile(job):
+    """Optional job.json field operator_style_profile: a cad_engine.style_profile.v1 object; None when absent."""
+    raw = job.get('operator_style_profile')
+    if raw is None:
+        return None
+    import material_profiles
+    material_profiles.validate_operator_profile(raw)
+    return raw
+
+
 def page_records(inventory, pages, operator_pages):
     """Records for run_view. Operator-chosen pages may be any page of the PDF, not only plan sheets."""
     listed = {r['pdf_page']: r for r in inventory['pages']}
@@ -160,6 +170,7 @@ def run_attempt(upload, attempt, pages_text):
         raise ValueError('Задание содержит неверное поле operator_pages.')
     eligible = page_records(inventory, pages, operator_pages is True)
     operator_scales = read_operator_scales(job)
+    style_profile = read_operator_style_profile(job)
     pipeline.write_json(attempt / 'Перечень_листов.json', inventory)
 
     protected_before = transfer.protected_checks(baseline)
@@ -175,6 +186,9 @@ def run_attempt(upload, attempt, pages_text):
            'quantity_release_allowed': False}
     if operator_scales:
         run['operator_scales'] = {n: operator_scales[n] for n in pages if n in operator_scales}
+    if style_profile is not None:
+        import material_profiles
+        run['operator_style_profile'] = material_profiles.operator_profile_info(style_profile)
     review_scopes = json.loads(Path(__file__).with_name('upload_review_scopes.json').read_bytes())
     run['upload_review_scopes'] = review_scopes.get(source_sha, {})
     scale_scope = run['upload_review_scopes'].get('scale_controls')
@@ -191,29 +205,36 @@ def run_attempt(upload, attempt, pages_text):
 
     transfer.save_run = publish_stage
     publish_stage(run, attempt)
-    with pipeline.fitz.open(upload) as pdf:
-        if len(pdf) != inventory['page_count']:
-            raise ValueError('Число страниц PDF отличается от перечня листов.')
-        for n in pages:
-            record = eligible[n]
-            try:
-                page = pdf[n - 1]
-                drawings = page.get_drawings()
-                if not drawings:
-                    raise ValueError('На странице нет векторной графики для распознавания.')
-                regions = transfer.locate_regions(page, drawings, split='антресоли' in record['title'].lower())
-                if not regions:
-                    raise ValueError('Не выделена область плана.')
-                for view, region in enumerate(regions, 1):
-                    transfer.run_view(page, drawings, record, region, view, run, attempt)
-            except Exception as error:
-                import traceback
-                traceback.print_exc()
-                expected = ('На странице нет векторной графики', 'Не выделена область плана')
-                message = str(error) if isinstance(error, ValueError) and str(error).startswith(expected) else 'Ошибка обработки листа'
-                run['jobs'].append({'pdf_page': n, 'view': 0, 'status': 'error',
-                                    'current_stage': message, 'stages': []})
-                publish_stage(run, attempt)
+    import material_profiles
+    if style_profile is not None:
+        material_profiles.set_operator_profile(style_profile)
+    try:
+        with pipeline.fitz.open(upload) as pdf:
+            if len(pdf) != inventory['page_count']:
+                raise ValueError('Число страниц PDF отличается от перечня листов.')
+            for n in pages:
+                record = eligible[n]
+                try:
+                    page = pdf[n - 1]
+                    drawings = page.get_drawings()
+                    if not drawings:
+                        raise ValueError('На странице нет векторной графики для распознавания.')
+                    regions = transfer.locate_regions(page, drawings, split='антресоли' in record['title'].lower())
+                    if not regions:
+                        raise ValueError('Не выделена область плана.')
+                    for view, region in enumerate(regions, 1):
+                        transfer.run_view(page, drawings, record, region, view, run, attempt)
+                except Exception as error:
+                    import traceback
+                    traceback.print_exc()
+                    expected = ('На странице нет векторной графики', 'Не выделена область плана')
+                    message = str(error) if isinstance(error, ValueError) and str(error).startswith(expected) else 'Ошибка обработки листа'
+                    run['jobs'].append({'pdf_page': n, 'view': 0, 'status': 'error',
+                                        'current_stage': message, 'stages': []})
+                    publish_stage(run, attempt)
+
+    finally:
+        material_profiles.clear_operator_profile()
 
     if transfer.engine_manifest() != engine or transfer.protected_checks(baseline) != protected_before:
         raise RuntimeError('Контроль версии движка или защищённой базы не пройден.')
