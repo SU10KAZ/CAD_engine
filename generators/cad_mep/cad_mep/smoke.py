@@ -257,3 +257,4 @@ def route(pl: Planner) -> None:
     _dp(pl)
     _vertical_only(pl)
     ductlanes.dip_crossings(pl)  # v16: утки на пересечениях коробов вентиляции и ДП
+    ductlanes.tier_side_by_side(pl)  # v16.4: нижний ярус, где короба легли друг на друга

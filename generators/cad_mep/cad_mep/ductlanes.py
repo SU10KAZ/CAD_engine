@@ -272,6 +272,93 @@ def _near_vertex(p: Pt, pts: Sequence[tuple[float, float, float]], tol: float) -
     return any(math.hypot(p[0] - q[0], p[1] - q[1]) <= tol for q in pts)
 
 
+def _junior(a: Line3D, b: Line3D, order: dict[int, int]) -> tuple[Line3D, Line3D]:
+    """(кто уходит вниз, кто остаётся): больший DIP_RANK, при равенстве — проложенная позже."""
+    if (DIP_RANK.get(b.layer, 1), order[id(b)]) > (DIP_RANK.get(a.layer, 1), order[id(a)]):
+        return b, a
+    return a, b
+
+
+def _side_by_side(
+    p: Sequence[float], q: Sequence[float], r: Sequence[float], s: Sequence[float], reach: float
+) -> tuple[float, float] | None:
+    """Общий отрезок двух параллельных участков по осям, чьи полосы перекрываются поперёк.
+
+    reach — полусумма ширин коробов: оси ближе — короба лежат друг на друге. Возвращает
+    (начало, конец) общего отрезка вдоль p→q в мм от p или None.
+    """
+    along_x = abs(q[1] - p[1]) < 1.0 and abs(s[1] - r[1]) < 1.0
+    along_y = abs(q[0] - p[0]) < 1.0 and abs(s[0] - r[0]) < 1.0
+    if not (along_x or along_y):
+        return None
+    k, c = (0, 1) if along_x else (1, 0)
+    if abs(p[c] - r[c]) >= reach - 1.0:
+        return None
+    lo = max(min(p[k], q[k]), min(r[k], s[k]))
+    hi = min(max(p[k], q[k]), max(r[k], s[k]))
+    if hi <= lo:
+        return None
+    sign = 1.0 if q[k] >= p[k] else -1.0
+    a, b = sorted(((lo - p[k]) * sign, (hi - p[k]) * sign))
+    return a, b
+
+
+def tier_side_by_side(pl: Planner) -> int:
+    """Нижний ярус там, где короба легли друг на друга вдоль (v16.4).
+
+    Полосы коридорных деревьев выбираются по очереди (best_offset): дерево, проложенное раньше,
+    не уступает следующим, а встречные ветки одного дерева при общем смещении сходятся в одну
+    полосу. Сдвиг полос меняет раскладку всего этажа, поэтому оставшиеся наложения вдоль
+    решаются по месту, как пересечения (dip_crossings): на общем отрезке (у линий одной сети
+    одного слоя — длиннее ширины большего короба: короче — стык) короб младшей системы уходит
+    вниз на vent_duct_h_mm + vent_tier_gap_mm, с заходом vent_lane_gap_mm с каждой стороны.
+    Остальная трасса остаётся на своей отметке. Возвращает число опущенных отрезков.
+    """
+    h = pl.p.num("vent_duct_h_mm")
+    gap = pl.p.num("vent_lane_gap_mm")
+    drop = h + pl.p.num("vent_tier_gap_mm")
+    lines = [
+        ln
+        for ln in pl.res.lines
+        if ln.layer in DUCT_LAYERS and ln.kind != "riser" and ln.apt is None and len(ln.pts) >= 2
+    ]
+    order = {id(ln): k for k, ln in enumerate(lines)}
+    width = {id(ln): duct_width(pl, ln) for ln in lines}
+    found: dict[int, list[tuple[int, float, float]]] = {}
+    for i, a in enumerate(lines):
+        for b in lines[i + 1 :]:
+            low, high = _junior(a, b, order)
+            reach = (width[id(low)] + width[id(high)]) / 2
+            # стык (отвод, тройник, переход) бывает только у линий одной сети одного слоя
+            joint = a.layer == b.layer and a.net == b.net
+            least = max(width[id(low)], width[id(high)]) if joint else 1.0
+            for si, (p, q) in enumerate(pairwise(low.pts)):
+                if abs(p[2] - q[2]) > 1.0:
+                    continue
+                for r, s in pairwise(high.pts):
+                    if abs(r[2] - s[2]) > 1.0 or abs(r[2] - p[2]) >= h:
+                        continue
+                    span = _side_by_side(p, q, r, s, reach)
+                    if span is None or span[1] - span[0] < least:
+                        continue
+                    mid, half = (span[0] + span[1]) / 2, (span[1] - span[0]) / 2 + gap
+                    found.setdefault(id(low), []).append((si, mid, half))
+    count = 0
+    for ln in lines:
+        spans = found.get(id(ln))
+        if not spans:
+            continue
+        ln.pts = _apply_dips(ln.pts, spans, drop)
+        count += len(spans)
+    if count:
+        pl.issue(
+            "vent_duct_tier",
+            f"справка: короба легли друг на друга вдоль на {count} отрезках — короб младшей "
+            f"системы уходит на нижний ярус на {drop:.0f} мм на длину наложения (уточнить в РД)",
+        )
+    return count
+
+
 def dip_crossings(pl: Planner) -> int:
     """«Утки» на пересечениях коробов в плане (v16): короб младшей системы уходит вниз.
 
@@ -280,6 +367,9 @@ def dip_crossings(pl: Planner) -> int:
     (DIP_RANK; при равенстве — проложенная позже) опускается на vent_duct_h_mm + vent_tier_gap_mm
     на ширину встречного короба плюс зазор с каждой стороны, вертикальными участками. Остальная
     трасса остаётся на своей отметке (проход над дверями не меняется). Возвращает число уток.
+
+    v16.4: пересечение через вершину только одной из линий (короб проходит через тройник или
+    отвод другой системы) — тоже пересечение; пропускается только общая вершина обеих линий.
     """
     h = pl.p.num("vent_duct_h_mm")
     gap = pl.p.num("vent_lane_gap_mm")
@@ -315,7 +405,8 @@ def dip_crossings(pl: Planner) -> int:
                     if not isinstance(hit, Point):
                         continue
                     pt = (float(hit.x), float(hit.y))
-                    if _near_vertex(pt, low.pts, 5.0) or _near_vertex(pt, high.pts, 5.0):
+                    # общая вершина обеих линий — стык; через вершину одной — пересечение (v16.4)
+                    if _near_vertex(pt, low.pts, 5.0) and _near_vertex(pt, high.pts, 5.0):
                         continue
                     dips.setdefault(id(low), []).append(
                         (si, float(seg.project(hit)), w_high / 2 + gap)
