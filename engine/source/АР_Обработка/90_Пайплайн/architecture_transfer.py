@@ -582,6 +582,11 @@ def run_view(page,drawings,record,region,view,run,root):
             checks['source_fill_clip_corrections']=data['summary'].get('source_fill_clip_corrections',[])
             if checks['source_fill_clip_corrections']:
                 checks['source_render_material_mask']=raster_check
+            degenerate=data['summary'].get('degenerate_source_geometry',[]);checks['degenerate_source_geometry']=degenerate
+            if degenerate:
+                skipped=sum(q['action'].endswith('_no_area')for q in degenerate)
+                job['issues'].append(f'Вырожденная исходная геометрия (линии и точки нулевой площади после обрезки и вычитания): {len(degenerate)}, '
+                    f'из них без площади и пропущено: {skipped}. Площади не достраивались; перечень — в checks.json.')
             from room_schedule import diagnostics as room_schedule_diagnostics
             checks['rooms']=room_schedule_diagnostics(data,spans)
             if checks['rooms']['missing_plan_labels']:

@@ -10,6 +10,7 @@ from shapely.geometry import shape,LineString,mapping
 from shapely.ops import unary_union,linemerge
 from shapely.strtree import STRtree
 from shapely import get_parts
+from area_geometry import area_part
 
 
 def straight(row,scale):
@@ -43,6 +44,7 @@ def interior_hatch_length(line,component,row,scale):
 
 
 def detect(underlays,strokes,scale,excluded,skip_ids=()):
+    excluded,_=area_part(excluded)
     lines=[];refs=[];hatch_lines=[];hatch_refs=[];widths=[]
     for row in strokes:
         color=row.get('color')

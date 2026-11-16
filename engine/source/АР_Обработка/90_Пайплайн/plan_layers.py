@@ -12,6 +12,7 @@ from shapely.ops import unary_union,polygonize
 from shapely.strtree import STRtree
 from shapely import get_parts
 from facade_cladding import match_panels,TEMPLATE
+from area_geometry import area_part
 
 OUT=p.ROOT/'08_PDF_проход_v2'
 
@@ -85,6 +86,7 @@ class StrokeIndex:
         return output
 
     def support(self,boundary,tolerance):
+        if boundary is None:raise ValueError('Boundary is missing: pass the boundary of an area (area_geometry.area_part)')
         pieces=self.clips(boundary.buffer(tolerance))
         return unary_union([LineString(item['points'])for item in pieces]).length if pieces else 0
 
@@ -213,7 +215,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     def gray_in(color,values):return any(p.isgray(color,value)for value in values)
     hatch_grays=profile['masonry_hatch_gray'];concrete_hatch_grays=profile['concrete_hatch_gray'];alternate_grays=profile['alternate_boundary_gray']
     from pdf_graphics_state import fill_region as clipped_fill,clip_strokes
-    fills=[];errors=[];hatches=[];concrete_hatches=[];wall_strokes=[];black_strokes=[];alternate_boundary_strokes=[];winding_resolved=[];fill_clip_corrections=[]
+    fills=[];errors=[];hatches=[];concrete_hatches=[];wall_strokes=[];black_strokes=[];alternate_boundary_strokes=[];winding_resolved=[];fill_clip_corrections=[];degenerate_geometry=[]
     geometry={}
     def paths(sid):
         if sid not in geometry:
@@ -235,6 +237,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
                 region=region.intersection(crop_shape)
                 if clip_evidence:fill_clip_corrections.append({'source_path':sid,**clip_evidence})
                 if winding:winding_resolved.append(sid)
+                region,dropped=area_part(region)
+                if dropped:degenerate_geometry.append({'stage':'source_fill','source_path':sid,'dropped_parts':dropped,
+                    'kept_area_pdf_pt2':region.area,'action':'zero_area_parts_dropped'if not region.is_empty else'fill_skipped_no_area'})
                 if not region.is_empty:
                     fills.append({'source_path':sid,'fill':list(d['fill']),'geometry':mapping(region),
                                   **({'source_fill_evaluation':'source_segment_noding_and_winding_rule'}if winding else{}),
@@ -262,7 +267,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     structural_ids={id(item)for item in concrete}|{id(item)for item in shaft_items}
     opaque=[item for item in fills if .05<max(item['fill'])<.65 and id(item)not in structural_ids]
     shafts=[{**item,'labels':shaft_labels(shape(item['geometry']).bounds,words,page,profile)}for item in shaft_items]
-    concrete_union=unary_union([shape(item['geometry'])for item in concrete])
+    concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))
     print(f'full plan: {len(white)} white underlays; {len(concrete)} monolith fills; facade classification',flush=True)
     insulation=select_insulation(white,opaque,hatch_index,scale)
     if not hatches:
@@ -273,13 +278,17 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         known={q['source_path']for q in insulation}
         for q in black_insulation:
             if q['source_path']in known:continue
-            g=shape(q['geometry']).difference(concrete_union)
+            g,dropped=area_part(shape(q['geometry']).difference(concrete_union))
+            if dropped:degenerate_geometry.append({'stage':'black_insulation_region','source_path':q['source_path'],'dropped_parts':dropped,
+                'kept_area_pdf_pt2':g.area,'action':'zero_area_parts_dropped'if not g.is_empty else'region_skipped_no_area'})
             ink=unary_union([LineString(r['points'])for r in q['hatch_lines']])
             if g.is_empty or ink.length*scale/max(g.area*scale**2,1e-12)<.002:continue
             if g.difference(ink.buffer(300/scale)).area>max(1/scale**2,g.area*.005):continue
             insulation.append({**q,'geometry':mapping(g),'classification_evidence':'independent_black_diagonals_cross_in_interiors; native_white_insulation_candidate',
                 'template_id':'native-black-crossed-insulation-v1','material_confirmed':False,'quantity_release_allowed':False})
-    insulation_union=unary_union([shape(item['geometry'])for item in insulation])
+    insulation_union,_=area_part(unary_union([shape(item['geometry'])for item in insulation]))
+    # Monolith and insulation already claimed; detectors below exclude them. Empty area is Polygon(), never a collection without boundary.
+    excluded_material,_=area_part(unary_union([concrete_union,insulation_union]))
     window=({'bays':window_bays}if window_bays is not None else
             json.loads((p.ROOT/'Пилот_Лист_9/Окна_проверка.json').read_text(encoding='utf-8')))
     profiles={};screens={};shared={}
@@ -313,7 +322,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     for white_index,item in enumerate(white,1):
         if white_index%100==0:report_progress('Перегородки и штриховки',white_index,len(white))
         if item['source_path']in ins_ids or item['source_path']in stack_fill_ids:continue
-        original=shape(item['geometry']);region=original.difference(concrete_union).difference(insulation_union)
+        original=shape(item['geometry']);region,dropped=area_part(original.difference(concrete_union).difference(insulation_union))
+        if dropped:degenerate_geometry.append({'stage':'masonry_region','source_path':item['source_path'],'dropped_parts':dropped,
+            'kept_area_pdf_pt2':region.area,'action':'zero_area_parts_dropped'if not region.is_empty else'region_skipped_no_area'})
         if region.is_empty:continue
         area_mm2=region.area*scale*scale;perimeter_mm=region.length*scale
         effective_width=2*area_mm2/perimeter_mm if perimeter_mm else 0
@@ -352,20 +363,20 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     if not masonry and not hatches:
         from black_hatched_underlays import detect as detect_black_underlays
         additional,underlay_variant=detect_black_underlays(white,black_strokes+alternate_boundary_strokes,scale,
-            unary_union([concrete_union,insulation_union]),stack_fill_ids)
+            excluded_material,stack_fill_ids)
         masonry.extend(additional)
         if additional:contour_variant=underlay_variant
         if additional:
             from source_hatched_cells_global import detect as source_hatched_cells
             colored=[{**row,'color':drawings[row['source_path']].get('color')}for row in black_strokes+alternate_boundary_strokes]
-            recovered,source_cells_variant=source_hatched_cells(white,colored,scale,unary_union([concrete_union,insulation_union]),stack_fill_ids)
+            recovered,source_cells_variant=source_hatched_cells(white,colored,scale,excluded_material,stack_fill_ids)
             claimed=unary_union([shape(row['geometry'])for row in masonry])
             for row in recovered:
                 missing=shape(row['geometry']).difference(claimed)
                 if missing.area*scale*scale>=3000:masonry.append({**row,'geometry':mapping(missing),'retained_existing_source_wall_geometry':True})
             from source_hatched_strips import detect as source_hatched_strips
             recovered,strip_variant=source_hatched_strips(white,colored,scale,
-                unary_union([concrete_union,insulation_union]),stack_fill_ids)
+                excluded_material,stack_fill_ids)
             claimed=unary_union([shape(row['geometry'])for row in masonry])
             for row in recovered:
                 missing=shape(row['geometry']).difference(claimed)
@@ -374,7 +385,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             source_cells_variant['source_face_strips']=strip_variant
             from native_hatched_regions import detect as native_hatched_regions
             recovered,native_variant=native_hatched_regions(white,colored,scale,
-                unary_union([concrete_union,insulation_union]),stack_fill_ids)
+                excluded_material,stack_fill_ids)
             claimed=unary_union([shape(row['geometry'])for row in masonry])
             for row in recovered:
                 missing=shape(row['geometry']).difference(claimed)
@@ -383,7 +394,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             source_cells_variant['native_clipped_regions']=native_variant
             from connected_hatched_regions import detect as connected_hatched_regions
             recovered,connected_variant=connected_hatched_regions(white,colored,scale,
-                unary_union([concrete_union,insulation_union]),stack_fill_ids)
+                excluded_material,stack_fill_ids)
             claimed=unary_union([shape(row['geometry'])for row in masonry])
             for row in recovered:
                 missing=shape(row['geometry']).difference(claimed)
@@ -392,14 +403,14 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             source_cells_variant['connected_native_regions']=connected_variant
     if not masonry and not hatches:
         from contour_walls import detect as detect_contour_walls
-        additional,contour_variant=detect_contour_walls(black_strokes,scale,unary_union([concrete_union,insulation_union]))
+        additional,contour_variant=detect_contour_walls(black_strokes,scale,excluded_material)
         masonry.extend(additional)
     # Tilted masonry printed as black parallel faces with black diagonal hatching has no white underlay of its
     # shape, so the branches above never see it. Runs on every sheet and adds only what is not already claimed.
     from hatched_face_strips import detect as detect_hatched_face_strips,is_thick_enough
     face_strips,face_strip_variant=detect_hatched_face_strips(
         [{**row,'color':drawings[row['source_path']].get('color'),'dashes':drawings[row['source_path']].get('dashes')}for row in black_strokes],
-        scale,unary_union([concrete_union,insulation_union]),stack_fill_ids)
+        scale,excluded_material,stack_fill_ids)
     claimed=unary_union([shape(row['geometry'])for row in masonry]);strips_added=0
     for row in face_strips:
         missing=shape(row['geometry']).difference(claimed)
@@ -413,8 +424,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     source_cells_variant['hatched_face_strips']={**face_strip_variant,'added_after_claimed_difference':strips_added}
     masonry_union=unary_union([shape(item['geometry'])for item in masonry])
     material_union=unary_union([masonry_union,insulation_union,concrete_union])
-    wall_region=unary_union([masonry_union,concrete_union])
-    if wall_region.is_empty:wall_region=Polygon()
+    wall_region,dropped=area_part(unary_union([masonry_union,concrete_union]))
+    if dropped:degenerate_geometry.append({'stage':'wall_region','source_path':None,'dropped_parts':dropped,
+        'kept_area_pdf_pt2':wall_region.area,'action':'zero_area_parts_dropped'})
     # Actual black source strokes adjacent to the material boundary, not the whole bounding box.
     wall_contours=wall_index.clips(wall_region.boundary.buffer(.005),.5/scale)
     all_hatch_union=unary_union([LineString(item['points']).intersection(crop_shape)for item in hatches])
@@ -451,7 +463,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         masonry.extend(recovered)
         if recovered:
             masonry_union=unary_union([shape(row['geometry'])for row in masonry])
-            wall_region=unary_union([masonry_union,concrete_union]);material_union=unary_union([wall_region,insulation_union])
+            wall_region,dropped=area_part(unary_union([masonry_union,concrete_union]));material_union=unary_union([wall_region,insulation_union])
+            if dropped:degenerate_geometry.append({'stage':'wall_region_with_unhatched_partitions','source_path':None,'dropped_parts':dropped,
+                'kept_area_pdf_pt2':wall_region.area,'action':'zero_area_parts_dropped'})
             wall_contours=wall_index.clips(wall_region.boundary.buffer(.005),.5/scale)
             linear_hosts=scale_geometry(wall_region,xfact=scale,yfact=-scale,origin=(0,0))
             reserved={tuple(c['source'])for door in doors for c in door['components']}
@@ -553,6 +567,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     summary['source_winding_reconstructed_fill_paths']=winding_resolved
     summary['native_pdf_clipping_applied']=True
     summary['source_fill_clip_corrections']=fill_clip_corrections
+    summary['degenerate_source_geometry']=degenerate_geometry
     summary['single_line_door_leaves']=sum(q.get('leaf_geometry',{}).get('method')=='single_source_radial_line_and_two_host_contacts'for q in doors)
     summary['finish_processing_enabled']=include_finishes
     from stepped_source_glazing import detect as detect_stepped_glazing

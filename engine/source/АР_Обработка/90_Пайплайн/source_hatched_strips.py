@@ -10,6 +10,7 @@ from shapely.geometry import LineString,shape,mapping,Polygon
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 from shapely import get_parts
+from area_geometry import area_part
 
 
 def merge(intervals,tol):
@@ -21,6 +22,8 @@ def merge(intervals,tol):
 
 
 def detect(underlays,strokes,scale,excluded,skip_ids=(),grid_mm=0):
+    # No monolith or insulation on the sheet is an empty area with an empty boundary, not a collection without one.
+    excluded,_=area_part(excluded);excluded_boundary=excluded.boundary
     lines=[];refs=[];all_segments=[]
     for row in strokes:
         black=row.get('color')is None or max(abs(v)for v in row['color'])<.018
@@ -71,7 +74,7 @@ def detect(underlays,strokes,scale,excluded,skip_ids=(),grid_mm=0):
                     if (right-left)*scale<150:continue
                     caps=[]
                     for x in(left,right):
-                        cap=LineString([a+u*x+n*low,a+u*x+n*high]);ink=[excluded.boundary.intersection(cap.buffer(tol)),g.boundary.intersection(cap.buffer(tol))]
+                        cap=LineString([a+u*x+n*low,a+u*x+n*high]);ink=[excluded_boundary.intersection(cap.buffer(tol)),g.boundary.intersection(cap.buffer(tol))]
                         for i in tree.query(cap.buffer(tol)):
                             line=lines[int(i)];v=np.array(line.coords[-1])-line.coords[0]
                             if abs(float(v@u))/line.length>.025:continue

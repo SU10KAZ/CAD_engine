@@ -9,11 +9,13 @@ from shapely.geometry import LineString,shape,mapping
 from shapely.ops import unary_union,polygonize
 from shapely.strtree import STRtree
 from shapely import get_parts
+from area_geometry import area_part
 from source_outline_support import coverage
 from recognition_progress import report
 
 
 def detect(underlays,strokes,scale,excluded,skip_ids=()):
+    excluded,_=area_part(excluded)
     texture=[];edges=[];ink=[];black=[]
     for row in strokes:
         if len(row['points'])<2:continue
@@ -29,7 +31,7 @@ def detect(underlays,strokes,scale,excluded,skip_ids=()):
     skip=set(skip_ids);domains=[]
     for row in underlays:
         if row['source_path']in skip:continue
-        g=shape(row['geometry']).difference(excluded)
+        g,_=area_part(shape(row['geometry']).difference(excluded))
         if not g.is_empty and g.area*scale**2>=3000:domains.append((row,g))
     if not domains:return [],{'status':'no_source_white_underlays'}
     ttree=STRtree([g for row,g in texture]);dtree=STRtree([g for row,g in domains]);itree=STRtree([g for row,g in ink]);btree=STRtree(black)
