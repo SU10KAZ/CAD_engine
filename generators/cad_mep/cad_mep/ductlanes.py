@@ -470,18 +470,30 @@ def _apply_dips(
 
 
 def duct_boxes(pl: Planner) -> list[tuple[Polygon, float, float]]:
-    """Горизонтальные участки коробов: полигон в плане и диапазон высот (низ, верх), мм."""
+    """Габариты коробов: полигон в плане и диапазон высот (низ, верх), мм.
+
+    Горизонтальный участок — полоса с квадратными концами: угол поворота, тройник и торец
+    короба заняты (v16.4.3; с плоскими концами квадрат угла оставался свободным, и вертикаль
+    утки фреона вставала в отвод короба). Вертикальный участок (утка или нижний ярус короба,
+    ductlanes.dip_crossings, tier_side_by_side) — квадрат сечения на всю высоту участка.
+    """
     out: list[tuple[Polygon, float, float]] = []
     for ln in pl.res.lines:
         if ln.layer not in DUCT_LAYERS or ln.kind == "riser":
             continue
         half_w, half_h = half_extent(ln, pl.p)
         for a, b in pairwise(ln.pts):
-            if abs(a[2] - b[2]) > 1.0 or math.hypot(b[0] - a[0], b[1] - a[1]) < 1.0:
+            flat = math.hypot(b[0] - a[0], b[1] - a[1])
+            if abs(a[2] - b[2]) <= 1.0 and flat >= 1.0:
+                poly = LineString([a[:2], b[:2]]).buffer(half_w, cap_style="square")
+                lo, hi = a[2] - half_h, a[2] + half_h
+            elif abs(a[2] - b[2]) > 1.0 and flat < 1.0:
+                poly = Point(a[:2]).buffer(half_w, cap_style="square")
+                lo, hi = min(a[2], b[2]) - half_h, max(a[2], b[2]) + half_h
+            else:
                 continue
-            poly = LineString([a[:2], b[:2]]).buffer(half_w, cap_style="flat")
             if isinstance(poly, Polygon) and not poly.is_empty:
-                out.append((poly, a[2] - half_h, a[2] + half_h))
+                out.append((poly, lo, hi))
     return out
 
 

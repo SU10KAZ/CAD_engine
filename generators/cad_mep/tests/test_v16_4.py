@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+from shapely.geometry import Point
+
 from cad_mep import ductlanes
 from cad_mep.params import load_params
 from cad_mep.result import Line3D
@@ -83,3 +85,18 @@ def test_shared_corner_of_two_systems_dips() -> None:
     assert ductlanes.dip_crossings(pl) >= 1
     assert min(p[2] for p in mo.pts) == Z - _drop(pl)
     assert {p[2] for p in vzh.pts} == {Z}
+
+
+def test_duct_boxes_cover_corner_and_vertical_leg() -> None:
+    """v16.4.3: угол поворота короба и вертикаль утки заняты — фреон их обходит."""
+    duct = Line3D(
+        "M-OV-MO",
+        [(0.0, 0.0, Z), (3000.0, 0.0, Z), (3000.0, 0.0, Z - 250.0), (3000.0, 3000.0, Z - 250.0)],
+        net="a",
+    )
+    pl, _said = _planner([duct])
+    boxes = ductlanes.duct_boxes(pl)
+    corner = Point(3080.0, -80.0)  # внешний квадрат угла: с плоскими концами был свободен
+    assert any(poly.contains(corner) and lo < Z < hi for poly, lo, hi in boxes)
+    mid = Z - 125.0  # между ярусами — вертикальный участок короба
+    assert any(poly.contains(Point(3000.0, 0.0)) and lo < mid < hi for poly, lo, hi in boxes)
