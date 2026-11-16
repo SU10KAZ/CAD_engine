@@ -30,7 +30,13 @@ from cad_walls.errors import WallsError
 from cad_walls.params import Params
 
 if TYPE_CHECKING:
+    from cad_mep.elevations import TextLine
     from cad_mep.params import Params as MepParams
+
+# Заголовок оборван на «… на отм.»: отметка стоит строкой ниже отдельным текстовым блоком.
+_OPEN_MARK = re.compile(r"отм\.?\s*$", re.IGNORECASE)
+_CENTER_TOL_PT = 0.01
+Block = tuple[float, float, float, float, str]
 
 
 def _base(p: Params) -> dict[str, object]:
@@ -96,6 +102,65 @@ def _level_kind(text: str, p: Params) -> str | None:
     return None
 
 
+def _page_blocks(pdf: Path, page: int) -> list[Block]:
+    """Текстовые блоки страницы: рамка в пт и текст; PDF не читается — пусто."""
+    try:
+        doc = pymupdf.open(str(pdf))
+    except (OSError, RuntimeError, ValueError):
+        return []
+    try:
+        if not 0 <= page < doc.page_count:
+            return []
+        return [
+            (float(x0), float(y0), float(x1), float(y1), str(raw))
+            for x0, y0, x1, y1, raw, _no, kind in doc[page].get_text("blocks")
+            if kind == 0
+        ]
+    finally:
+        doc.close()
+
+
+def _rows(text: str) -> list[str]:
+    return [row.strip() for row in text.split("\n") if row.strip()]
+
+
+def _marks_below(blocks: list[Block], ln: TextLine, mep: MepParams) -> tuple[int, ...]:
+    """Отметки заголовка «… на отм.» из текстового блока строкой ниже.
+
+    Заголовок в штампе и его отметка бывают разными блоками текста («Секция 4-5. Корпус 6. План
+    тех. пространства на отм.» и ниже «+10,350»): склейка строк внутри блока их не соединяет.
+    Берётся ближайший блок под заголовком (пересекается с ним по X, начинается не ниже одной
+    строки от его низа), первая строка которого начинается с отметки.
+    """
+    from cad_mep import elevations
+
+    own = next(
+        (
+            b
+            for b in blocks
+            if abs((b[0] + b[2]) / 2 - ln.cx) <= _CENTER_TOL_PT
+            and abs((b[1] + b[3]) / 2 - ln.cy) <= _CENTER_TOL_PT
+        ),
+        None,
+    )
+    if own is None:
+        return ()
+    line_h = (own[3] - own[1]) / max(1, len(_rows(own[4])))
+    mark_re = re.compile(mep.text("title_mark_regex"))
+    found: list[tuple[float, float, tuple[int, ...]]] = []
+    for b in blocks:
+        rows = _rows(b[4])
+        below = (b[1] + b[3]) / 2 > ln.cy and b[1] <= own[3] + line_h
+        if b is own or not rows or not below or b[2] <= own[0] or b[0] >= own[2]:
+            continue
+        if mark_re.match(rows[0]) is None:
+            continue
+        marks = elevations.parse_marks(rows[0], mep)
+        if marks:
+            found.append((b[1], abs((b[0] + b[2]) / 2 - ln.cx), marks))
+    return min(found)[2] if found else ()
+
+
 def _page_titles(pdf: Path, page: int, mep: MepParams, p: Params) -> list[SheetTitle]:
     """Заголовки планов страницы: этажи (как у cad_mep) и уровни без номера этажа.
 
@@ -113,6 +178,7 @@ def _page_titles(pdf: Path, page: int, mep: MepParams, p: Params) -> list[SheetT
     section_re = re.compile(mep.text("title_section_regex"), re.IGNORECASE)
     floor_titles = {(t.text, t.cx, t.cy): t for t in elevations.parse_titles(lines, mep)}
     raw: list[SheetTitle] = []
+    blocks: list[Block] | None = None
     for ln in lines:
         title = floor_titles.get((ln.text, ln.cx, ln.cy))
         floors: tuple[int, ...] = ()
@@ -126,6 +192,10 @@ def _page_titles(pdf: Path, page: int, mep: MepParams, p: Params) -> list[SheetT
             om = re.search(r"отм\.?", ln.text, re.IGNORECASE)
             marks = elevations.parse_marks(ln.text[om.end() :], mep) if om else ()
             kind = level
+        if not marks and _OPEN_MARK.search(ln.text) is not None:
+            if blocks is None:
+                blocks = _page_blocks(pdf, page)
+            marks = _marks_below(blocks, ln, mep)
         cm, sm = corps_re.search(ln.text), section_re.search(ln.text)
         raw.append(
             SheetTitle(

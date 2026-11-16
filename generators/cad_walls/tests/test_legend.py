@@ -228,13 +228,35 @@ def test_hints_statuses() -> None:
 
 
 def test_hints_no_legend_and_no_monolith() -> None:
+    """Монолит без строки легенды: материал по виду конструкции, цитаты нет (v1.16)."""
     cons = [_cons("a", "masonry", 100), _cons("b", "monolith_column", 400)]
     hints = material_hints(cons, Legend(), 12.0)
-    assert {k: h.status for k, h in hints.items()} == {"a": "no_legend", "b": "no_legend"}
+    assert hints["a"].status == "no_legend" and hints["a"].value is None
     only_masonry = Legend(masonry={100: _entry("aerated_concrete", 100)})
-    again = material_hints(cons, only_masonry, 12.0)
-    assert again["b"].status == "not_in_legend"
-    assert again["b"].value is None
+    for found in (hints, material_hints(cons, only_masonry, 12.0)):
+        assert found["b"].to_json() == {
+            "value": "monolith_concrete",
+            "source": "legend",
+            "status": "matched",
+            "evidence": [],
+            "basis": "kind",
+        }
+
+
+def test_monolith_legend_line_is_evidence_without_basis() -> None:
+    """Строка легенды о монолите — подтверждение: цитата есть, поля basis нет."""
+    hint = material_hints([_cons("b", "monolith_wall", 200)], _legend(), 12.0)["b"].to_json()
+    assert hint["value"] == "monolith_concrete" and hint["status"] == "matched"
+    assert hint["evidence"] and "basis" not in hint
+
+
+def test_legend_masonry_thicknesses_include_conflicts() -> None:
+    legend = Legend(
+        masonry={100: _entry("aerated_concrete", 100)},
+        conflicts={80: [_entry("gypsum_tongue_groove", 80), _entry("aerated_concrete", 80)]},
+    )
+    assert legend.masonry_thicknesses() == (80.0, 100.0)
+    assert Legend().masonry_thicknesses() == ()
 
 
 def test_hints_json_deterministic() -> None:

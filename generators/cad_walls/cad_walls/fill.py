@@ -21,6 +21,8 @@ class Fill:
 
     polygons: dict[str, list[Polygon]]
     issues: list[Issue] = field(default_factory=list)
+    # площадь кладки, перекрытая монолитом и отданная ему: её нет в конструкциях кладки
+    overlap_mm2: float = 0.0
 
 
 def _clean(geom: BaseGeometry, p: Params) -> list[Polygon]:
@@ -48,6 +50,7 @@ def build_fill(dxf: DxfInput, p: Params) -> Fill:
         shapely.union_all(list(dxf.monolith_layers.values())) if dxf.monolith_layers else None
     )
     issues: list[Issue] = []
+    overlap = 0.0
     if masonry is not None and monolith is not None:
         overlap = masonry.intersection(monolith).area
         if overlap > p.num("overlap_tol_mm2"):
@@ -67,4 +70,4 @@ def build_fill(dxf: DxfInput, p: Params) -> Fill:
         issues.append(
             Issue("no_fill", "в DXF нет штриховок кладки и монолита по слоям из параметров")
         )
-    return Fill(polygons, issues)
+    return Fill(polygons, issues, overlap)

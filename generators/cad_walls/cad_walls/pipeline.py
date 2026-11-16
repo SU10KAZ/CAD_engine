@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
+import shapely
 from shapely.geometry import Polygon
+from shapely.geometry.base import BaseGeometry
 from shapely.geometry.polygon import orient
 
 from cad_walls import levels as levels_mod
@@ -35,6 +37,8 @@ from cad_walls.version import GENERATOR_VERSION, SCHEMA
 from cad_walls.zones import ZoneSet, read_zone_set
 
 KIND_ORDER = ("masonry", "monolith_wall", "monolith_pylon", "monolith_column")
+# Сетка координат выхода, мм: контуры пишутся с одним знаком после запятой.
+OUT_GRID_MM = 0.1
 
 
 @dataclass(frozen=True)
@@ -71,25 +75,66 @@ def _ring(coords: Sequence[tuple[float, float]]) -> list[list[float]]:
     return [[_r(x), _r(y)] for x, y in list(coords)[:-1]]
 
 
-def _polygon(poly: Polygon) -> dict[str, object]:
+def _rounded(poly: Polygon) -> Polygon:
+    """Контур таким, каким он уйдёт в JSON: координаты округлены до 0,1 мм."""
+    return Polygon(
+        [(_r(x), _r(y)) for x, y in poly.exterior.coords],
+        [[(_r(x), _r(y)) for x, y in hole.coords] for hole in poly.interiors],
+    )
+
+
+def _out_shape(poly: Polygon) -> Polygon | None:
+    """Контур конструкции для выхода: после округления до 0,1 мм валиден; схлопнулся — None.
+
+    Округление координат само даёт самопересечения колец у острых углов и узких шеек. Такой
+    контур чинится: `make_valid`, затем сетка 0,1 мм через `set_precision` (GEOS оставляет
+    результат валидным). Распался на части — берётся наибольшая: теряются перемычки тоньше сетки.
+    Площадь конструкции (`area_plan_mm2`) считается по исходному контуру.
+    """
     oriented = orient(poly, 1.0)
     clean = oriented.simplify(0.05, preserve_topology=True)
     if isinstance(clean, Polygon) and clean.is_valid and not clean.is_empty:
         oriented = orient(clean, 1.0)
+    rounded = _rounded(oriented)
+    if rounded.is_valid and not rounded.is_empty:
+        return oriented
+    parts = [
+        snapped
+        for part in _polygons(shapely.make_valid(rounded))
+        for snapped in _polygons(shapely.set_precision(part, OUT_GRID_MM))
+    ]
+    if not parts:
+        return None
+    return orient(max(parts, key=lambda g: g.area), 1.0)
+
+
+def _polygons(geom: BaseGeometry) -> list[Polygon]:
+    """Непустые полигоны геометрии любого вида (коллекции раскрываются)."""
+    if isinstance(geom, Polygon):
+        return [] if geom.is_empty else [geom]
+    out: list[Polygon] = []
+    for part in getattr(geom, "geoms", ()):
+        out.extend(_polygons(part))
+    return out
+
+
+def _polygon(shape: Polygon) -> dict[str, object]:
     return {
-        "shell": _ring(oriented.exterior.coords),
-        "holes": [_ring(h.coords) for h in oriented.interiors],
+        "shell": _ring(shape.exterior.coords),
+        "holes": [_ring(h.coords) for h in shape.interiors],
     }
 
 
-def _construction(c: Construction, hint: MaterialHint | None = None) -> dict[str, object]:
+def _construction(
+    c: Construction, shape: Polygon, hint: MaterialHint | None = None
+) -> dict[str, object]:
     cx, cy = c.polygon.centroid.x, c.polygon.centroid.y
     x0, y0, x1, y1 = c.polygon.bounds
     item: dict[str, object] = {
         "id": c.id,
         "kind": c.kind,
         "source_layers": c.source_layers,
-        "polygon": _polygon(c.polygon),
+        "polygon": _polygon(shape),
         "area_plan_mm2": _r(c.polygon.area),
         "thickness_measured_mm": _r(c.thickness_measured),
         "thickness_nominal_mm": c.thickness_nominal,
@@ -242,27 +287,55 @@ def _legend(pdf: Path | None, page: int | None) -> Legend:
     return read_legend(pdf, page)
 
 
+def _with_shapes(
+    cons: list[Construction], issues: list[Issue]
+) -> tuple[list[Construction], dict[str, Polygon]]:
+    """Контуры выхода по id; конструкция, чей контур схлопнулся на сетке, выбрасывается."""
+    kept: list[Construction] = []
+    shapes: dict[str, Polygon] = {}
+    for c in cons:
+        shape = _out_shape(c.polygon)
+        if shape is None:
+            issues.append(
+                Issue(
+                    "construction_degenerate",
+                    f"конструкция {c.id} ({c.polygon.area:.0f} мм²) вырождена на сетке "
+                    f"{OUT_GRID_MM} мм и в результат не вошла",
+                )
+            )
+            continue
+        kept.append(c)
+        shapes[c.id] = shape
+    return kept, shapes
+
+
 def build(args: Args) -> Built:
     params: Params = load_params(args.params)
     dxf = read_dxf(args.dxf, params)
     fill = build_fill(dxf, params)
     mesh_issues: list[Issue] = []
+    # Легенда читается до конструкций: её толщины кладки сужают список номиналов листа.
+    legend = _legend(args.pdf, args.page)
     cons = build_constructions(
         fill,
         {"masonry": dxf.masonry_layers, "monolith": dxf.monolith_layers},
         params,
         mesh_issues,
+        legend.masonry_thicknesses(),
     )
+    cons, shapes = _with_shapes(cons, mesh_issues)
     openings = build_openings(cons, dxf.doors, params)
     openings, window_issues = apply_windows(cons, openings, dxf.windows, params)
     heights = resolve_heights(args.pdf, args.page, params, args.view_zone)
-    legend = _legend(args.pdf, args.page)
     hints = material_hints(cons, legend, params.num("legend_tolerance_mm"))
-    frames = extract_frame_partitions(
-        args.dxf,
-        params,
-        params.texts("frame_partition_layers"),
-        params.nums("frame_partition_nominals_mm"),
+    frames, frame_shapes = _with_shapes(
+        extract_frame_partitions(
+            args.dxf,
+            params,
+            params.texts("frame_partition_layers"),
+            params.nums("frame_partition_nominals_mm"),
+        ),
+        mesh_issues,
     )
 
     area_union = sum(p.area for polys in fill.polygons.values() for p in polys)
@@ -293,7 +366,13 @@ def build(args: Args) -> Built:
         for o in openings
         if o.kind == "door" and o.status == "no_data"
     ]
-    issues += class_area_issues(cons, args.control, params.num("class_area_tol"))
+    issues += class_area_issues(
+        cons,
+        args.control,
+        params.num("class_area_tol"),
+        params.num("class_area_boundary_mm"),
+        fill.overlap_mm2,
+    )
     if residue > params.num("residue_tol"):
         issues.append(
             Issue(
@@ -312,8 +391,8 @@ def build(args: Args) -> Built:
         "heights": heights,
         "axes": axes,
         "legend": legend.to_json(),
-        "constructions": [_construction(c, hints.get(c.id)) for c in cons],
-        "frame_partitions": [_construction(c) for c in frames],
+        "constructions": [_construction(c, shapes[c.id], hints.get(c.id)) for c in cons],
+        "frame_partitions": [_construction(c, frame_shapes[c.id]) for c in frames],
         "openings": [_opening(o, params.num("door_leaf_thickness_mm"), kinds) for o in openings],
         "slab": _slab(slab),
         "slab_holes": _slab_holes(slab),

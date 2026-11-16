@@ -192,9 +192,15 @@ def test_monolith_tolerance_is_half_step(tmp_path: Path) -> None:
 
 
 def _control(tmp_path: Path, classes: dict[str, float]) -> Path:
+    """Контроль движка: классы 80/100/200 — диапазоны толщины по радиусам раскрытия."""
+    names = {"80": 80, "100": 100, "200": 200, "undetermined": None}
     body = {
         "masonry_by_thickness": {
-            "classes": {k: {"area_m2": v, "nominal_thickness_mm": None} for k, v in classes.items()}
+            "open_radii_mm": [45.0, 75.0, 125.0],
+            "classes": {
+                k: {"area_m2": classes.get(k, 0.0), "nominal_thickness_mm": nominal}
+                for k, nominal in names.items()
+            },
         }
     }
     path = tmp_path / "control.json"
@@ -219,17 +225,17 @@ def test_class_area_gate_silent_without_control(tmp_path: Path) -> None:
 
 
 def test_class_area_gate_passes_within_tolerance(tmp_path: Path) -> None:
-    out = _build(tmp_path, _wall_doc(), control=_control(tmp_path, {"200": 1.004}))
+    out = _build(tmp_path, _wall_doc(), control=_control(tmp_path, {"200": 1.015}))
     assert not [w for w in _warnings(out) if str(w["code"]).startswith("class_area")]
 
 
 def test_class_area_gate_warns_on_deviation(tmp_path: Path) -> None:
-    out = _build(tmp_path, _wall_doc(), control=_control(tmp_path, {"200": 1.02, "100": 0.5}))
+    out = _build(tmp_path, _wall_doc(), control=_control(tmp_path, {"200": 1.05, "100": 0.5}))
     found = [w for w in _warnings(out) if w["code"] == "class_area_mismatch"]
     assert len(found) == 2
     text = " ".join(str(w["message"]) for w in found)
-    assert "класс 200" in text and "класс 100" in text
-    assert "-1.96%" in text
+    assert "класс 200 (150–250 мм)" in text and "класс 100 (90–150 мм)" in text
+    assert "-4.76%" in text and "-100.00%" in text
 
 
 def test_class_area_gate_unreadable_control(tmp_path: Path) -> None:

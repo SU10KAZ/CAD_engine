@@ -112,6 +112,24 @@ def _monolith_kind(poly: Polygon, t: float, p: Params) -> str:
     return "monolith_wall"
 
 
+def _column_too_large(poly: Polygon, p: Params) -> bool:
+    """Монолит больше предела колонны: сторона описанного прямоугольника или площадь."""
+    _, long_side, _ = min_rect_sides(poly)
+    return long_side > p.num("column_max_side_mm") or poly.area > p.num("column_max_area_mm2")
+
+
+def _too_large_issue(c: Construction, p: Params) -> Issue:
+    _, long_side, _ = min_rect_sides(c.polygon)
+    x0, y0, x1, y1 = c.polygon.bounds
+    return Issue(
+        "column_too_large",
+        f"монолит {c.id}: сторона {long_side:.0f} мм, площадь {c.polygon.area / 1e6:.2f} м², "
+        f"bbox [{x0:.0f}, {y0:.0f}, {x1:.0f}, {y1:.0f}] — больше предела колонны "
+        f"({p.num('column_max_side_mm'):.0f} мм, {p.num('column_max_area_mm2') / 1e6:g} м²): "
+        "не колонна, вид monolith_wall, толщина не определена — проверить",
+    )
+
+
 def _small_column_side(poly: Polygon, p: Params) -> float | None:
     """Меньшая сторона описанного прямоугольника у малого не-прямоугольного монолита (Т-колонна).
 
@@ -142,20 +160,59 @@ def _layers_of(poly: Polygon, layers: dict[str, BaseGeometry]) -> list[str]:
     return sorted(name for name, geom in layers.items() if geom.intersection(poly).area > 1.0)
 
 
+def _off_legend_issues(
+    cons: list[Construction], legend: tuple[float, ...], p: Params
+) -> list[Issue]:
+    """Кладка без номинала, чья толщина совпала бы с номиналом общего списка вне легенды листа.
+
+    Предупреждение — на толщину, если таких кусков набралось на `legend_gap_min_area_mm2`:
+    обрезки у примыканий остаются только со статусом `check`.
+    """
+    tol = p.num("tolerance_masonry_mm")
+    min_area = p.num("legend_gap_min_area_mm2")
+    known = ", ".join(f"{t:g}" for t in legend)
+    groups: dict[float, list[Construction]] = {}
+    for c in cons:
+        if c.family != "masonry" or c.thickness_nominal is not None:
+            continue
+        other = match_nominal(c.thickness_measured, p.nums("nominals_masonry_mm"), tol)
+        if other is not None:
+            groups.setdefault(other, []).append(c)
+    return [
+        Issue(
+            "thickness_not_in_legend",
+            f"кладка {nominal:g} мм: {len(items)} шт., "
+            f"{sum(c.polygon.area for c in items) / 1e6:.2f} м² — толщины нет в легенде листа "
+            f"({known} мм), номинал не присвоен — проверить",
+        )
+        for nominal, items in sorted(groups.items())
+        if sum(c.polygon.area for c in items) >= min_area
+    ]
+
+
 def build_constructions(
     fill: Fill,
     layers: dict[str, dict[str, BaseGeometry]],
     p: Params,
     issues: list[Issue] | None = None,
+    legend_masonry: tuple[float, ...] = (),
 ) -> list[Construction]:
     """Конструкции по обоим видам; `layers[family]` — геометрия слоёв для source_layers.
 
     Кусок, который не триангулируется (`MeshError`), пропускается с предупреждением в `issues`:
     лист не падает целиком из-за одной заливки.
+
+    `legend_masonry` — толщины кладки из легенды листа: номинал кладки подбирается только из них;
+    пусто (легенды нет или толщин в ней нет) — из общего списка `nominals_masonry_mm`.
+    Монолит больше предела колонны остаётся `monolith_wall` без номинала (`column_too_large`).
     """
     out: list[Construction] = []
+    too_large: list[Construction] = []
+    min_area = p.num("min_construction_area_mm2")
     for family in ("masonry", "monolith"):
         nominals = p.nums(f"nominals_{family}_mm")
+        if family == "masonry" and legend_masonry:
+            nominals = tuple(sorted(legend_masonry))
         tol = p.num(f"tolerance_{family}_mm")
         for comp in fill.polygons[family]:
             _, _, rect_area = min_rect_sides(comp)
@@ -181,29 +238,32 @@ def build_constructions(
                     continue
             for raw in pieces:
                 t = _measure(raw, p)
-                if t <= 0:
-                    continue
+                if t <= 0 or raw.polygon.area < min_area:
+                    continue  # обрывок штриховки: конструкцией не считается
                 kind = family if family == "masonry" else _monolith_kind(raw.polygon, t, p)
                 if family == "monolith":
                     side = _small_column_side(raw.polygon, p)
                     if side is not None:
                         # Т-образная колонна: толщина — меньшая сторона описанного прямоугольника
                         kind, t = "monolith_column", side
+                oversize = kind == "monolith_column" and _column_too_large(raw.polygon, p)
                 axis, axis_parts = _axis(raw)
-                out.append(
-                    Construction(
-                        id="",
-                        kind=kind,
-                        family=family,
-                        polygon=raw.polygon,
-                        axis=axis,
-                        thickness_measured=t,
-                        thickness_nominal=match_nominal(t, nominals, tol),
-                        length_axis=raw.polygon.area / t,
-                        source_layers=_layers_of(raw.polygon, layers[family]),
-                        axis_parts=axis_parts,
-                    )
+                con = Construction(
+                    id="",
+                    # блок больше предела колонны: вид — общий монолит, толщина на проверку
+                    kind="monolith_wall" if oversize else kind,
+                    family=family,
+                    polygon=raw.polygon,
+                    axis=axis,
+                    thickness_measured=t,
+                    thickness_nominal=None if oversize else match_nominal(t, nominals, tol),
+                    length_axis=raw.polygon.area / t,
+                    source_layers=_layers_of(raw.polygon, layers[family]),
+                    axis_parts=axis_parts,
                 )
+                out.append(con)
+                if oversize:
+                    too_large.append(con)
     order = {"masonry": 0, "monolith_wall": 1, "monolith_pylon": 2, "monolith_column": 3}
     out.sort(
         key=lambda c: (
@@ -219,4 +279,8 @@ def build_constructions(
         n = used.get(base, 0)
         used[base] = n + 1
         c.id = base if n == 0 else f"{base}-{n + 1}"
+    if issues is not None:
+        issues.extend(_too_large_issue(c, p) for c in too_large)
+        if legend_masonry:
+            issues.extend(_off_legend_issues(out, tuple(sorted(legend_masonry)), p))
     return out

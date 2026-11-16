@@ -50,6 +50,8 @@ _BRICK_HOLLOW = re.compile(r"пустотел|щелев")
 _BRICK_SOLID = re.compile(r"полнотел")
 _MONOLITH = re.compile(r"монолит|железобетон")
 MONOLITH_CODE = "monolith_concrete"
+BASIS_LEGEND = "legend"
+BASIS_KIND = "kind"
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,10 @@ class Legend:
     def is_empty(self) -> bool:
         return not self.masonry and not self.conflicts and self.monolith is None
 
+    def masonry_thicknesses(self) -> tuple[float, ...]:
+        """Толщины кладки из легенды, мм (включая спорные по материалу); легенды нет — пусто."""
+        return tuple(float(t) for t in sorted({*self.masonry, *self.conflicts}))
+
     def to_json(self) -> dict[str, object]:
         return {
             "heading_found": self.heading_found,
@@ -127,20 +133,28 @@ class Legend:
 
 @dataclass(frozen=True)
 class MaterialHint:
-    """Подсказка материала конструкции из легенды."""
+    """Подсказка материала конструкции из легенды.
+
+    `basis` — на чём стоит значение: `legend` (строка легенды, в JSON не выводится) или `kind`
+    (вид конструкции: монолит по слою DXF, строки о монолите в легенде нет).
+    """
 
     value: str | None
     source: str
     status: HintStatus
     evidence: list[Evidence]
+    basis: str = BASIS_LEGEND
 
     def to_json(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "value": self.value,
             "source": self.source,
             "status": self.status,
             "evidence": [e.to_json() for e in self.evidence],
         }
+        if self.basis != BASIS_LEGEND:
+            out["basis"] = self.basis
+        return out
 
 
 def _norm(text: str) -> str:
@@ -386,9 +400,12 @@ def _masonry_hint(c: Construction, legend: Legend, tol: float) -> MaterialHint:
 def material_hints(
     constructions: Sequence[Construction], legend: Legend, tolerance_mm: float
 ) -> dict[str, MaterialHint]:
-    """Подсказки материала по id конструкции: кладка — по толщине, монолит — из легенды.
+    """Подсказки материала по id конструкции: кладка — по толщине из легенды, монолит — по виду.
 
-    Другие виды (каркасные перегородки) подсказки не получают. Конструкции не меняются.
+    Монолит (`monolith_*`) — всегда `monolith_concrete`: вид конструкции уже задан слоем DXF.
+    Строка легенды о монолите — подтверждение (цитата в `evidence`); без неё `basis: "kind"` и
+    пустое `evidence`. Другие виды (каркасные перегородки) подсказки не получают. Конструкции не
+    меняются.
     """
     out: dict[str, MaterialHint] = {}
     for c in sorted(constructions, key=lambda item: item.id):
@@ -404,8 +421,7 @@ def material_hints(
                     legend.monolith.code, "legend", "matched", [legend.monolith.evidence]
                 )
             else:
-                status: HintStatus = "no_legend" if legend.is_empty else "not_in_legend"
-                hint = MaterialHint(None, "legend", status, [])
+                hint = MaterialHint(MONOLITH_CODE, "legend", "matched", [], BASIS_KIND)
         else:
             continue
         out[c.id] = hint

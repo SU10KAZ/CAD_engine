@@ -1,17 +1,27 @@
 """Сверка классов кладки по толщине с контролем движка (`Контроль_CAD.json`, необязательный вход).
 
 Движок считает площадь кладки по классам толщины независимо от cad_walls
-(`masonry_by_thickness.classes`: ключ — номинал в мм или `undetermined`, `area_m2`). Гейт сравнивает
-сумму площадей конструкций кладки того же номинала с этим значением: расхождение больше допуска —
-предупреждение `class_area_mismatch`. Без контроля гейт молчит. Невязка `area_residue` сравнивает
-разбиение с самим собой, этот гейт проверяет его против независимого подсчёта.
+(`masonry_by_thickness`): класс — не номинал, а диапазон локальной толщины. Границы диапазонов —
+удвоенные радиусы морфологического раскрытия `open_radii_mm` (45, 75, 125 мм): класс `80` —
+тоньше 90 мм, `100` — 90…150, `200` — 150…250, `undetermined` — 250 мм и толще. Номиналы cad_walls
+(75, 120, 250 …, «без номинала») в эти классы по имени не ложатся, поэтому сверка идёт в классах
+контроля: конструкция кладки относится к классу по измеренной толщине.
+
+У границы классов движок и cad_walls вправе разойтись (стена ровно 250 мм — `200` или
+`undetermined`), поэтому площадь класса cad_walls — интервал: «твёрдая» (толщина дальше полосы
+`class_area_boundary_mm` от границ) … «с пограничными». Предупреждение `class_area_mismatch` —
+когда площадь контроля выходит из интервала больше чем на допуск `class_area_tol` от неё.
+Перекрытие кладки монолитом cad_walls отдаёт монолиту (`fill.py`), контроль его не вычитает: на
+эту площадь контроль может быть больше. Без контроля гейт молчит. Невязка `area_residue`
+сравнивает разбиение с самим собой, этот гейт проверяет его против независимого подсчёта.
 """
 
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from cad_walls.constructions import Construction
@@ -21,62 +31,104 @@ UNDETERMINED = "undetermined"
 _MM2_IN_M2 = 1_000_000.0
 
 
-def _class_key(nominal: float | None) -> str:
-    return UNDETERMINED if nominal is None else f"{nominal:g}"
+@dataclass(frozen=True)
+class ControlClass:
+    """Класс контроля: имя, диапазон локальной толщины [lo, hi) в мм и площадь, м²."""
+
+    key: str
+    lo: float
+    hi: float
+    area_m2: float
 
 
-def _control_areas(path: Path) -> dict[str, float] | None:
-    """Площади классов контроля, м²; нечитаемый или неполный файл — None."""
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
+def _control_classes(path: Path) -> list[ControlClass] | None:
+    """Классы контроля по возрастанию толщины; нечитаемый или неполный файл — None."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     block = raw.get("masonry_by_thickness") if isinstance(raw, dict) else None
     classes = block.get("classes") if isinstance(block, dict) else None
-    if not isinstance(classes, dict):
+    radii_raw = block.get("open_radii_mm") if isinstance(block, dict) else None
+    if not isinstance(classes, dict) or not isinstance(radii_raw, list):
         return None
-    out: dict[str, float] = {}
+    radii = [_number(r) for r in radii_raw]
+    named: list[tuple[float, str, float]] = []
+    rest: list[tuple[str, float]] = []
     for key, item in classes.items():
-        area = item.get("area_m2") if isinstance(item, dict) else None
-        if not isinstance(area, int | float) or isinstance(area, bool):
+        area = _number(item.get("area_m2")) if isinstance(item, dict) else None
+        if area is None or not isinstance(item, dict):
             return None
-        out[str(key)] = float(area)
-    return out
+        nominal = _number(item.get("nominal_thickness_mm"))
+        if nominal is None:
+            rest.append((str(key), area))
+        else:
+            named.append((nominal, str(key), area))
+    # именованных классов столько же, сколько радиусов; класс без номинала — толще последнего
+    if any(r is None or r <= 0 for r in radii) or len(named) != len(radii) or len(rest) != 1:
+        return None
+    bounds = [0.0, *sorted(2 * r for r in radii if r is not None), math.inf]
+    ordered = [(key, area) for _, key, area in sorted(named)] + rest
+    return [
+        ControlClass(key, bounds[i], bounds[i + 1], area) for i, (key, area) in enumerate(ordered)
+    ]
+
+
+def _range_text(c: ControlClass) -> str:
+    if c.lo <= 0:
+        return f"тоньше {c.hi:g} мм"
+    if math.isinf(c.hi):
+        return f"{c.lo:g} мм и толще"
+    return f"{c.lo:g}–{c.hi:g} мм"
 
 
 def class_area_issues(
-    cons: Sequence[Construction], control: Path | None, tolerance: float
+    cons: Sequence[Construction],
+    control: Path | None,
+    tolerance: float,
+    boundary_mm: float = 0.0,
+    overlap_mm2: float = 0.0,
 ) -> list[Issue]:
     """Предупреждения о расхождении площадей классов толщины кладки с контролем движка."""
     if control is None:
         return []
-    expected = _control_areas(control)
-    if expected is None:
+    classes = _control_classes(control)
+    if classes is None:
         return [
             Issue(
                 "class_area_control_unreadable",
-                "контроль движка не прочитан (нет masonry_by_thickness.classes): "
+                "контроль движка не прочитан (нет masonry_by_thickness.classes и open_radii_mm): "
                 "сверка классов кладки не выполнена",
             )
         ]
-    area: dict[str, float] = defaultdict(float)
-    for c in cons:
-        if c.kind == "masonry":
-            area[_class_key(c.thickness_nominal)] += c.polygon.area / _MM2_IN_M2
+    masonry = [
+        (c.thickness_measured, c.polygon.area / _MM2_IN_M2) for c in cons if c.kind == "masonry"
+    ]
+    overlap = overlap_mm2 / _MM2_IN_M2
     issues: list[Issue] = []
-    for key in sorted(set(area) | set(expected), key=lambda k: (k == UNDETERMINED, k.zfill(6))):
-        ours, theirs = area.get(key, 0.0), expected.get(key, 0.0)
-        if ours == 0.0 and theirs == 0.0:
+    for cls in classes:
+        firm = sum(a for t, a in masonry if cls.lo + boundary_mm <= t < cls.hi - boundary_mm)
+        loose = sum(a for t, a in masonry if cls.lo - boundary_mm <= t < cls.hi + boundary_mm)
+        theirs = cls.area_m2
+        if loose == 0.0 and theirs == 0.0:
             continue
-        deviation = (ours - theirs) / theirs if theirs > 0 else float("inf")
-        if abs(deviation) <= tolerance:
+        slack = tolerance * theirs
+        if firm - slack <= theirs <= loose + overlap + slack:
             continue
-        shown = "не определена" if deviation == float("inf") else f"{deviation:+.2%}"
+        nearest = firm if theirs < firm else loose
+        shown = f"{(nearest - theirs) / theirs:+.2%}" if theirs > 0 else "не определено"
+        ours = f"{firm:.3f}" if abs(loose - firm) < 5e-4 else f"{firm:.3f}–{loose:.3f}"
         issues.append(
             Issue(
                 "class_area_mismatch",
-                f"класс {key}: площадь кладки cad_walls {ours:.3f} м², контроль движка "
-                f"{theirs:.3f} м², отклонение {shown} (допуск {tolerance:.2%})",
+                f"класс {cls.key} ({_range_text(cls)}): площадь кладки cad_walls {ours} м², "
+                f"контроль движка {theirs:.3f} м², отклонение {shown} (допуск {tolerance:.2%})",
             )
         )
     return issues

@@ -56,19 +56,25 @@ def _hint(item: dict[str, object]) -> dict[str, object]:
 
 def test_hints_legend_and_frame_partitions(tmp_path: Path) -> None:
     doc = _run(tmp_path, True)
-    assert doc["generator"] == "cad_walls.v1.15"
+    assert doc["generator"] == "cad_walls.v1.16"
     legend = cast(dict[str, object], doc["legend"])
     assert legend["heading_found"] is True
     assert cast(dict[str, object], legend["masonry"]).keys() == {"100"}
-    by_thickness = {c["thickness_nominal_mm"]: c for c in _items(doc, "constructions")}
+    masonry = [c for c in _items(doc, "constructions") if c["kind"] == "masonry"]
+    by_thickness = {c["thickness_measured_mm"]: c for c in masonry}
     masonry100, masonry150 = by_thickness[100], by_thickness[150]
+    assert masonry100["thickness_nominal_mm"] == 100
     assert (_hint(masonry100)["status"], _hint(masonry100)["value"]) == (
         "matched",
         "aerated_concrete",
     )
     assert _hint(masonry100)["source"] == "legend"
     assert cast(list[object], _hint(masonry100)["evidence"])
+    # v1.16: легенда листа даёт только 100 мм — стена 150 мм остаётся без номинала
+    assert (masonry150["thickness_nominal_mm"], masonry150["thickness_status"]) == (None, "check")
     assert (_hint(masonry150)["status"], _hint(masonry150)["value"]) == ("not_in_legend", None)
+    codes = [w["code"] for w in _items(cast(dict[str, object], doc["checks"]), "warnings")]
+    assert codes.count("thickness_not_in_legend") == 1
     monolith = next(c for c in _items(doc, "constructions") if str(c["kind"]).startswith("mono"))
     assert _hint(monolith)["value"] == "monolith_concrete"
     frames = _items(doc, "frame_partitions")
@@ -88,23 +94,32 @@ def test_no_pdf_gives_no_legend_status(tmp_path: Path) -> None:
     assert legend["masonry"] == {}
     constructions = _items(doc, "constructions")
     assert constructions
-    assert {_hint(c)["status"] for c in constructions} == {"no_legend"}
+    masonry = [c for c in constructions if c["kind"] == "masonry"]
+    assert {_hint(c)["status"] for c in masonry} == {"no_legend"}
+    # без легенды номинал — из общего списка: стена 150 мм получает 150
+    assert sorted(cast(float, c["thickness_nominal_mm"]) for c in masonry) == [100, 150]
+    monolith = [c for c in constructions if str(c["kind"]).startswith("mono")]
+    assert [(_hint(c)["value"], _hint(c)["basis"]) for c in monolith] == [
+        ("monolith_concrete", "kind")
+    ]
     assert len(_items(doc, "frame_partitions")) == 1
 
 
-def test_existing_keys_unchanged_by_hints(tmp_path: Path) -> None:
+def test_geometry_unchanged_by_legend(tmp_path: Path) -> None:
+    """Легенда меняет только номинал, статус, id и подсказку материала, но не геометрию."""
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     with_legend, without = _run(tmp_path / "a", True), _run(tmp_path / "b", False)
+    by_legend = ("material_hint", "id", "thickness_nominal_mm", "thickness_status")
 
     def bare(doc: dict[str, object]) -> list[dict[str, object]]:
-        return [
-            {k: v for k, v in c.items() if k != "material_hint"}
-            for c in _items(doc, "constructions")
+        rows = [
+            {k: v for k, v in c.items() if k not in by_legend} for c in _items(doc, "constructions")
         ]
+        return sorted(rows, key=lambda c: str(c["centroid"]))
 
     assert bare(with_legend) == bare(without)
-    for key in ("openings", "slab", "slab_holes", "totals", "frame_partitions"):
+    for key in ("slab", "slab_holes", "frame_partitions"):
         assert with_legend[key] == without[key]
 
 

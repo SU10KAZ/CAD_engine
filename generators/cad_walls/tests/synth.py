@@ -107,3 +107,39 @@ def make_pdf(path: Path, titles: Sequence[str]) -> Path:
     doc.save(str(path))
     doc.close()
     return path
+
+
+def make_stamp_title_pdf(path: Path, mark: str | None) -> Path:
+    """Штамп: заголовок «… на отм.» и отметка отдельным текстовым блоком строкой ниже."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=1700, height=1200)
+    writer = pymupdf.TextWriter(page.rect)
+    writer.append((1336.0, 1150.0), "Проектная организация", font=FONT, fontsize=8)
+    writer.append(
+        (1336.0, 1160.0),
+        "Секция 4-5. Корпус 6. План тех. пространства на отм.",
+        font=FONT,
+        fontsize=8,
+    )
+    writer.write_text(page)
+    # отметка экспликации в стороне от штампа: к заголовку не относится; текст между заголовком
+    # и его отметкой в потоке страницы разрывает блок, как в штампе листа
+    aside = pymupdf.TextWriter(page.rect)
+    aside.append((400.0, 630.0), "отм. +10,400", font=FONT, fontsize=8)
+    aside.write_text(page)
+    if mark is not None:
+        below = pymupdf.TextWriter(page.rect)
+        below.append((1415.0, 1167.0), mark, font=FONT, fontsize=11)
+        below.write_text(page)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def text_blocks(pdf: Path) -> list[str]:
+    """Тексты блоков первой страницы PDF."""
+    doc = pymupdf.open(str(pdf))
+    try:
+        return [str(block[4]) for block in doc[0].get_text("blocks")]
+    finally:
+        doc.close()
