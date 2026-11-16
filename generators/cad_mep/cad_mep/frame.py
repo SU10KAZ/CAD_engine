@@ -14,6 +14,8 @@ from cad_mep.params import Params
 Arr2 = NDArray[np.float64]
 # меньше точек — привязывать не по чему
 MIN_TIE_POINTS = 4
+# сколько лучших пиков голосования проверяется (ложные пики повторяющейся графики листа)
+TIE_PEAKS = 8
 
 
 @dataclass(frozen=True)
@@ -78,7 +80,6 @@ def find_frame(
     точек DXF «голосует» за начало, при котором она совпадает с вершиной PDF; затем проверка по
     случайным точкам: ошибка меньше допуска у подавляющего большинства, иначе frame_mismatch.
     """
-    limit = params.num("tie_max_err_mm")
     if len(dxf_pts) < MIN_TIE_POINTS or len(vertices_pt) < MIN_TIE_POINTS:
         raise MepError("frame_mismatch", "нет контуров стен DXF или векторов PDF для привязки")
     verts = np.unique(np.round(vertices_pt, 2), axis=0)
@@ -92,14 +93,55 @@ def find_frame(
         q = np.floor(c / bin_pt).astype(np.int64) + (1 << 30)
         keys.append(q[:, 0] * (1 << 31) + q[:, 1])
     uniq, counts = np.unique(np.concatenate(keys), return_counts=True)
-    best = int(np.argmax(counts))
-    voters = int(counts[best])
-    if voters < params.count("tie_min_votes"):
+    min_votes = params.count("tie_min_votes")
+    # пики по убыванию голосов, при равенстве — по ключу: порядок детерминирован
+    order = np.lexsort((uniq, -counts))
+    voters = int(counts[order[0]])
+    if voters < min_votes:
         raise MepError(
             "frame_mismatch",
             f"контуры стен DXF не совпали с векторами PDF (голосов {voters}, масштаб {scale})",
         )
-    kx, ky = divmod(int(uniq[best]), 1 << 31)
+    # Повторяющаяся графика листа (сетки таблиц, типовые узлы) даёт ложные пики с тем же числом
+    # голосов, что и верный: проверяются несколько лучших, берётся лучший по проверке (v16.4.2).
+    tried = [
+        _peak_frame(int(uniq[i]), int(counts[i]), cands, verts, dxf_pts, scale, params)
+        for i in order[:TIE_PEAKS]
+        if counts[i] >= min_votes
+    ]
+    frame, stats = max(
+        tried,
+        key=lambda fs: (_passes(fs[1], params), fs[1].share_under_limit, -fs[1].err_median_mm),
+    )
+    if not _passes(stats, params):
+        raise MepError(
+            "frame_mismatch",
+            f"привязка PDF->DXF не прошла проверку: медиана {stats.err_median_mm:.1f} мм, "
+            f"доля в допуске {stats.share_under_limit:.2f}",
+        )
+    return frame, stats
+
+
+def _passes(stats: TieStats, params: Params) -> bool:
+    return (
+        stats.share_under_limit >= params.num("tie_min_share")
+        and stats.err_median_mm <= params.num("tie_median_max_mm")
+    )
+
+
+def _peak_frame(
+    key: int,
+    voters: int,
+    cands: list[Arr2],
+    verts: Arr2,
+    dxf_pts: Arr2,
+    scale: float,
+    params: Params,
+) -> tuple[Frame, TieStats]:
+    """Начало DXF по одному пику голосования, уточнённое остатком, и его проверка."""
+    bin_pt = params.num("tie_vote_bin_pt")
+    limit = params.num("tie_max_err_mm")
+    kx, ky = divmod(key, 1 << 31)
     centre = np.array([(kx - (1 << 30) + 0.5) * bin_pt, (ky - (1 << 30) + 0.5) * bin_pt])
     near = np.concatenate([c[np.all(np.abs(c - centre) < 1.5 * bin_pt, axis=1)] for c in cands])
     ox, oy = (float(v) for v in np.median(near, axis=0))
@@ -110,15 +152,6 @@ def find_frame(
     if ref is not None:
         frame = Frame(scale, ox + ref[0] / scale, oy - ref[1] / scale, 0.0, 0.0)
         stats = _verify(frame, verts, dxf_pts, voters, limit, params)
-    if not (
-        stats.share_under_limit >= params.num("tie_min_share")
-        and stats.err_median_mm <= params.num("tie_median_max_mm")
-    ):
-        raise MepError(
-            "frame_mismatch",
-            f"привязка PDF->DXF не прошла проверку: медиана {stats.err_median_mm:.1f} мм, "
-            f"доля в допуске {stats.share_under_limit:.2f}",
-        )
     return frame, stats
 
 
