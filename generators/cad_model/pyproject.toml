@@ -1,0 +1,29 @@
+[project]
+name = "cad-model"
+version = "1.0.0"
+description = "Модель здания из IFC проекта -> пакет QMP v1 (Quantor, задание model_ifc_import)."
+requires-python = ">=3.12"
+# Запускается в отдельном окружении образа cad-worker (lock tools/cad_model/ в Quantor): ifcopenshell,
+# trimesh, numpy, shapely. Окружение движка (lock engine/) этих пакетов не содержит и не меняется.
+dependencies = ["ifcopenshell", "trimesh", "numpy", "shapely"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF", "S"]
+ignore = [
+    "RUF001",  # документация и комментарии на русском: кириллица не «неоднозначный символ»
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S603"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["cad_model", "model_package"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
