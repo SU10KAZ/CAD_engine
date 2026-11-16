@@ -1,0 +1,344 @@
+{
+ "view_grid_pt": {
+  "value": 4,
+  "unit": "pt",
+  "source": "algorithm",
+  "note": "шаг сетки занятости листа для поиска видов"
+ },
+ "view_gap_pt": {
+  "value": 24,
+  "unit": "pt",
+  "source": "assumed",
+  "note": "куски путей ближе этого — один вид; виды листа АР разнесены дальше"
+ },
+ "view_big_item_ratio": {
+  "value": 0.6,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "путь или картинка шире или выше этой доли листа (рамка, подложка всего листа) в занятость не входит"
+ },
+ "view_min_pt": {
+  "value": 60,
+  "unit": "pt",
+  "source": "assumed",
+  "note": "область меньше этого по любой стороне — не вид (подчёркивание заголовка, выноска)"
+ },
+ "view_title_reach_pt": {
+  "value": 120,
+  "unit": "pt",
+  "source": "observed",
+  "note": "заголовок вида не дальше этого от вида: 342 АР1.1 — над видом, 328 — под марками осей, 341 — над отметками"
+ },
+ "view_margin_pt": {
+  "value": 90,
+  "unit": "pt",
+  "source": "observed",
+  "note": "запас вокруг вида для отметок, марок осей и подписей этажей (328: подписи этажей ~70 пт левее фасада); слово достаётся ближайшему виду"
+ },
+ "seg_min_pt": {
+  "value": 1.0,
+  "unit": "pt",
+  "source": "observed",
+  "note": "отрезки короче при чтении отбрасываются: фактура простенков 328 — штрихи 0,3–0,6 пт"
+ },
+ "mark_regex": {
+  "value": "[+\\-±]?\\d{1,3}[.,]\\d{3}",
+  "unit": "regex",
+  "source": "observed",
+  "note": "текст отметки: «+12,350», «±0,000», «-0,300», «+6.460»"
+ },
+ "tip_reach_pt": {
+  "value": 30,
+  "unit": "pt",
+  "source": "observed",
+  "note": "острие знака отметки не дальше этого от текста (328: 11,5 пт ниже текста)"
+ },
+ "tip_seg_min_pt": {
+  "value": 1.5,
+  "unit": "pt",
+  "source": "assumed",
+  "note": "наименьшая длина стороны треугольника знака отметки"
+ },
+ "tip_seg_max_pt": {
+  "value": 16,
+  "unit": "pt",
+  "source": "observed",
+  "note": "наибольшая длина стороны треугольника знака отметки (328: 7 пт)"
+ },
+ "tip_angle_min_deg": {
+  "value": 25,
+  "unit": "град",
+  "source": "assumed",
+  "note": "наименьший наклон стороны знака отметки к горизонтали"
+ },
+ "tip_angle_max_deg": {
+  "value": 65,
+  "unit": "град",
+  "source": "assumed",
+  "note": "наибольший наклон стороны знака отметки к горизонтали"
+ },
+ "tip_join_pt": {
+  "value": 0.6,
+  "unit": "pt",
+  "source": "assumed",
+  "note": "допуск совпадения вершины двух сторон знака"
+ },
+ "scale_min_mm_per_pt": {
+  "value": 5,
+  "unit": "мм/pt",
+  "source": "assumed",
+  "note": "наименьший масштаб вида (≈1:15)"
+ },
+ "scale_max_mm_per_pt": {
+  "value": 500,
+  "unit": "мм/pt",
+  "source": "assumed",
+  "note": "наибольший масштаб вида (≈1:1400)"
+ },
+ "fit_tol_mm": {
+  "value": 40,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "отклонение отметки от привязки, при котором она ещё согласна"
+ },
+ "fit_min_marks": {
+  "value": 3,
+  "unit": "шт",
+  "source": "assumed",
+  "note": "согласных отметок для привязки fitted; две — weak"
+ },
+ "raster_cover_min": {
+  "value": 0.5,
+  "unit": "доля",
+  "source": "observed",
+  "note": "вид, закрытый картинками на эту долю и больше, — растровый (341 АР3, 328 цветные фасады: 1,0)"
+ },
+ "frame_angle_tol_deg": {
+  "value": 1.5,
+  "unit": "град",
+  "source": "assumed",
+  "note": "наклон рамы к горизонтали или вертикали"
+ },
+ "frame_min_len_mm": {
+  "value": 60,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "рама не короче этого (на масштабе вида)"
+ },
+ "frame_snap_pt": {
+  "value": 0.6,
+  "unit": "pt",
+  "source": "assumed",
+  "note": "продление концов рам, чтобы почти сомкнутые рамы замкнулись"
+ },
+ "cell_min_mm": {
+  "value": 150,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "ячейка рамы не меньше этого квадрата"
+ },
+ "cell_max_view_ratio": {
+  "value": 0.25,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "ячейка больше этой доли вида — фон, не окно"
+ },
+ "hatch_angle_tol_deg": {
+  "value": 8,
+  "unit": "град",
+  "source": "observed",
+  "note": "штрих стекла — 45° или 135° с этим допуском (328, 342: 45°)"
+ },
+ "hatch_min_len_pt": {
+  "value": 1.2,
+  "unit": "pt",
+  "source": "observed",
+  "note": "штрих стекла не короче (328: 1,5–17 пт; фактура — до 0,6 пт)"
+ },
+ "hatch_max_len_mm": {
+  "value": 3000,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "штрих стекла не длиннее"
+ },
+ "hatch_gray_min": {
+  "value": 0.2,
+  "unit": "доля",
+  "source": "observed",
+  "note": "штрих стекла — нейтрально-серый не темнее (328: 0,5 и 0,61; 342: 0,47 и 0,5)"
+ },
+ "hatch_gray_max": {
+  "value": 0.85,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "штрих стекла — нейтрально-серый не светлее"
+ },
+ "hatch_gray_spread": {
+  "value": 0.06,
+  "unit": "доля",
+  "source": "observed",
+  "note": "нейтральный цвет: разброс каналов не больше (красная штриховка непрозрачного заполнения 328 — не стекло)"
+ },
+ "glass_min_hatch": {
+  "value": 2,
+  "unit": "шт",
+  "source": "assumed",
+  "note": "штрихов стекла в ячейке, чтобы она была стеклом"
+ },
+ "sash_gray_max": {
+  "value": 0.25,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "диагональ открывания створки — тёмная, не светлее"
+ },
+ "sash_min_ratio": {
+  "value": 0.4,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "диагональ открывания не короче этой доли меньшей стороны ячейки"
+ },
+ "sash_min_lines": {
+  "value": 2,
+  "unit": "шт",
+  "source": "assumed",
+  "note": "диагоналей открывания в ячейке, чтобы она была створкой"
+ },
+ "window_gap_mm": {
+  "value": 200,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "импост или рама не толще — ячейки одного окна; плита и простенок толще"
+ },
+ "window_overlap_min": {
+  "value": 0.6,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "перекрытие соседних ячеек по другой оси, доля меньшей"
+ },
+ "window_min_width_mm": {
+  "value": 300,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "окно уже — не окно"
+ },
+ "window_min_height_mm": {
+  "value": 300,
+  "unit": "мм",
+  "source": "assumed",
+  "note": "окно ниже — не окно"
+ },
+ "floor_mark_reach_ratio": {
+  "value": 1.5,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "отметка этажа на той же высоте, что подпись, в долях высоты подписи"
+ },
+ "floor_regex": {
+  "value": "(?:(-?\\d{1,2})\\s*(?:-?й\\s*)?этаж|этаж\\s*(-?\\d{1,2}))",
+  "unit": "regex",
+  "source": "observed",
+  "note": "подпись этажа: «2 этаж» (341, 328), «Этаж 3»"
+ },
+ "floor_level_regex": {
+  "value": "тех\\.?\\s*пространство|техпространство|технический\\s+этаж|кровля|подвал|чердак",
+  "unit": "regex",
+  "source": "observed",
+  "note": "подпись уровня без номера: «тех. пространство», «Кровля» (328)"
+ },
+ "title_regex": {
+  "value": "(?:^|[\\s.])(?:[Фф]асад|ФАСАД)\\s+(?:в\\s+осях\\s+|В\\s+ОСЯХ\\s+)?[0-9А-ЯЁA-Z]",
+  "unit": "regex",
+  "source": "observed",
+  "note": "заголовок вида фасада: «Фасад в осях 1-5», «Фасад 1-13 ( 1 : 100)», «Корпус 14. Фасад в осях 21.1-21.2»"
+ },
+ "title_skip_regex": {
+  "value": "ФАСАДОВ|[Фф]асадн|Условн|ОБОЗНАЧЕН",
+  "unit": "regex",
+  "source": "observed",
+  "note": "строки со словом «фасад», которые не заголовок вида: легенда материалов, примечания"
+ },
+ "title_axes_spaced_regex": {
+  "value": "(?:[Фф]асад|ФАСАД)(?:\\s+в\\s+осях)?\\s+(\\S+)\\s+[-–—]\\s+(\\S+)",
+  "unit": "regex",
+  "source": "observed",
+  "note": "оси заголовка через тире с пробелами: «1/2.4 - 1/2.1», «8-10.А - 8-10.Г»"
+ },
+ "title_axes_regex": {
+  "value": "(?:[Фф]асад|ФАСАД)(?:\\s+в\\s+осях)?\\s+([0-9А-ЯЁA-Z][0-9А-ЯЁA-Zа-я./]*?)\\s*[-–—]\\s*([0-9А-ЯЁA-Z][0-9А-ЯЁA-Zа-я./]*)",
+  "unit": "regex",
+  "source": "observed",
+  "note": "оси заголовка через тире: «1-5», «21.1-21.2», «1-6/1», «А-П»"
+ },
+ "other_title_regex": {
+  "value": "^(?:Корпус\\s*\\S+?\\.?\\s*)?(?:Разрез|План|Узел|Схема|Разв[её]ртка)\b",
+  "unit": "regex",
+  "source": "observed",
+  "note": "заголовки не фасадов на листе фасадов (342 АР1.1 стр. 55: «Разрез 5-5»)"
+ },
+ "title_corps_regex": {
+  "value": "Корпус\\s*(\\d+[А-Яа-я]?)",
+  "unit": "regex",
+  "source": "observed",
+  "note": "корпус из заголовка: «Корпус 14.»"
+ },
+ "title_section_regex": {
+  "value": "Секци[яи]\\s*(\\d+)",
+  "unit": "regex",
+  "source": "observed",
+  "note": "секция из заголовка"
+ },
+ "axis_bubble_min_d_pt": {
+  "value": 8,
+  "unit": "pt",
+  "source": "assumed",
+  "note": "наименьший диаметр кружка марки оси на листе (как у cad_walls)"
+ },
+ "axis_bubble_max_d_pt": {
+  "value": 40,
+  "unit": "pt",
+  "source": "assumed",
+  "note": "наибольший диаметр кружка марки оси на листе (как у cad_walls)"
+ },
+ "axis_square_tol": {
+  "value": 0.08,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "допуск |ширина-высота| габарита кружка, доля большей стороны (как у cad_walls)"
+ },
+ "axis_circle_dev": {
+  "value": 0.1,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "допуск расстояния вершины контура от центра кружка, доля радиуса (как у cad_walls)"
+ },
+ "axis_label_reach_ratio": {
+  "value": 0.85,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "марка — слова с центром не дальше этой доли радиуса от центра кружка (как у cad_walls)"
+ },
+ "axis_align_tol_ratio": {
+  "value": 0.35,
+  "unit": "доля",
+  "source": "assumed",
+  "note": "допуск выстраивания в ряд/колонку и слияния дублей марки, доля диаметра (как у cad_walls)"
+ },
+ "axis_min_segments": {
+  "value": 10,
+  "unit": "шт",
+  "source": "assumed",
+  "note": "наименьшее число отрезков ломаной, чтобы считать контур кружком (как у cad_walls)"
+ },
+ "axis_min_beziers": {
+  "value": 4,
+  "unit": "шт",
+  "source": "assumed",
+  "note": "наименьшее число кривых Безье, чтобы считать контур кружком (как у cad_walls)"
+ },
+ "axis_sub_height_ratio": {
+  "value": 0.8,
+  "unit": "доля",
+  "source": "observed",
+  "note": "фрагмент марки мельче этой доли размера крупнейшего — индекс секции (328: «1₄»)"
+ }
+}
