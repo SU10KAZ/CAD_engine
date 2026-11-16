@@ -9,7 +9,7 @@ import pipeline as p
 import full_plan_pass as fp
 import masonry_thickness as mt
 from architecture_transfer import cad_export
-from shapely.geometry import box
+from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Polygon, box
 from shapely.ops import unary_union
 
 
@@ -59,6 +59,34 @@ class MasonryThicknessTests(unittest.TestCase):
         self.assertAlmostEqual(a['200'],source,delta=1)
         self.assertEqual(a['80'],0)
         self.assertEqual(len(by_class['200']),1)
+
+    def test_areal_keeps_area_of_collection_with_lines(self):
+        square=box(0,0,100,100)
+        collection=GeometryCollection([square,LineString([(200,0),(300,0)]),LineString([(200,10),(300,10)])])
+        result=mt._areal(collection)
+        self.assertIn(result.geom_type,('Polygon','MultiPolygon'))
+        self.assertAlmostEqual(result.area,square.area,delta=1e-6)
+
+    def test_areal_returns_polygon_and_multipolygon_as_is(self):
+        polygon=box(0,0,100,100)
+        multi=MultiPolygon([box(0,0,10,10),box(50,50,60,60)])
+        self.assertIs(mt._areal(polygon),polygon)
+        self.assertIs(mt._areal(multi),multi)
+
+    def test_areal_gives_empty_polygon_without_areas(self):
+        for geometry in (GeometryCollection([LineString([(0,0),(10,0)])]),GeometryCollection(),Polygon()):
+            result=mt._areal(geometry)
+            self.assertEqual(result.geom_type,'Polygon')
+            self.assertTrue(result.is_empty)
+
+    def test_split_polygon_partitions_wall_with_150_stub(self):
+        shape_=unary_union([box(0,0,3000,200),box(1000,200,1150,1500)])
+        result=mt.split_polygon(shape_)
+        a=areas(result)
+        self.assertAlmostEqual(sum(a.values()),shape_.area,delta=1)
+        self.assertAlmostEqual(a['200'],3000*200,delta=1)
+        self.assertAlmostEqual(a['100'],150*1300,delta=1)
+        self.assertEqual((a['80'],a['undetermined']),(0,0))
 
     def test_axis_length_is_area_over_nominal(self):
         by_class,source=mt.split_masonry([box(0,0,5000,100)])

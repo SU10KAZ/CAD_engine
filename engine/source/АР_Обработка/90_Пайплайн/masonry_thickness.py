@@ -72,6 +72,14 @@ def opening(geometry, radius):
     return eroded.buffer(radius, join_style='mitre')
 
 
+def _areal(geometry):
+    """Keep the areal part only: an intersection of two polygons may be a GeometryCollection with lines."""
+    if geometry.geom_type in ('Polygon', 'MultiPolygon'):
+        return geometry
+    parts = _parts(geometry)
+    return unary_union(parts) if parts else Polygon()
+
+
 def _is_sliver(piece):
     return piece.area < SLIVER_MIN_AREA_MM2 or opening(piece, SLIVER_MIN_WIDTH_MM / 2).is_empty
 
@@ -124,8 +132,8 @@ def split_polygon(polygon):
         polygon = polygon.buffer(0)
     first, second, third = OPEN_RADII_MM
     o1 = opening(polygon, first)
-    o2 = opening(polygon, second).intersection(o1)
-    o3 = opening(polygon, third).intersection(o2)
+    o2 = _areal(opening(polygon, second).intersection(o1))
+    o3 = _areal(opening(polygon, third).intersection(o2))
     geometry = {'80': polygon.difference(o1), '100': o1.difference(o2),
                 '200': o2.difference(o3), 'undetermined': o3}
     pieces = [[name, part] for name in CLASSES for part in _parts(geometry[name])]
