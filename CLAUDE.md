@@ -11,6 +11,8 @@ Quantor (`github.com/baldmaxim/Quantor`, ADR-0044 там же), но движо�
   `run_floor3d_dxf.py`). Использует `generators/cad_mep` (`cad_mep.elevations`) — каталоги лежат рядом.
 - `generators/cad_mep/` — авторазметка зон (квартиры, помещения, МОП, машино-места; `run_zones.py`) и трассы
   инженерных систем (`run_mep.py`).
+- `generators/cad_facades/` — фасады АР по векторам и тексту PDF: виды, марки осей, отметки, этажи, окна
+  (`run_facades.py`, схема `cad_facades.v1`). Самостоятелен, других генераторов не подключает.
 - `engine/requirements.linux-cp312.lock.txt` — единое окружение для всех частей (Python 3.12).
 
 ## Правила
@@ -32,4 +34,5 @@ Quantor (`github.com/baldmaxim/Quantor`, ADR-0044 там же), но движо�
 ```bash
 cd generators/cad_mep && <python движка> -m pytest -q
 cd generators/cad_walls && <python движка> -m pytest -q
+cd generators/cad_facades && <python движка> -m pytest -q
 ```

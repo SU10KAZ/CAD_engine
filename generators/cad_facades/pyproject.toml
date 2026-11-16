@@ -1,0 +1,52 @@
+[project]
+name = "cad-facades"
+version = "0.1.0"
+description = "Фасады АР по векторам и тексту PDF: виды, марки осей, отметки, этажи и окна, facades.json (ADR-0048 Quantor)."
+requires-python = ">=3.12"
+# Запускается внутри окружения CAD-движка (lock engine/requirements.linux-cp312.lock.txt): numpy, shapely, pymupdf.
+dependencies = ["numpy", "shapely", "pymupdf"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF", "S"]
+ignore = [
+    "RUF001",  # документация и комментарии на русском: кириллица не «неоднозначный символ»
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S603"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["cad_facades"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+files = ["cad_facades", "run_facades.py", "tests"]
+
+[[tool.mypy.overrides]]
+# У PyMuPDF и Shapely нет полных аннотаций.
+module = ["pymupdf", "pymupdf.*", "shapely", "shapely.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Вызовы PyMuPDF и Shapely не аннотированы (чтение страницы, синтетический PDF в тестах).
+module = [
+    "cad_facades.extract",
+    "cad_facades.pipeline",
+    "cad_facades.windows",
+    "tests.synth",
+    "tests.test_pipeline",
+]
+disallow_untyped_calls = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["."]
