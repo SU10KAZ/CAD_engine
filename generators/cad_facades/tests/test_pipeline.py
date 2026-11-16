@@ -123,6 +123,12 @@ def test_raster_view_reads_marks_only(tmp_path: Path) -> None:
     assert "facade_raster" in codes and "facade_scale_text_only" in codes
 
 
+def test_sheet_list_rows_are_not_facade_views(tmp_path: Path) -> None:
+    path = make_pdf(tmp_path / "f.pdf", [["sheetlist"], ["vector"]])
+    views = _views(path)
+    assert [v["page_index"] for v in views] == [1]
+
+
 def test_two_views_on_one_sheet(tmp_path: Path) -> None:
     views = _views(make_pdf(tmp_path / "f.pdf", [["vector", "vector2"]]))
     assert [v["axis_from"] for v in views] == ["1", "3"]

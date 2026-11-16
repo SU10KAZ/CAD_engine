@@ -166,7 +166,25 @@ def raster_facade(page: pymupdf.Page, place: Place, title: str = "Фасад 1-1
                 page, place.ux(WIDTH_MM) + 10, place.yz(head), f"+{head // 1000},{head % 1000:03d}"
             )
             _text(page, place.ux(0) - 40, place.yz(z) + 9, f"{level + 1} этаж")
+    axis_y = place.yz(0) + 40
+    for u, label in ((0, "1"), (WIDTH_MM, "13")):
+        _axis(page, place.ux(u), axis_y, label)
     _text(page, place.ux(0), place.yz(3 * FLOOR_MM) - 40, title, 9)
+
+
+def sheet_list(page: pymupdf.Page) -> None:
+    """Ведомость листов комплекта: таблица со строками «Фасад в осях …» и номерами листов."""
+    x0, x1, y = 100.0, 600.0, 100.0
+    rows = ["Фасад в осях 1-5", "Фасад в осях 5-1", "Фасад в осях А-П", "Фасад в осях П-А"]
+    for n, row in enumerate(rows):
+        top = y + n * 20
+        _line(page, (x0, top), (x1, top), BLACK)
+        _text(page, x0 + 5, top + 14, f"{n + 30}")
+        _text(page, x0 + 60, top + 14, row)
+        _text(page, x1 - 60, top + 14, f"{n + 1},{n * 125:03d}")
+    _line(page, (x0, y + len(rows) * 20), (x1, y + len(rows) * 20), BLACK)
+    for x in (x0, x0 + 50, x1 - 70, x1):
+        _line(page, (x, y), (x, y + len(rows) * 20), BLACK)
 
 
 def make_pdf(path: Path, pages: Sequence[Sequence[str]], rotation: int = 0) -> Path:
@@ -189,6 +207,8 @@ def make_pdf(path: Path, pages: Sequence[Sequence[str]], rotation: int = 0) -> P
                 vector_facade(page, Place(200, 700), tips=False)
             elif kind == "raster":
                 raster_facade(page, Place(200, 700))
+            elif kind == "sheetlist":
+                sheet_list(page)
             elif kind == "section":
                 vector_facade(page, Place(800, 700), title="Разрез 1-1")
     if rotation:

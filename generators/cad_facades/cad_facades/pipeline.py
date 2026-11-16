@@ -117,13 +117,19 @@ def _view_out(
     p: Params,
     issues: list[Issue],
 ) -> dict[str, object] | None:
-    """Вид фасада; без отметок и без марок осей — не вид (штамп с тем же названием листа)."""
+    """Вид фасада или `None`.
+
+    Не вид: область без марок осей и без привязки по знакам отметок (`fitted`/`weak`) — штамп с
+    тем же названием листа, ведомость листов комплекта («Фасад в осях …» строкой таблицы на
+    листе А4, 342 АР1.1 стр. 7–15), примечания. Числа в таких местах похожи на отметки, но знаков
+    отметок у них нет, поэтому привязка — в лучшем случае `text_only`.
+    """
     box, title = view.box, view.title
     marks = read_marks(page, owns, index, p)
     axes = view_axes(page, owns, p)
-    if not marks and not axes:
-        return None
     f = fit(marks, p)
+    if not axes and f.status not in ("fitted", "weak"):
+        return None
     floors = read_floors(page, owns, marks, p)
     cover = _image_cover(page, box)
     body = "raster" if cover >= p.num("raster_cover_min") else "vector"
