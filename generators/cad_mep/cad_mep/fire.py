@@ -52,10 +52,10 @@ def _sprinklers(pl: Planner, lines: list[Line3D], root: Pt) -> None:
 
     На цепочке длиной L ставится n = ceil(L / шаг) оросителей с равным шагом L / n, от торцов
     цепочки — половина шага: шаг не больше aup_step_mm, до торцов не больше aup_end_max_mm
-    (ИОС2.2:300). Отметка — ось ветки (ярус 1). Расстановка по АР: оросители схемы не сверяются.
+    (ИОС2.2:300). Отметка — ось ветки (ярус 2). Расстановка по АР: оросители схемы не сверяются.
     """
     step = min(pl.p.num("aup_step_mm"), 2 * pl.p.num("aup_end_max_mm"))
-    z = pl.z_tier1
+    z = pl.z_tier2
     count = 0
     for ln in lines:
         if ln.kind != "route":
@@ -92,11 +92,11 @@ def aup_branch(
     if ap_paths:
         first = len(pl.res.lines)
         pl.riser(sh, "M-PT-AUP", tag, slot)
-        pl.leadin(sh, "M-PT-AUP", pl.z_tier1, node, slot)  # АУП — ярус 1, у плиты
+        pl.leadin(sh, "M-PT-AUP", pl.z_tier2, node, slot)  # АУП — ярус 2, под водой
         pl.add_chains(
             "M-PT-AUP",
             tree_chains(rg, ap_paths, pl.simplify),
-            pl.z_tier1,
+            pl.z_tier2,
             None,
             pl.node_xy(node),
             tips=True,

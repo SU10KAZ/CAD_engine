@@ -58,6 +58,26 @@ class Params:
             raise MepError("params_invalid", f"параметр {name}: ожидался список строк")
         return tuple(str(x) for x in v)
 
+    def text_groups(self, name: str) -> tuple[tuple[str, ...], ...]:
+        """Список групп строк: [[слой, ...], ...]."""
+        v = self._v(name)
+        if not isinstance(v, list):
+            raise MepError("params_invalid", f"параметр {name}: ожидался список групп строк")
+        out: list[tuple[str, ...]] = []
+        seen: set[str] = set()
+        for g in v:
+            if not isinstance(g, list) or not all(isinstance(x, str) for x in g):
+                raise MepError("params_invalid", f"параметр {name}: группа — список строк")
+            if not g:
+                raise MepError("params_invalid", f"параметр {name}: пустая группа")
+            for x in g:
+                if isinstance(x, str) and x in seen:
+                    raise MepError("params_invalid", f"параметр {name}: слой {x} в двух группах")
+                if isinstance(x, str):
+                    seen.add(x)
+            out.append(tuple(str(x) for x in g))
+        return tuple(out)
+
     def nums(self, name: str) -> tuple[float, ...]:
         v = self._v(name)
         if not isinstance(v, list) or not all(

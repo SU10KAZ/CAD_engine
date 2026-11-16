@@ -207,7 +207,7 @@ def test_aup_sprinklers_step_and_ends(tmp_path: Path, monkeypatch: pytest.Monkey
     step = b.pl.p.num("aup_step_mm")
     sprinklers = [n for n in b.res.nodes if n.kind == "sprinkler"]
     assert sprinklers and {n.system for n in sprinklers} == {"fire"}
-    assert {n.z for n in sprinklers} == {b.pl.z_tier1}
+    assert {n.z for n in sprinklers} == {b.pl.z_tier2}
     routes = [ln for ln in b.lines("M-PT-AUP") if ln.kind == "route"]
     total = 0
     for ln in routes:
@@ -240,7 +240,7 @@ def test_aup_spzh_at_branch_start_and_dn_by_count(
     b = _aup_build(tmp_path, monkeypatch)
     n_spr = len([n for n in b.res.nodes if n.kind == "sprinkler"])
     valves = [n for n in b.res.nodes if n.kind == "spzh_valve"]
-    assert len(valves) == 1 and valves[0].z == b.pl.z_tier1
+    assert len(valves) == 1 and valves[0].z == b.pl.z_tier2
     leads = [ln for ln in b.lines("M-PT-AUP") if ln.kind == "leadin"]
     assert leads and (leads[0].pts[-1][0], leads[0].pts[-1][1]) == valves[0].xy  # у начала ветки
     expect = 50 if n_spr >= 6 else 40 if n_spr >= 4 else 32 if n_spr >= 2 else 25

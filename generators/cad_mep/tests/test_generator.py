@@ -26,9 +26,9 @@ ROOT = Path(__file__).resolve().parent.parent
 RUN = ROOT / "run_mep.py"
 FOLDER = "p001_v01"
 ELEVATION, HEIGHT = 47600, 3300
-# по умолчанию: плита 200, пол 100, потолок 2700; ярусы 100 и 200 мм ниже низа плиты
+# по умолчанию: плита 200, пол 100, потолок 2700; ярусы 75 (вода) и 200 (пожарка) мм ниже плиты
 SLAB_BOTTOM, CEILING = 3000, 2700
-TIER1, TIER2 = 2900, 2800
+TIER1, TIER2 = 2925, 2800  # ярус 1 — вода, ярус 2 — АУП и ВПВ
 ROUTE_LAYERS = [
     "M-OV-T1",
     "M-OV-T2",
@@ -59,6 +59,8 @@ def _run(
     risers: Path | None = None,
     slab: int | None = None,
     clear: int | None = None,
+    # подвесной потолок по проекту; None - допущение params с замечанием ceiling_height_assumed
+    ceiling: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [
         sys.executable,
@@ -87,6 +89,8 @@ def _run(
         cmd += ["--slab-thickness-mm", str(slab)]
     if clear is not None:
         cmd += ["--clear-height-mm", str(clear)]
+    if ceiling is not None:
+        cmd += ["--ceiling-height-mm", str(ceiling)]
     if params is not None:
         cmd += ["--params", str(params)]
     if risers is not None:
@@ -128,6 +132,7 @@ INFO_ISSUES = {
     "water_transit_living_room",  # справка: СП 30.13330.2020 п. 8.13
     "vent_duct_crossing",  # воздуховоды разных сетей на одной отметке: на синтетике допускаются
     "slab_thickness_assumed",
+    "ceiling_height_assumed",  # v16.6: потолок не передан - допущение 2700, проверяется отдельно
     *A4_ISSUES,
     "ac_source_not_found",  # на плане нет технической ниши: фреон не строится
 }  # справка, не замечание: проверяется отдельно
@@ -199,11 +204,11 @@ def test_routes3d_heights_follow_params(run_a: Path) -> None:
     z_heat = round(params.num("z_heat_mm"))
     by_layer = _z_by_layer(run_a)
     assert by_layer["M-OV-T1"] >= {z_heat} and min(by_layer["M-OV-T1"]) >= -100  # не ниже плиты
-    assert TIER1 in by_layer["M-PT-AUP"] and TIER2 not in by_layer["M-PT-AUP"]
+    assert TIER2 in by_layer["M-PT-AUP"] and TIER1 not in by_layer["M-PT-AUP"]
     for layer in ("M-PT-VPV", "M-VK-V1", "M-VK-T3", "M-VK-T4"):
-        assert TIER2 in by_layer[layer], layer  # ярус 2, ниже АУП
+        assert (TIER2 if layer == "M-PT-VPV" else TIER1) in by_layer[layer], layer
     for layer in ("M-PT-VPV", "M-VK-T4"):  # вода В1/Т3 в квартире — на 100 мм под плитой (ceiling)
-        assert TIER1 not in by_layer[layer], layer
+        assert (TIER1 if layer == "M-PT-VPV" else TIER2) not in by_layer[layer], layer
     assert 1000 not in by_layer["M-VK-V1"] and 1000 not in by_layer["M-VK-T3"]  # нет сброса к узлу
     assert max(max(zs) for zs in by_layer.values()) <= HEIGHT
 
@@ -213,8 +218,8 @@ def test_slab_thickness_shifts_tiers(inputs: dict[str, Path], run_a: Path, tmp_p
     assert proc.returncode == 0, proc.stderr
     out = tmp_path / "out" / "views" / FOLDER
     by_layer = _z_by_layer(out)
-    assert TIER1 - 40 in by_layer["M-PT-AUP"]
-    assert TIER2 - 40 in by_layer["M-VK-T4"] and TIER2 - 40 in by_layer["M-PT-VPV"]
+    assert TIER2 - 40 in by_layer["M-PT-AUP"]
+    assert TIER1 - 40 in by_layer["M-VK-T4"] and TIER2 - 40 in by_layer["M-PT-VPV"]
     assert by_layer["M-OV-T1"] >= {-55}  # отопление в стяжке не сдвигается
     assert _routes3d(out)["slab_bottom_mm"] == SLAB_BOTTOM - 40
     data = json.loads((out / "candidate.json").read_text(encoding="utf-8"))
@@ -273,9 +278,9 @@ def test_candidate_elevation_levels(candidate: dict[str, object]) -> None:
     assert elev["tier2_mm"] == ELEVATION + TIER2
     levels = elev["levels_mm"]
     assert isinstance(levels, dict)
-    assert levels["ceiling_m"] == ELEVATION + TIER2  # прежнее поле: теперь ярус 2
+    assert levels["ceiling_m"] == ELEVATION + TIER1  # прежнее поле: ярус 1 (вода)
     assert levels["heating_m"] == ELEVATION - 55
-    assert levels["meter_m"] == ELEVATION + TIER2  # узел учёта — за потолком коридора
+    assert levels["meter_m"] == ELEVATION + TIER1  # узел учёта — за потолком коридора
 
 
 @pytest.mark.parametrize("slab", [99, 601, 0, -200])
@@ -292,8 +297,8 @@ def test_low_floor_height_reports_ceiling_space(inputs: dict[str, Path], tmp_pat
     assert isinstance(issues, list)
     found = [i for i in issues if i["code"] == "ceiling_space_insufficient"]
     assert len(found) == 1
-    # низ плиты 2600 от пола, потолок 2700, ярусы 2500 и 2400
-    for number in ("2600", "2700", "2500", "2400"):
+    # низ плиты 2600 от пола, потолок 2700, ярусы 2525 и 2400
+    for number in ("2600", "2700", "2525", "2400"):
         assert number in found[0]["message"]
 
 
@@ -351,7 +356,7 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
     assert candidate["schema"] == "quantor.cad_mep.candidate.v1"
     prov = candidate["provenance"]
     assert isinstance(prov, dict)
-    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v16.5"
+    assert prov["generator_version"] == GENERATOR_VERSION == "cad_mep.v16.6"
     assert prov["pdf_sha256"] == _sha(inputs["pdf"])
     assert prov["view_dxf_sha256"] == _sha(inputs["dxf"])
     params = load_params(None)
@@ -384,6 +389,7 @@ def test_candidate_content(candidate: dict[str, object], inputs: dict[str, Path]
         "ac_source_not_found",
         "riser_shaft_overfill",
         "slab_thickness_assumed",
+        "ceiling_height_assumed",
         "route_vertical_clash",
     ]
     assert checks_topology_ok(candidate)
@@ -472,6 +478,43 @@ def test_deterministic(
 
 def _candidate_of(out: Path) -> dict[str, object]:
     return _load_candidate(out / "views" / FOLDER / "candidate.json")
+
+
+def _ceiling_of(data: dict[str, object]) -> object:
+    elevation = data["elevation"]
+    assert isinstance(elevation, dict)
+    return elevation["ceiling_height_mm"]
+
+
+def test_ceiling_without_project_value_is_assumed_with_issue(
+    candidate: dict[str, object],
+) -> None:
+    """v16.6: без --ceiling-height-mm потолок 2700 из params, источник assumed, есть замечание."""
+    assert _ceiling_of(candidate) == {"value": 2700.0, "source": "assumed"}
+    issues = candidate["issues"]
+    assert isinstance(issues, list)
+    assert "ceiling_height_assumed" in {i["code"] for i in issues}
+
+
+def test_ceiling_from_project_has_no_issue(
+    inputs: dict[str, Path], tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    out = tmp_path_factory.mktemp("out_ceiling")
+    proc = _run(inputs, out, ceiling=2900)
+    assert proc.returncode == 0, proc.stderr
+    data = _load_candidate(out / "views" / FOLDER / "candidate.json", keep_info=True)
+    assert _ceiling_of(data) == {"value": 2900.0, "source": "project"}
+    issues = data["issues"]
+    assert isinstance(issues, list)
+    assert "ceiling_height_assumed" not in {i["code"] for i in issues}
+
+
+def test_ceiling_out_of_limits_is_input_error(
+    inputs: dict[str, Path], tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    proc = _run(inputs, tmp_path_factory.mktemp("out_ceiling_bad"), ceiling=1500)
+    assert proc.returncode == 2
+    assert json.loads(proc.stderr.strip().splitlines()[-1])["code"] == "ceiling_height_invalid"
 
 
 def test_elevation_mismatch_is_issue(
@@ -995,7 +1038,7 @@ def test_registry_with_all_new_systems_end_to_end(tmp_path: Path) -> None:
     assert data["risers_registry"]["risers"][2]["section_mm"] == [600, 400]
     assert data["risers_registry"]["risers"][2]["ei"] == "EI 150"
     assert {"M-OV-VZH", "M-PD-DU", "M-KV-DR"} <= set(data["routes"]["by_layer"])
-    assert data["provenance"]["generator_version"] == "cad_mep.v16.5"
+    assert data["provenance"]["generator_version"] == "cad_mep.v16.6"
     preview = json.loads((out / "preview.json").read_text(encoding="utf-8"))
     assert {"M-NODE", "M-RISER"} <= set(preview["layers"])  # вертикали стояков в плане — точки
     assert {r["layer"] for r in _routes3d(out)["polylines"]} >= {"M-PD-DU", "M-KV-DR", "M-OV-TR"}

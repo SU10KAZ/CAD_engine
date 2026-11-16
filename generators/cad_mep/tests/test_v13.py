@@ -13,7 +13,7 @@ from shapely.geometry import Point, Polygon, box
 from cad_mep import aptwater, clearance, levels, shaftlayout
 from cad_mep.params import load_params
 from cad_mep.result import Line3D, NodeMark, Result, len3, plan_len
-from tests.test_generator import ELEVATION, SLAB_BOTTOM, TIER2
+from tests.test_generator import ELEVATION, SLAB_BOTTOM, TIER1
 from tests.test_vent_smoke import REGISTRY, Built, _build
 
 VENT_AXIS_Z = ELEVATION + SLAB_BOTTOM - 150  # низ плиты минус vent_axis_below_slab_mm
@@ -29,7 +29,8 @@ def test_meter_in_corridor_ceiling_per_layer(
 ) -> None:
     b = _build(tmp_path, monkeypatch)
     meters = _meters(b)
-    assert meters and {n.z for n in meters} == {ELEVATION + TIER2}
+    # счётчик на трубе, опущенной уткой под короб, стоит на отметке утки
+    assert meters and all(n.z <= ELEVATION + TIER1 for n in meters)
     assert {n.label for n in meters} == {"В1", "Т3"}
     apts = {n.apt for n in meters}
     assert len(meters) == 2 * len(apts)  # отдельный узел на В1 и на Т3
@@ -42,7 +43,7 @@ def test_meter_in_corridor_ceiling_per_layer(
         assert math.hypot(n.xy[0] - mop_xy[0], n.xy[1] - mop_xy[1]) < math.hypot(
             n.xy[0] - entry_xy[0], n.xy[1] - entry_xy[1]
         )
-    # сброса на 1000 нет; вертикаль у ввода — одним отрезком с яруса 2 до разводки квартиры
+    # сброса на 1000 нет; вертикаль у ввода — одним отрезком с яруса 1 до разводки квартиры
     z_all = {
         round(p[2]) for ln in b.res.lines if ln.layer in ("M-VK-V1", "M-VK-T3") for p in ln.pts
     }
@@ -52,7 +53,7 @@ def test_meter_in_corridor_ceiling_per_layer(
         assert any(
             ln.layer == layer
             and len(ln.pts) == 2
-            and ln.pts[0][2] == b.pl.z_tier2
+            and ln.pts[0][2] == b.pl.z_tier1
             and ln.pts[1][2] == z_apt
             for ln in b.res.lines
         )
@@ -206,9 +207,7 @@ def test_k1_riser_in_every_apartment_vk_shaft(
 ) -> None:
     b = _build(tmp_path, monkeypatch, hall=True)
     apt_shafts = [
-        s
-        for s in b.pl.m.shafts
-        if "ВК" in s.systems and s.place == "apartment" and s.has_contour
+        s for s in b.pl.m.shafts if "ВК" in s.systems and s.place == "apartment" and s.has_contour
     ]
     assert apt_shafts
     for s in apt_shafts:
@@ -390,12 +389,12 @@ def test_apartment_water_in_screed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         round(p[2]) for ln in lines for p in ln.pts if p[2] > z_screed and p[2] < ELEVATION + 2000
     }
     assert tops and tops <= z_conn  # подъёмы из стяжки — только до fix_conn_z приборов
-    # вертикаль у ввода: одним отрезком с яруса 2 вниз до стяжки
+    # вертикаль у ввода: одним отрезком с яруса 1 вниз до стяжки
     for layer in ("M-VK-V1", "M-VK-T3"):
         assert any(
             ln.layer == layer
             and len(ln.pts) == 2
-            and ln.pts[0][2] == b.pl.z_tier2
+            and ln.pts[0][2] == b.pl.z_tier1
             and ln.pts[1][2] == z_screed
             for ln in lines
         )
@@ -459,14 +458,14 @@ def test_apartment_water_under_slab_by_default(
     # опуски от потолочной отметки до подводок приборов
     conn = b.pl.p.num_map("fix_conn_z_mm")
     z_conn = {round(ELEVATION + v) for v in conn.values()}
-    lows = {round(p[2]) for ln in lines for p in ln.pts if ELEVATION < p[2] < b.pl.z_tier2}
+    lows = {round(p[2]) for ln in lines for p in ln.pts if ELEVATION < p[2] < z_ceiling}
     assert lows and lows <= z_conn
-    # у ввода — короткий вертикальный участок с яруса 2 коридора на отметку квартиры
+    # у ввода — короткий вертикальный участок с яруса 1 коридора на отметку квартиры
     for layer in ("M-VK-V1", "M-VK-T3"):
         assert any(
             ln.layer == layer
             and len(ln.pts) == 2
-            and ln.pts[0][2] == b.pl.z_tier2
+            and ln.pts[0][2] == b.pl.z_tier1
             and ln.pts[1][2] == z_ceiling
             for ln in lines
         )

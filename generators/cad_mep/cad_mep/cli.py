@@ -49,6 +49,13 @@ def _parser() -> argparse.ArgumentParser:
         help="чистая высота по разрезу: чистый пол - низ плиты, мм (1500-6000); "
         "несовместима с --slab-thickness-mm",
     )
+    p.add_argument(
+        "--ceiling-height-mm",
+        type=int,
+        default=None,
+        help="высота подвесного (подшивного) потолка коридора от чистого пола по проекту, мм "
+        "(2000-4500); не задана — из params с замечанием",
+    )
     p.add_argument("--approval-id", default=None)
     p.add_argument("--risers", type=Path, default=None, help="реестр стояков cad_risers.v1")
     p.add_argument(
@@ -72,6 +79,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         floor_height_mm=ns.floor_height_mm,
         slab_thickness_mm=ns.slab_thickness_mm,
         clear_height_mm=ns.clear_height_mm,
+        ceiling_height_mm=ns.ceiling_height_mm,
         approval_id=ns.approval_id,
         risers=ns.risers,
         design=ns.design,

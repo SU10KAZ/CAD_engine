@@ -257,11 +257,11 @@ def build_candidate(
     wall_viol = sum(int(str(v["bad_samples"])) for v in crossings.values())
     z: JsonObj = {
         "heating_m": prov.floor_elevation.value_mm + params.num("z_heat_mm"),
-        "ceiling_m": prov.levels.tier2_mm,  # ярус 2 (ВПВ, В1, Т3, Т4); АУП — tier1_mm в elevation
+        "ceiling_m": prov.levels.tier1_mm,  # ярус 1 (В1, Т3, Т4); АУП и ВПВ — ярус 2 (tier2_mm)
         "meter_m": (
             prov.floor_elevation.value_mm + params.num("z_meter_mm")
             if params.text("meter_place") == "apartment_wall"
-            else prov.levels.tier2_mm
+            else prov.levels.tier1_mm
         ),
     }
     no_shaft = [
@@ -351,6 +351,10 @@ def build_candidate(
             "clear_height_mm": {
                 "value": prov.levels.clear_height_mm,
                 "source": prov.levels.clear_height_source,
+            },
+            "ceiling_height_mm": {
+                "value": prov.levels.ceiling_mm - prov.levels.floor_mm,
+                "source": prov.levels.ceiling_source,
             },
             "floor_finish_mm": prov.levels.floor_finish_mm,
             "slab_bottom_mm": prov.levels.slab_bottom_mm,

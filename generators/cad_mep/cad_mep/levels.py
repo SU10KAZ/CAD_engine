@@ -2,10 +2,15 @@
 
 Отметка этажа — чистый пол. Низ плиты следующего этажа = пол + высота этажа − конструкция пола −
 толщина плиты; либо пол + чистая высота по разрезу (--clear-height-mm): тогда пол и плиту по
-отдельности не знаем, толщина плиты и конструкция пола — null. Ярус 1 (у плиты) — АУП; ярус 2 —
-ВПВ, В1, Т3, Т4; там же узел учёта воды при meter_place = corridor_ceiling. Отопление (в стяжке)
+отдельности не знаем, толщина плиты и конструкция пола — null. Порядок сетей от плиты вниз
+(решение владельца 2026-11-16): ярус 1 (у плиты) — вода В1, Т3, Т4 и узел учёта воды при
+meter_place = corridor_ceiling; ярус 2 — пожарка (АУП, ВПВ, ПК); между ярусами не менее 50 мм в
+свету. Вентиляция и ДП выше воды, фреон ниже пожарки — их разводит layering.py. Отопление (в стяжке)
 и узел учёта в квартире (meter_place = apartment_wall) сюда не входят: их отметки — от пола
 (z_heat_mm, z_meter_mm).
+
+Подвесной потолок коридора: высота от чистого пола по проекту (--ceiling-height-mm, 2000–4500);
+не задана — ceiling_height_mm из params как допущение с замечанием ceiling_height_assumed.
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ SLAB_MIN_MM = 100
 SLAB_MAX_MM = 600
 CLEAR_MIN_MM = 1500
 CLEAR_MAX_MM = 6000
+CEILING_MIN_MM = 2000
+CEILING_MAX_MM = 4500
 
 
 @dataclass(frozen=True)
@@ -33,6 +40,7 @@ class Levels:
     floor_finish_mm: float | None  # None — задана чистая высота по разрезу
     slab_bottom_mm: float
     ceiling_mm: float
+    ceiling_source: str  # project | assumed
     tier1_mm: float
     tier2_mm: float
     pipe_half_mm: float
@@ -60,6 +68,15 @@ class Levels:
                     "slab_thickness_assumed",
                     f"Толщина плиты не задана, принято {self.slab_thickness_mm:.0f} мм "
                     "по умолчанию — уточните по КР",
+                )
+            )
+        if self.ceiling_source == "assumed":
+            out.append(
+                Issue(
+                    "ceiling_height_assumed",
+                    "Высота подвесного потолка коридора не задана по проекту, принято "
+                    f"{self.ceiling_mm - self.floor_mm:.0f} мм от чистого пола — "
+                    "уточните по ПЗ АР, разрезам или ведомости отделки",
                 )
             )
         if (
@@ -116,12 +133,23 @@ def validate_clear(clear_height_mm: int | None, slab_thickness_mm: int | None) -
         )
 
 
+def validate_ceiling(ceiling_height_mm: int | None) -> None:
+    if ceiling_height_mm is not None and not (
+        CEILING_MIN_MM <= ceiling_height_mm <= CEILING_MAX_MM
+    ):
+        raise MepError(
+            "ceiling_height_invalid",
+            f"высота потолка {ceiling_height_mm} мм вне {CEILING_MIN_MM}…{CEILING_MAX_MM}",
+        )
+
+
 def compute(
     params: Params,
     floor_mm: float,
     height_mm: float,
     slab_thickness_mm: float | None,
     clear_height_mm: float | None = None,
+    ceiling_height_mm: float | None = None,
 ) -> Levels:
     """Единственное место расчёта отметок: Planner, candidate и routes3d берут их отсюда."""
     slab: float | None
@@ -141,7 +169,9 @@ def compute(
         slab_source=source,
         floor_finish_mm=finish,
         slab_bottom_mm=bottom,
-        ceiling_mm=floor_mm + params.num("ceiling_height_mm"),
+        ceiling_mm=floor_mm
+        + (params.num("ceiling_height_mm") if ceiling_height_mm is None else ceiling_height_mm),
+        ceiling_source="assumed" if ceiling_height_mm is None else "project",
         tier1_mm=bottom - params.num("tier1_below_slab_mm"),
         tier2_mm=bottom - params.num("tier2_below_slab_mm"),
         pipe_half_mm=params.num("tier_pipe_half_mm"),

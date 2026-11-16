@@ -19,6 +19,7 @@ from cad_mep import (
     fixtures,
     heating,
     heatsrc,
+    layering,
     levels,
     riserplan,
     riserplan_air,
@@ -57,6 +58,7 @@ class Planner:
         registry: list[RiserEntry] | None = None,
         slab_thickness_mm: float | None = None,
         clear_height_mm: float | None = None,
+        ceiling_height_mm: float | None = None,
     ) -> None:
         self.m, self.L, self.doors, self.rg, self.p = m, labels, doors, rg, params
         self.prof = prof
@@ -79,12 +81,12 @@ class Planner:
         self.z_heat = floor_mm + params.num("z_heat_mm")
         # отметки под потолком — от низа плиты, два яруса (levels.py); None — толщина по умолчанию
         self.levels = levels.compute(
-            params, floor_mm, height_mm, slab_thickness_mm, clear_height_mm
+            params, floor_mm, height_mm, slab_thickness_mm, clear_height_mm, ceiling_height_mm
         )
         # ось воздуховодов за потолком: низ плиты минус vent_axis_below_slab_mm (VZH, MO, VMOP, ДП)
         self.z_vent = self.levels.slab_bottom_mm - params.num("vent_axis_below_slab_mm")
-        self.z_tier1 = self.levels.tier1_mm  # АУП
-        self.z_tier2 = self.levels.tier2_mm  # ВПВ, В1, Т3, Т4
+        self.z_tier1 = self.levels.tier1_mm  # ярус 1: В1, Т3, Т4 (вода над пожаркой, 2026-11-16)
+        self.z_tier2 = self.levels.tier2_mm  # ярус 2: АУП, ВПВ, ПК
         self.z_meter = floor_mm + params.num("z_meter_mm")
         self.meter_place = params.text("meter_place")
         if self.meter_place not in METER_PLACES:
@@ -106,7 +108,7 @@ class Planner:
                 "wapt_z_screed_mm" if self.wapt_place == "screed" else "wapt_z_above_floor_mm"
             )
         # отметка вертикали у ввода в квартиру: начало спуска к квартирной разводке
-        self.z_entry = self.z_meter if self.meter_place == "apartment_wall" else self.z_tier2
+        self.z_entry = self.z_meter if self.meter_place == "apartment_wall" else self.z_tier1
         self.offsets = params.num_map("layer_offset_mm")
         self.simplify = params.num("chain_simplify_mm")
         self.heat_targets: set[int] = set()
@@ -215,7 +217,7 @@ class Planner:
                         "M-NODE",
                         "meter",
                         self._on_layer(lay, door_mop),
-                        self.z_tier2,
+                        self.z_tier1,
                         a,
                         "water",
                         label=METER_LABEL.get(lay),
@@ -382,8 +384,8 @@ class Planner:
             chains = tree_chains(rg, list(paths.values()), self.simplify)
             for lay in ("M-VK-V1", "M-VK-T3"):
                 self.riser(sh, lay)
-                self.leadin(sh, lay, self.z_tier2, n0)
-                self.add_chains(lay, chains, self.z_tier2, None, self.node_xy(n0), drops)
+                self.leadin(sh, lay, self.z_tier1, n0)
+                self.add_chains(lay, chains, self.z_tier1, None, self.node_xy(n0), drops)
             # Т4 — по коридору до последней квартиры ветки (с каждой стороны от шахты), без вводов
             sx = sh.centroid[0]
             p4s: list[list[int]] = []
@@ -397,17 +399,17 @@ class Planner:
                     p4s.append(p4)
                     res.nodes.append(
                         NodeMark(
-                            "M-NODE", "t4_end", self.node_xy(p4[-1]), self.z_tier2, last, "water"
+                            "M-NODE", "t4_end", self.node_xy(p4[-1]), self.z_tier1, last, "water"
                         )
                     )
                     self.apt_info(m.apts[last])["t4_last_of_branch"] = True
             if p4s:
                 self.riser(sh, "M-VK-T4")
-                self.leadin(sh, "M-VK-T4", self.z_tier2, n0)
+                self.leadin(sh, "M-VK-T4", self.z_tier1, n0)
                 self.add_chains(
                     "M-VK-T4",
                     tree_chains(rg, p4s, self.simplify),
-                    self.z_tier2,
+                    self.z_tier1,
                     None,
                     self.node_xy(n0),
                 )
@@ -557,6 +559,7 @@ class Planner:
             aptsewer.place_risers(self)
         self.finalize_risers()
         aircond.under_ducts(self)  # v16.2: фреон не сквозь короб — по окончательным подводкам
+        layering.resolve(self)  # v16.6: сети МОП по приоритету слоёв, ниже по списку — уткой под
         aptsewer.route(self)  # К1 в квартирах: позиции стояков известны после finalize_risers
         return self.res
 

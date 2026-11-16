@@ -73,7 +73,8 @@ def test_freon_one_line_per_apartment_ends_over_door(niche_out: Path) -> None:
         assert pts[-1][2] == pts[-2][2] == z_door
         assert pts[-3][2] == z_axis
         assert pts[0][2] == UNIT_CONN and pts[1][2] == z_axis  # подъём от блока до оси короба
-        assert {p[2] for p in pts[1:-2]} == {z_axis}
+        # ниже оси - только утки под водой и пожаркой МОП (v16.6: фреон ниже по приоритету)
+        assert max(p[2] for p in pts[1:-2]) == z_axis
         ends.add((pts[-1][0], pts[-1][1]))
     assert len(ends) == 4
     assert {x for x, _ in ends} == {round(x) for x in DOOR_X}

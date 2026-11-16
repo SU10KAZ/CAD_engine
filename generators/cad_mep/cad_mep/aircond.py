@@ -869,7 +869,7 @@ def under_ducts(pl: Planner) -> None:
     """Утки фреона под коробами (v16.2) — после finalize_risers: подводки коробов от стояков
     к тому времени уже на местах стояков и без косых отрезков."""
     lines = [ln for ln in pl.res.lines if ln.layer == FR and ln.kind != "riser"]
-    gap = pl.p.num("ac_duct_gap_mm")
+    gap = pl.p.num("ac_duct_gap_mm")  # 50 мм, как gap_vertical_mm (решение владельца 2026-11-16)
     dips = ductlanes.pipes_under_ducts(pl, lines, gap)
     if dips:
         pl.issue(

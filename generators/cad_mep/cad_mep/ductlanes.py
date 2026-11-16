@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,8 @@ from shapely import STRtree
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
+from cad_mep.clearance import envelope_mm
+from cad_mep.params import Params
 from cad_mep.result import Line3D, Pt
 from cad_mep.routes3d import default_duct_w, half_extent, parse_size
 from cad_mep.treeoff import offset_tree
@@ -479,45 +482,192 @@ def duct_boxes(pl: Planner) -> list[tuple[Polygon, float, float]]:
     """
     out: list[tuple[Polygon, float, float]] = []
     for ln in pl.res.lines:
-        if ln.layer not in DUCT_LAYERS or ln.kind == "riser":
-            continue
-        half_w, half_h = half_extent(ln, pl.p)
-        for a, b in pairwise(ln.pts):
-            flat = math.hypot(b[0] - a[0], b[1] - a[1])
-            if abs(a[2] - b[2]) <= 1.0 and flat >= 1.0:
-                poly = LineString([a[:2], b[:2]]).buffer(half_w, cap_style="square")
-                lo, hi = a[2] - half_h, a[2] + half_h
-            elif abs(a[2] - b[2]) > 1.0 and flat < 1.0:
-                poly = Point(a[:2]).buffer(half_w, cap_style="square")
-                lo, hi = min(a[2], b[2]) - half_h, max(a[2], b[2]) + half_h
-            else:
-                continue
-            if isinstance(poly, Polygon) and not poly.is_empty:
-                out.append((poly, lo, hi))
+        if ln.layer in DUCT_LAYERS and ln.kind != "riser":
+            out += line_boxes(ln, pl.p)
     return out
 
 
-def pipes_under_ducts(pl: Planner, lines: Sequence[Line3D], gap: float) -> int:
-    """Трубы (фреон) не проходят сквозь короб (v16.2): «утка» под коробом с зазором gap.
+def lane_extent(ln: Line3D, params: Params) -> tuple[float, float]:
+    """Полугабарит линии: в плане и по высоте, мм.
+
+    По высоте - не меньше половины габарита проверки высот (clearance.envelope_mm): утки и
+    проверка считают одно и то же, иначе утка оказывается "впритык" по проверке.
+    """
+    half_w, half_h = half_extent(ln, params)
+    return half_w, max(half_h, envelope_mm(params, ln) / 2)
+
+
+def line_boxes(
+    ln: Line3D, params: Params, *, skip_end_verticals: bool = False
+) -> list[tuple[Polygon, float, float]]:
+    """Габариты одной линии: полоса по горизонтальному участку, квадрат по вертикальному.
+
+    skip_end_verticals — не брать вертикаль на первом и последнем участке линии: это спуск
+    трубы из потолочного пространства (к узлу учёта, в квартиру), под ним не пройти.
+    """
+    out: list[tuple[Polygon, float, float]] = []
+    half_w, half_h = lane_extent(ln, params)
+    last = len(ln.pts) - 2
+    for i, (a, b) in enumerate(pairwise(ln.pts)):
+        flat = math.hypot(b[0] - a[0], b[1] - a[1])
+        if abs(a[2] - b[2]) <= 1.0 and flat >= 1.0:
+            poly = LineString([a[:2], b[:2]]).buffer(half_w, cap_style="square")
+            lo, hi = a[2] - half_h, a[2] + half_h
+        elif abs(a[2] - b[2]) > 1.0 and flat < 1.0:
+            if skip_end_verticals and i in (0, last):
+                continue
+            poly = Point(a[:2]).buffer(half_w, cap_style="square")
+            lo, hi = min(a[2], b[2]) - half_h, max(a[2], b[2]) + half_h
+        else:
+            continue
+        if isinstance(poly, Polygon) and not poly.is_empty:
+            out.append((poly, lo, hi))
+    return out
+
+
+@dataclass
+class _Span:
+    """Промежуток утки на отрезке: t0…t1 вдоль него, ось на отметке z, hits — номера коробов."""
+
+    t0: float
+    t1: float
+    z: float
+    hits: set[int]
+
+
+@dataclass(frozen=True)
+class PipeDip:
+    """Построенная утка: линия, отметка оси на дне, полугабарит по высоте, номера коробов."""
+
+    line: Line3D
+    z: float
+    half_h: float
+    hits: frozenset[int]
+
+
+Near = tuple[float, float, float, float, int]  # (t0, t1, низ, верх, номер короба) вдоль отрезка
+
+
+def _conflict(lo: float, hi: float, z: float, hh: float, gap: float) -> bool:
+    """Короб (низ lo, верх hi) тесен для трубы с осью z и полугабаритом hh (допуск 0,5 мм)."""
+    return lo - gap < z + hh - 0.5 and hi + gap > z - hh + 0.5
+
+
+def _settle(spans: list[_Span], near: list[Near], gap: float, hh: float) -> list[_Span]:
+    """Опускает и расширяет промежутки до устойчивости, сливает пересекающиеся.
+
+    Утка под коробом не должна задеть короб ниже (его собственную утку): ось уходит ниже него,
+    а промежуток расширяется на промежуток этого короба с запасом, и так до устойчивости.
+    """
+    changed = True
+    while changed:
+        changed = False
+        for sp in spans:
+            for t0, t1, lo, hi, j in near:
+                if t1 < sp.t0 or t0 > sp.t1 or not _conflict(lo, hi, sp.z, hh, gap):
+                    continue
+                sp.z = min(sp.z, lo - gap - hh)
+                sp.t0, sp.t1 = min(sp.t0, t0), max(sp.t1, t1)
+                sp.hits.add(j)
+                changed = True
+        spans.sort(key=lambda x: (x.t0, x.t1))
+        for k in range(len(spans) - 1):
+            a, b = spans[k], spans[k + 1]
+            if b.t0 <= a.t1 + gap:
+                a.t1 = max(a.t1, b.t1)
+                a.z = min(a.z, b.z)
+                a.hits |= b.hits
+                del spans[k + 1]
+                changed = True
+                break
+    return spans
+
+
+def _plateaus(pts: list[tuple[float, float, float]]) -> list[tuple[int, int, float, float]]:
+    """Горизонтальные площадки ломаной: (первая точка, последняя, отметка, длина в плане)."""
+    out: list[tuple[int, int, float, float]] = []
+    i = 0
+    while i < len(pts):
+        j, length = i, 0.0
+        while j + 1 < len(pts) and abs(pts[j + 1][2] - pts[i][2]) <= 1.0:
+            length += math.hypot(pts[j + 1][0] - pts[j][0], pts[j + 1][1] - pts[j][1])
+            j += 1
+        out.append((i, j, pts[i][2], length))
+        i = j + 1
+    return out
+
+
+def _merge_humps(
+    pts: list[tuple[float, float, float]], home: float, limit: float, dip_zs: set[float]
+) -> list[tuple[float, float, float]]:
+    """«Утка → домашняя отметка → утка» короче limit сливается в одну: пик не нужен.
+
+    Соседи — только площадки уток (их отметки dip_zs): нижний конец линии (опуск к двери, к узлу
+    учёта) уткой не является.
+    """
+    while True:
+        plats = _plateaus(pts)
+        for k in range(1, len(plats) - 1):
+            a, h, b = plats[k - 1], plats[k], plats[k + 1]
+            if (
+                abs(h[2] - home) <= 1.0
+                and h[3] < limit
+                and any(abs(a[2] - d) <= 1.0 for d in dip_zs)
+                and any(abs(b[2] - d) <= 1.0 for d in dip_zs)
+                and a[3] > 1.0
+                and b[3] > 1.0
+            ):
+                z = min(a[2], b[2])
+                pts = [(x, y, z if h[0] <= n <= h[1] else w) for n, (x, y, w) in enumerate(pts)]
+                break
+        else:
+            return pts
+
+
+def dip_pipes(
+    pl: Planner,
+    lines: Sequence[Line3D],
+    gap: float,
+    boxes: list[tuple[Polygon, float, float]] | None = None,
+) -> list[PipeDip]:
+    """Утки труб под коробами boxes (по умолчанию — короба вентиляции и ДП) с зазором gap.
 
     Горизонтальный участок трубы на высоте короба, чей габарит (с изоляцией) в плане ближе gap
     к коробу, на этом промежутке опускается так, чтобы верх трубы был на gap ниже низа короба;
-    вертикали — на краях промежутка. Возвращает число уток.
+    вертикали — на краях промежутка. Участок, уже прошедший под коробом с зазором gap, не
+    трогается (допуск 0,5 мм). Промежуток, дошедший до конца линии, опускает сам конец — без
+    вертикали на конце: линии одного слоя, сходящиеся в точке, опускаются на одну отметку (габарит
+    общий на слой — максимум по его линиям). Два промежутка ближе ширины короба + зазор
+    сливаются. Возвращает построенные утки.
     """
-    boxes = duct_boxes(pl)
-    if not boxes:
-        return 0
+    if boxes is None:
+        boxes = duct_boxes(pl)
+    lines = [ln for ln in lines if len(ln.pts) >= 2]
+    if not boxes or not lines:
+        return []
     tree = STRtree([b[0] for b in boxes])
-    count = 0
+    width = [min(b[0].bounds[2] - b[0].bounds[0], b[0].bounds[3] - b[0].bounds[1]) for b in boxes]
+    ext: dict[str, tuple[float, float]] = {}
     for ln in lines:
-        r = half_extent(ln, pl.p)[0]
+        w, h = lane_extent(ln, pl.p)
+        cw, ch = ext.get(ln.layer, (0.0, 0.0))
+        ext[ln.layer] = (max(cw, w), max(ch, h))
+    dips: list[PipeDip] = []
+    for ln in lines:
+        r, hh = ext[ln.layer]
+        flat = [p[2] for p, q in pairwise(ln.pts) if abs(p[2] - q[2]) <= 1.0]
+        home = max(flat, default=ln.pts[0][2])
         out: list[tuple[float, float, float]] = [ln.pts[0]]
-        for p, q in pairwise(ln.pts):
+        last_seg = len(ln.pts) - 2
+        line_hits: set[int] = set()
+        dip_zs: set[float] = set()
+        made = 0
+        for si, (p, q) in enumerate(pairwise(ln.pts)):
             seg = LineString([p[:2], q[:2]])
             if abs(p[2] - q[2]) > 1.0 or seg.length < 1.0:
                 out.append(q)
                 continue
-            near: list[tuple[float, float, float, float]] = []  # (t0, t1, низ, верх) коробов
+            near: list[Near] = []
             for j in tree.query(seg.buffer(r + gap)):
                 poly, lo, hi = boxes[int(j)]
                 hit = seg.intersection(poly.buffer(r + gap))
@@ -525,35 +675,33 @@ def pipes_under_ducts(pl: Planner, lines: Sequence[Line3D], gap: float) -> int:
                     if g.is_empty or g.length < 1.0:
                         continue
                     ts = [seg.project(Point(c)) for c in g.coords]
-                    near.append((min(ts), max(ts), lo, hi))
-            merged: list[list[float]] = []
-            for t0, t1, lo, hi in sorted(near):
-                if hi + gap <= p[2] - r or lo - gap >= p[2] + r:
-                    continue  # короб выше или ниже трубы
-                if merged and t0 <= merged[-1][1] + gap:
-                    merged[-1][1] = max(merged[-1][1], t1)
-                    merged[-1][2] = min(merged[-1][2], lo - gap - r)
+                    near.append((min(ts), max(ts), lo, hi, int(j)))
+            spans = [
+                _Span(t0, t1, p[2], {j})
+                for t0, t1, lo, hi, j in sorted(near)
+                if _conflict(lo, hi, p[2], hh, gap)
+            ]
+            ended = False
+            for span in _settle(spans, near, gap, hh):
+                a, b = seg.interpolate(span.t0), seg.interpolate(span.t1)
+                if si == 0 and span.t0 < 1.0:
+                    out[0] = (p[0], p[1], span.z)  # начало линии опускается само
                 else:
-                    merged.append([t0, t1, lo - gap - r])
-            for span in merged:  # утка не должна задеть короба ниже (их утки) на своём промежутке
-                moved = True
-                while moved:
-                    moved = False
-                    for t0, t1, lo, hi in near:
-                        if t1 < span[0] or t0 > span[1]:
-                            continue
-                        if lo - gap < span[2] + r and hi + gap > span[2] - r:
-                            span[2], moved = lo - gap - r, True
-            for t0, t1, zl in merged:
-                a, b = seg.interpolate(t0), seg.interpolate(t1)
-                out += [
-                    (a.x, a.y, p[2]),
-                    (a.x, a.y, zl),
-                    (b.x, b.y, zl),
-                    (b.x, b.y, p[2]),
-                ]
-                count += 1
-            out.append(q)
+                    out += [(a.x, a.y, p[2]), (a.x, a.y, span.z)]
+                if si == last_seg and span.t1 > seg.length - 1.0:
+                    out.append((q[0], q[1], span.z))  # конец линии опускается сам
+                    ended = True
+                else:
+                    out += [(b.x, b.y, span.z), (b.x, b.y, p[2])]
+                dips.append(PipeDip(ln, span.z, hh, frozenset(span.hits)))
+                line_hits |= span.hits
+                dip_zs.add(span.z)
+                made += 1
+            if not ended:
+                out.append(q)
+        if made:
+            limit = max(width[i] for i in line_hits) + gap
+            out = _merge_humps(out, home, limit, dip_zs)
         clean: list[tuple[float, float, float]] = []
         for v in out:
             if clean and math.dist(v, clean[-1]) <= 1e-6:
@@ -568,4 +716,17 @@ def pipes_under_ducts(pl: Planner, lines: Sequence[Line3D], gap: float) -> int:
                 continue
             clean.append(v)
         ln.pts = clean
-    return count
+    return dips
+
+
+def pipes_under_ducts(
+    pl: Planner,
+    lines: Sequence[Line3D],
+    gap: float,
+    boxes: list[tuple[Polygon, float, float]] | None = None,
+) -> int:
+    """Трубы не проходят сквозь короб (v16.2): «утка» под коробом с зазором gap, число уток.
+
+    boxes — готовые габариты (полигон в плане, низ, верх); None — короба вентиляции и ДП.
+    """
+    return len(dip_pipes(pl, lines, gap, boxes))
