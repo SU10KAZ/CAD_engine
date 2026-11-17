@@ -94,4 +94,26 @@ class ConnectedRegionsTests(unittest.TestCase):
         self.assertEqual(result,[]);self.assertEqual(len(proof['excluded_equipment_enclosures']),1)
 
 
+    def test_lift_tag_in_the_opening_of_a_u_shaped_cell_excludes_the_shaft_space(self):
+        # The free space behind a lift car: a U of 200 mm around the car, open towards the doors; the tag is in the U.
+        from door_supported_partitions import detect as unhatched
+        cell=box(0,0,1800,2600).difference(box(200,200,1600,2700))
+        material=unary_union([box(-500,0,0,200),box(1800,2400,2300,2600),box(-500,2400,0,2600)])
+        ink=[row(LineString(cell.exterior.coords),1,.24)]
+        found,_=unhatched(ink,1,material,[],[])
+        self.assertEqual(len(found),1,'without the tag the U is taken as a partition (as before)')
+        labels=[{'text':'Лф-44','bbox':[600,1000,1000,1200]}]
+        result,proof=unhatched(ink,1,material,[],labels)
+        self.assertEqual(result,[])
+        self.assertEqual(proof['excluded_equipment_enclosures'][0]['reason'],'unhatched_open_enclosure_hull_contains_explicit_native_lift_mark')
+        # A tag of another shaft beside a straight partition does not remove the partition.
+        wall=box(0,0,3000,200);host=unary_union([box(-500,0,0,200),box(3000,0,3500,200)])
+        far=[{'text':'Лф-45','bbox':[1000,600,1400,800]}]
+        self.assertEqual(len(unhatched([row(LineString(wall.exterior.coords),3,.24)],1,host,[],far)[0]),1)
+        # An L partition outside the corner of a shaft: the tag of that shaft is in its hull, but the L does not wrap it.
+        corner=box(0,0,3000,200).union(box(2800,0,3000,3000))
+        host=unary_union([box(-500,0,0,200),box(2800,3000,3000,3500)])
+        inside=[{'text':'Лф-46','bbox':[2000,800,2400,1000]}]
+        self.assertEqual(len(unhatched([row(LineString(corner.exterior.coords),4,.24)],1,host,[],inside)[0]),1)
+
 if __name__=='__main__':unittest.main()

@@ -1,6 +1,6 @@
 {
   "id": "opaque-facade-cladding-v1",
-  "version": 2,
+  "version": 3,
   "scope": "Opaque facade cladding beside insulation; pilot corners and short junction inserts",
   "fill_intensity_min": 0.05,
   "fill_intensity_max": 0.65,
@@ -15,10 +15,13 @@
   "seed_profile_boundary_fraction_of_length": 0.5,
   "boundary_match_tolerance_mm": 0.3,
   "fill_channel_tolerance": 0.02,
+  "insulation_beside_panel_min_direction_share": 0.2,
+  "insulation_beside_panel_note": "Белая подложка рядом с непрозрачной полосой считается утеплителем, только если её диагональная штриховка двух направлений: доля слабого направления в длине штрихов 45° не меньше порога. Измерено: у утеплителя 0,46–0,50, у кладки шахт из блоков (одно направление штриха и треугольные значки, рядом тёмный клин шахты) — 0,00.",
   "orientation": "rotation and reflection invariant; do not limit to vertical facade",
   "required_evidence": ["elongated filled rectangular symbol", "same fill as an already selected facade strip", "distributed adjacency to insulation hatch"],
   "exclusions": ["monolithic fill", "insulation hatch", "white masking polygons", "unrelated dark fills"],
   "physical_material_and_thickness": "not determined from the printed symbol",
   "change_from_v1": "Include 180 and 250 mm source inserts; retain shape, source-fill seed and insulation-contact requirements",
+  "change_from_v2": "An underlay beside a panel is insulation only with diagonals of both directions (insulation_beside_panel_min_direction_share)",
   "cross_project_validated": false
 }

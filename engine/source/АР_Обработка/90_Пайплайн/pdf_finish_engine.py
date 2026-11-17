@@ -11,6 +11,7 @@ from shapely.geometry import LineString,Point,Polygon,shape,mapping
 from shapely.affinity import scale as scale_shape
 from shapely.ops import unary_union,nearest_points
 from shapely.strtree import STRtree
+from shapely import get_parts
 
 TEMPLATE_DIR=Path(__file__).resolve().parent/'templates'
 STACK=json.loads((TEMPLATE_DIR/'c112-layer-stack-v1.json').read_text(encoding='utf-8'))
@@ -139,46 +140,95 @@ class PDFContext:
         return evidence
 
 
+def covered_length(intervals,lo,hi):
+    """Length of [lo, hi] covered by the union of the intervals."""
+    parts=[(max(a,lo),min(b,hi))for a,b in intervals if min(b,hi)>max(a,lo)]
+    return unary_union([LineString([(a,0),(b,0)])for a,b in parts]).length if parts else 0.0
+
+
+def stack_spans(interfaces,start,end):
+    """Spans of a 50 mm core (positions along it, mm) to test as a C112 stack.
+
+    The whole core when each of the six interfaces covers it (minimum_interface_coverage). Otherwise a door or another
+    opening cuts the boards: the runs where all six interfaces are drawn at once, gaps up to segment_gap_mm closed (path
+    fragmentation, a crossing line), each at least minimum_length_mm long. A run is then tested like a whole core, with
+    the same gaps closed in its interface coverage (detect_stacks)."""
+    if all(covered_length(rows,start,end)>=STACK['minimum_interface_coverage']*(end-start)for rows in interfaces):return [(start,end)]
+    common=None
+    for rows in interfaces:
+        line=unary_union([LineString([(max(a,start),0),(min(b,end),0)])for a,b in rows if min(b,end)>max(a,start)])
+        common=line if common is None else common.intersection(line)
+        if common.is_empty:return []
+    gap=STACK['segment_gap_mm']/2;runs=[]
+    merged=common.buffer(gap,cap_style='square')
+    for part in getattr(merged,'geoms',[merged]):
+        if part.is_empty:continue
+        lo,hi=max(part.bounds[0]+gap,start),min(part.bounds[2]-gap,end)
+        if hi-lo>=STACK['minimum_length_mm']:runs.append((lo,hi))
+    return sorted(runs)
+
+
 def detect_stacks(white_fills,hatch_index,context,scale):
     assemblies=[];used=set()
     for fill in white_fills:
-        poly=scale_shape(shape(fill['geometry']),xfact=scale,yfact=scale,origin=(0,0))
-        if poly.geom_type!='Polygon' or poly.area<=0:continue
-        rectangle=poly.minimum_rotated_rectangle
-        if poly.area/rectangle.area<.98:continue
-        corners=list(rectangle.exterior.coords);edges=[(np.array(a),np.array(b),math.dist(a,b))for a,b in zip(corners,corners[1:])]
-        long=max(edges,key=lambda e:e[2]);width=min(e[2]for e in edges)
-        if abs(width-STACK['core_width_mm'])>STACK['width_tolerance_mm']or long[2]<STACK['minimum_length_mm']:continue
-        u=(long[1]-long[0])/long[2]
-        if u[0]<-1e-8 or(abs(u[0])<1e-8 and u[1]<0):u=-u
-        n=np.array([-u[1],u[0]]);pts=np.array(poly.exterior.coords);along=pts@u;across=pts@n
-        start,end=float(min(along)),float(max(along));low,high=float(min(across)),float(max(across))
-        expected=[low-25,low-12.5,low,high,high+12.5,high+25]
-        near=context.near(frame_polygon(u,n,start-2,end+2,expected[0]-2,expected[-1]+2));interfaces=[]
-        for value in expected:
-            supports=[]
-            for row,line in near:
-                projected=[float(row[k]@n)for k in('a','b')]
-                if abs(float(row['direction']@n))>.001 or max(abs(v-value)for v in projected)>.5:continue
-                a,b=sorted(float(row[k]@u)for k in('a','b'));a,b=max(a,start),min(b,end)
-                if b>a:supports.append({'key':row['key'],'interval':(a,b),'value':sum(projected)/2})
-            coverage=unary_union([LineString([(s['interval'][0],0),(s['interval'][1],0)])for s in supports]).length/max(end-start,1e-8)
-            if coverage<STACK['minimum_interface_coverage']:break
-            interfaces.append({'position_mm':float(np.median([s['value']for s in supports])),
-                               'coverage':coverage,'source_parts':[list(s['key'])for s in supports]})
-        if len(interfaces)!=6:continue
-        observed=[b['position_mm']-a['position_mm']for a,b in zip(interfaces,interfaces[1:])]
-        if any(abs(a-b)>STACK['width_tolerance_mm']for a,b in zip(observed,[12.5,12.5,50,12.5,12.5])):continue
-        hatch=hatch_index.clips(shape(fill['geometry']),1/scale)
-        if len(hatch)<2:continue
-        bands=[]
-        for index,(left,right)in enumerate(zip(interfaces,interfaces[1:])):
-            bands.append({'role':'frame_zone'if index==2 else'board','geometry':pdf_geometry(frame_polygon(u,n,start,end,left['position_mm'],right['position_mm']),scale),
-                          'width_mm':observed[index],'source_interfaces':interfaces[index:index+2]})
-        source_parts={tuple(k)for interface in interfaces for k in interface['source_parts']};used.update(source_parts)
-        assemblies.append({'id':f'PDF_STACK_{len(assemblies)+1:03}','template_id':STACK['id'],'source_fill':fill['source_path'],
-                           'interfaces':interfaces,'bands':bands,'length_mm':end-start,'hatch_lines':hatch,
-                           'infill_material':None,'core_role':'frame zone','quantity_release_allowed':False})
+        # One source path may hold several cores (subpaths of one fill on both sides of a door): each part is tested as a
+        # core. The fill is a C112 fill only when every part of it is one; otherwise it stays what it was (masonry tests).
+        parts=get_parts(shape(fill['geometry']));found=[];keys=set();cores=set()
+        for part_index,source in enumerate(parts):
+            poly=scale_shape(source,xfact=scale,yfact=scale,origin=(0,0))
+            if poly.geom_type!='Polygon' or poly.area<=0:continue
+            rectangle=poly.minimum_rotated_rectangle
+            if poly.area/rectangle.area<.98:continue
+            corners=list(rectangle.exterior.coords);edges=[(np.array(a),np.array(b),math.dist(a,b))for a,b in zip(corners,corners[1:])]
+            long=max(edges,key=lambda e:e[2]);width=min(e[2]for e in edges)
+            if abs(width-STACK['core_width_mm'])>STACK['width_tolerance_mm']or long[2]<STACK['minimum_length_mm']:continue
+            u=(long[1]-long[0])/long[2]
+            if u[0]<-1e-8 or(abs(u[0])<1e-8 and u[1]<0):u=-u
+            n=np.array([-u[1],u[0]]);pts=np.array(poly.exterior.coords);along=pts@u;across=pts@n
+            start,end=float(min(along)),float(max(along));low,high=float(min(across)),float(max(across))
+            expected=[low-25,low-12.5,low,high,high+12.5,high+25]
+            near=context.near(frame_polygon(u,n,start-2,end+2,expected[0]-2,expected[-1]+2));supports=[]
+            for value in expected:
+                rows=[]
+                for row,line in near:
+                    projected=[float(row[k]@n)for k in('a','b')]
+                    if abs(float(row['direction']@n))>.001 or max(abs(v-value)for v in projected)>.5:continue
+                    a,b=sorted(float(row[k]@u)for k in('a','b'));a,b=max(a,start),min(b,end)
+                    if b>a:rows.append({'key':row['key'],'interval':(a,b),'value':sum(projected)/2})
+                supports.append(rows)
+            part_found=[];part_keys=set();spanned=0.0
+            for lo,hi in stack_spans([[s['interval']for s in rows]for rows in supports],start,end):
+                interfaces=[];whole=(lo,hi)==(start,end);close=0 if whole else STACK['segment_gap_mm']/2
+                for rows in supports:
+                    inside=[s for s in rows if s['interval'][1]>lo and s['interval'][0]<hi]
+                    # A run of a split core closes the same small gaps that did not split it (stack_spans).
+                    coverage=covered_length([(s['interval'][0]-close,s['interval'][1]+close)for s in inside],lo,hi)/max(hi-lo,1e-8)
+                    if coverage<STACK['minimum_interface_coverage']:break
+                    interfaces.append({'position_mm':float(np.median([s['value']for s in inside])),
+                                       'coverage':coverage,'source_parts':[list(s['key'])for s in inside]})
+                if len(interfaces)!=6:continue
+                observed=[b['position_mm']-a['position_mm']for a,b in zip(interfaces,interfaces[1:])]
+                if any(abs(a-b)>STACK['width_tolerance_mm']for a,b in zip(observed,[12.5,12.5,50,12.5,12.5])):continue
+                core=source if whole else source.intersection(shape(pdf_geometry(frame_polygon(u,n,lo,hi,low-1,high+1),scale)))
+                hatch=hatch_index.clips(core,1/scale)
+                if len(hatch)<2:continue
+                bands=[]
+                for index,(left,right)in enumerate(zip(interfaces,interfaces[1:])):
+                    bands.append({'role':'frame_zone'if index==2 else'board','geometry':pdf_geometry(frame_polygon(u,n,lo,hi,left['position_mm'],right['position_mm']),scale),
+                                  'width_mm':observed[index],'source_interfaces':interfaces[index:index+2]})
+                part_keys.update(tuple(k)for interface in interfaces for k in interface['source_parts']);spanned+=hi-lo
+                part_found.append({'template_id':STACK['id'],'source_fill':fill['source_path'],
+                                   'interfaces':interfaces,'bands':bands,'length_mm':hi-lo,'hatch_lines':hatch,
+                                   'infill_material':None,'core_role':'frame zone','quantity_release_allowed':False,
+                                   **({}if whole else{'core_span_mm':[lo-start,hi-start],'core_length_mm':end-start}),
+                                   **({'source_fill_part':part_index}if len(parts)>1 else{})})
+            # The runs must cover the core but for openings and corners: a core with C112 on a small part of it is
+            # something else on the rest, and the whole fill keeps its former classification.
+            if part_found and spanned>=STACK['min_core_coverage']*(end-start):
+                found+=part_found;keys|=part_keys;cores.add(part_index)
+        if len(cores)<len(parts):continue
+        used.update(keys)
+        for stack in found:assemblies.append({'id':f'PDF_STACK_{len(assemblies)+1:03}',**stack})
     return assemblies,used
 
 

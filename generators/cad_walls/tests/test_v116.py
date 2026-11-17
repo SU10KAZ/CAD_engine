@@ -181,16 +181,18 @@ def test_nominal_only_from_sheet_legend(tmp_path: Path) -> None:
     by_t = {round(_f(c["thickness_measured_mm"])): c for c in _cons(out)}
     assert by_t[76]["thickness_nominal_mm"] == 80
     assert by_t[69]["thickness_nominal_mm"] == 80
-    assert (by_t[250]["thickness_nominal_mm"], by_t[250]["thickness_status"]) == (None, "check")
+    # v1.17: стена 250 x 3000 вне легенды — номинал по измерению, с предупреждением
+    assert (by_t[250]["thickness_nominal_mm"], by_t[250]["thickness_status"]) == (250, "matched")
     found = _warnings(out, "thickness_not_in_legend")
     assert len(found) == 1 and "кладка 250 мм: 1 шт." in found[0] and "80, 200 мм" in found[0]
+    assert "номинал принят по измерению" in found[0]
 
 
 def test_off_legend_scrap_is_not_reported(tmp_path: Path) -> None:
-    """Обрезок вне легенды мельче 0,25 м² — только статус check, без предупреждения."""
+    """Обрезок вне легенды (короче трёх толщин, мельче 0,25 м²) — check без предупреждения."""
     doc, msp = synth.new_doc()
     synth.add_rect(msp, synth.MASONRY, 0, 0, 3000, 80)
-    synth.add_rect(msp, synth.MASONRY, 0, 2000, 900, 2250)  # 250 мм, 0,225 м²
+    synth.add_rect(msp, synth.MASONRY, 0, 2000, 600, 2250)  # 250 x 600 мм, 0,15 м²
     out = _build(tmp_path, doc, pdf=make_page(tmp_path / "legend.pdf", LEGEND_80_200))
     by_t = {round(_f(c["thickness_measured_mm"])): c for c in _cons(out)}
     assert by_t[250]["thickness_status"] == "check"

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 
 import ezdxf.bbox
@@ -33,6 +34,13 @@ WINDOW_APPID = "AR_PLAN_PASS"
 WINDOW_ROLE = "window_bay"
 WINDOW_BAY_ID_PREFIX = "bay_id="
 WINDOW_LENGTH_PREFIX = "length_mm="
+# Блок двери движка (INSERT на слое дверей): части блока помечены XDATA AR_PLAN_PASS с ролью.
+# Контур проёма — замкнутая LWPOLYLINE «ширина проёма x глубина» между откосами; когда движок
+# нашёл проём не целиком — отдельные грани откосов (незамкнутые LWPOLYLINE).
+DOOR_ROLE_VOID = "opening_void_boundary_not_material"
+DOOR_ROLE_JAMB = "opening_jamb_face_partial_geometry"
+
+Seg = tuple[tuple[float, float], tuple[float, float]]
 
 
 @dataclass(frozen=True)
@@ -44,6 +52,10 @@ class Door:
     center: tuple[float, float]
     width: float
     height: float
+    # контур проёма из блока двери движка (между откосами, глубина — стена или коробка); нет — None
+    void: Polygon | None = None
+    # грани откосов из блока двери, когда контура проёма нет (движок нашёл не оба откоса)
+    jambs: tuple[Seg, ...] = ()
 
     @property
     def max_side(self) -> float:
@@ -121,18 +133,41 @@ def _hatch_geometry(hatch: Hatch, arc_tol: float) -> BaseGeometry:
     return even_odd(rings)
 
 
+def _door_frame(entity: Insert) -> tuple[Polygon | None, tuple[Seg, ...]]:
+    """Контур проёма и грани откосов из частей блока двери (роль — в XDATA части)."""
+    void: Polygon | None = None
+    jambs: list[Seg] = []
+    for part in entity.virtual_entities():
+        if not isinstance(part, LWPolyline) or not part.has_xdata(WINDOW_APPID):
+            continue
+        roles = {
+            str(t.value)
+            for t in part.get_xdata(WINDOW_APPID)
+            if t.code == 1000 and isinstance(t.value, str)
+        }
+        pts = [(float(x), float(y)) for x, y in part.get_points("xy")]
+        if DOOR_ROLE_VOID in roles and void is None:
+            void = _ring(pts)
+        elif DOOR_ROLE_JAMB in roles:
+            jambs.extend((a, b) for a, b in pairwise(pts) if a != b)
+    return void, tuple(jambs)
+
+
 def _door(entity: Insert) -> Door | None:
     box = ezdxf.bbox.extents([entity])
     if not box.has_data:
         return None
     ext = box.extmax - box.extmin
     mid = (box.extmin + box.extmax) / 2
+    void, jambs = _door_frame(entity)
     return Door(
         block_name=str(entity.dxf.name),
         handle=str(entity.dxf.handle),
         center=(float(mid.x), float(mid.y)),
         width=float(ext.x),
         height=float(ext.y),
+        void=void,
+        jambs=jambs,
     )
 
 

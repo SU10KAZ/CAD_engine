@@ -1,10 +1,27 @@
 import sys,math,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from shapely.geometry import Point,box,shape
-from hatched_face_strips import detect,is_thick_enough,RULES
+from shapely.geometry import Point,Polygon,box,shape,mapping
+from shapely.affinity import scale as scale_geometry
+from hatched_face_strips import detect as detect_on_sheet,is_thick_enough,sheet_uses_grey_hatch,hatch_step,beside_insulation,RULES
 
 BLACK=(0,0,0)
+SHEET_MM_PER_PT=70.56  # 1:200
+
+
+def detect(rows,scale,excluded,*args,**kwargs):
+    """detect() for fixtures drawn in units of `scale` mm, printed on a 1:200 sheet (70.56 mm per point).
+
+    The step of a hatch is judged on paper, so a fixture must be a real sheet; geometry comes back in fixture units."""
+    f=scale/SHEET_MM_PER_PT
+    rows=[{**r,'points':[(x*f,y*f)for x,y in r['points']]}for r in rows]
+    if excluded is not None and not excluded.is_empty:excluded=scale_geometry(excluded,f,f,origin=(0,0))
+    result,variant=detect_on_sheet(rows,SHEET_MM_PER_PT,excluded,*args,**kwargs)
+    back=lambda g:mapping(scale_geometry(shape(g),1/f,1/f,origin=(0,0)))
+    for row in result:
+        row['geometry']=back(row['geometry'])
+        for line in row.get('hatch_lines',[]):line['points']=[(x/f,y/f)for x,y in line['points']]
+    return result,variant
 
 
 def stroke(points,sid,color=BLACK,dashes=None):
@@ -61,7 +78,7 @@ def hatch_ending_at(angle,width,ends):
     return rows
 
 
-def crossed_wall(angle,width=250,gap=250,cross_len=1500,break_at=1400,length=3000,ends=(700,1100)):
+def crossed_wall(angle,width=250,gap=250,cross_len=1500,break_at=1400,length=3000,ends=(1050,1200,1350)):
     """A wall whose far face is broken by a crossing wall (T junction): two long faces through the ends of the gap."""
     u,n,at,_=frame(angle,width,length)
     rows=[stroke([at(0,0),at(length,0)],1),stroke([at(0,width),at(break_at,width)],2),stroke([at(break_at+gap,width),at(length,width)],3)]
@@ -70,7 +87,7 @@ def crossed_wall(angle,width=250,gap=250,cross_len=1500,break_at=1400,length=300
     return rows+hatch_ending_at(angle,width,ends),at
 
 
-def corner_wall(angle,width=250,near=1500,cross_len=1500,ends=(700,1100),cross_width=250):
+def corner_wall(angle,width=250,near=1500,cross_len=1500,ends=(1050,1200,1350),cross_width=250):
     """A wall whose near face stops at a crossing wall (L corner) while its far face runs on to the crossing wall's far face."""
     u,n,at,_=frame(angle,width,1)
     rows=[stroke([at(0,0),at(near,0)],1),stroke([at(0,width),at(near+width,width)],2)]
@@ -252,7 +269,7 @@ class HatchedFaceStripsTests(unittest.TestCase):
             found=self.covers(rows,centre);self.assertTrue(found,angle)
             for row in found:
                 self.assertTrue(row['junction_fill']);self.assertEqual(row['added_area_cap_mm2'],RULES['junction_max_added_area_mm2'])
-                self.assertEqual(row['hatch_strokes'],2);self.assertAlmostEqual(row['measured_short_side_mm'],250,delta=.5)
+                self.assertEqual(row['hatch_strokes'],3);self.assertAlmostEqual(row['measured_short_side_mm'],250,delta=.5)
                 self.assertFalse(row['quantity_release_allowed'])
             # Without the crossing wall the gap is only a gap: no strip reaches over it.
             self.assertEqual(self.covers(crossed_wall(angle,cross_len=0)[0],centre),[],angle)
@@ -281,6 +298,105 @@ class HatchedFaceStripsTests(unittest.TestCase):
         self.assertEqual(self.covers(crossed_wall(18,ends=(700,700))[0],at(1525,125)),[])
         # Two strokes ending 60 mm short of the faces are still inside the junction touch (60 mm), but not 80 mm.
         self.assertEqual(RULES['face_touch_tolerance_junction_mm'],60)
+        # Two strokes are enough at a junction only while they are neighbours of a masonry hatch, not 400 mm apart.
+        self.assertTrue(self.covers(crossed_wall(153,ends=(700,1100))[0],crossed_wall(153)[1](1525,125)))
+        self.assertEqual(self.covers(crossed_wall(18,ends=(700,1100))[0],crossed_wall(18)[1](1525,125)),[])
+
+    def test_hatch_step_is_measured_across_the_strokes_not_along_the_wall(self):
+        self.assertEqual(RULES['max_hatch_step_pt'],2.3)
+        # (Fixtures in building mm on a 1:200 sheet: 2.3 pt are 162 mm.) A wall almost parallel to its hatch (153 against 135 degrees): the strokes are 485 mm apart along the wall and
+        # only 150 mm apart across the strokes. This is the dense hatch of masonry.
+        tilted=strokes_between(153,250,6000,[600+485*i for i in range(9)])
+        result=detect(tilted,1,box(0,0,0,0))[0];self.assertEqual(len(result),1)
+        self.assertAlmostEqual(result[0]['hatch_step_mm'],485*math.sin(math.radians(18)),delta=1)
+        self.assertGreater(result[0]['hatch_spacing_mm'],400)
+        # The same 485 mm along a wall that the hatch crosses at 45 degrees is a sparse hatch (343 mm across the strokes).
+        self.assertEqual(detect(strokes_between(0,250,6000,[600+485*i for i in range(9)]),1,box(0,0,0,0))[0],[])
+
+    def test_sparse_diagonal_hatch_between_two_faces_is_not_masonry(self):
+        # Kerbs and beams below the cut plane: a white band between two faces with strokes 242 or 484 mm apart.
+        for step in(242,484):
+            along=step/math.sin(math.radians(45))
+            rows=strokes_between(0,200,9000,[500+along*i for i in range(int(8000/along))])
+            result,variant=detect(rows,1,box(0,0,0,0));self.assertEqual(result,[],step)
+            self.assertGreaterEqual(variant['rejected_sparse_hatch_pairs'],1)
+        # The hatch of masonry (95 to 150 mm across the strokes at 1:200, 1.35-2.1 pt) between the same faces is a strip.
+        for step in(95,150):
+            along=step/math.sin(math.radians(45))
+            rows=strokes_between(0,200,9000,[500+along*i for i in range(int(8000/along))])
+            result=detect(rows,1,box(0,0,0,0))[0];self.assertEqual(len(result),1,step)
+            self.assertAlmostEqual(result[0]['hatch_step_mm'],step,delta=1)
+
+    def test_missing_strokes_do_not_make_a_dense_hatch_sparse(self):
+        along=150/math.sin(math.radians(45));positions=[500+along*i for i in range(30)]
+        thinned=[q for i,q in enumerate(positions)if i%5 not in(1,2)]
+        result=detect(strokes_between(0,200,9000,thinned),1,box(0,0,0,0))[0];self.assertEqual(len(result),1)
+        self.assertAlmostEqual(result[0]['hatch_step_mm'],150,delta=1)
+        # hatch_step itself: the lower quartile of the gaps, None for a single stroke.
+        lines=[shape({'type':'LineString','coordinates':r['points']})for r in strokes_between(0,200,9000,[500,712,924,1560])[2:]]
+        along_wall=lambda q:q[0]
+        self.assertAlmostEqual(hatch_step(lines,along_wall,(1,0),20),212*math.sin(math.radians(45)),delta=.5)
+        self.assertIsNone(hatch_step(lines[:1],along_wall,(1,0),20))
+
+    def test_strokes_of_both_directions_from_face_to_face_are_not_masonry(self):
+        self.assertEqual(RULES['max_minor_direction_share'],.25)
+        def wall(first,second,width=100,length=3000):
+            # 45-degree strokes from face to face: `first` positions run one way, `second` the other way.
+            rows=frame(0,width,length)[3]
+            rows+=[stroke([(q,0),(q+width,width)],10+i)for i,q in enumerate(first)]
+            rows+=[stroke([(q+width,0),(q,width)],500+i)for i,q in enumerate(second)]
+            return rows
+        positions=list(range(300,2600,100))
+        # A zigzag (strokes meet at the faces) and a cross hatch (strokes cross inside): a shaft lining, insulation.
+        zigzag=wall(positions[::2],positions[::2]);cross=wall(positions,positions)
+        for rows in(zigzag,cross):
+            result,variant=detect(rows,1,box(0,0,0,0));self.assertEqual(result,[])
+            self.assertGreaterEqual(variant['rejected_two_direction_pairs'],1)
+        # One stray stroke of the other direction is tolerated and not counted as a hatch stroke.
+        result=detect(wall(positions,[1500]),1,box(0,0,0,0))[0];self.assertEqual(len(result),1)
+        self.assertEqual(result[0]['hatch_strokes'],len(positions))
+        # Three hatch strokes and two strokes of the other direction are no longer one-direction hatch.
+        self.assertEqual(len(detect(wall([300,450,600],[]),1,box(0,0,0,0))[0]),1)
+        self.assertEqual(detect(wall([300,450,600],[375,525]),1,box(0,0,0,0))[0],[])
+
+    def test_dot_strip_shorter_than_a_metre_is_marked_for_review_not_taken_as_masonry(self):
+        self.assertEqual(RULES['dot_strip_min_length_mm'],1000)
+        # A window block in the facade line (600 x 250 mm with a hundred small marks of the frame) and a pier of blocks
+        # 950 mm long look the same: the strip is found and carries the reason for review; a metre and more is masonry.
+        for length in(600,950):
+            rows=detect(marks_between(0,250,length,100),1,box(0,0,0,0))[0]
+            self.assertEqual(len(rows),1,length);self.assertEqual(rows[0]['review_reason'],'dot_strip_shorter_than_min_length')
+        rows=detect(marks_between(0,250,1100,100),1,box(0,0,0,0))[0];self.assertEqual(len(rows),1);self.assertNotIn('review_reason',rows[0])
+
+    def test_hatch_step_is_judged_on_paper_at_any_scale(self):
+        # The same drawing at 1:100, 1:200, 1:300 and 1:400: a step of 0.75 mm on paper (2.13 pt) across the strokes is
+        # the masonry hatch everywhere (75-300 mm of the building), a step of 1.2 mm on paper (3.4 pt) is sparse everywhere.
+        for paper_mm,found in((.75,1),(1.2,0)):
+            for denominator in(100,200,300,400):
+                k=denominator*25.4/72;step=paper_mm*72/25.4
+                rows=[{**r,'points':[(x/k,y/k)for x,y in r['points']]}for r in strokes_between(0,250,6000,[600+step*k/math.sin(math.radians(45))*i for i in range(int(4800/(step*k)))])]
+                result,variant=detect_on_sheet(rows,k,box(0,0,0,0))
+                self.assertEqual(len(result),found,(paper_mm,denominator))
+                if found:self.assertAlmostEqual(result[0]['hatch_step_pt'],step,delta=.02)
+                else:self.assertGreaterEqual(variant['rejected_sparse_hatch_pairs'],1)
+
+    def test_dot_strip_beside_insulation_is_a_facade_element_not_a_wall(self):
+        self.assertEqual(RULES['dot_strip_insulation_clearance_mm'],100)
+        dots=detect(marks_between(0,250,1400,300),1,box(0,0,0,0))[0][0];strokes=detect(tilted_wall(0),1,box(0,0,0,0))[0][0]
+        self.assertIn('dot_marks',dots)
+        touching=box(0,250,1400,400);near=box(0,330,1400,480);far=box(0,9000,1400,9150)
+        self.assertTrue(beside_insulation(dots,touching,1));self.assertTrue(beside_insulation(dots,near,1))
+        # A block wall inside the plan, metres away from any insulation, and a sheet without insulation.
+        self.assertFalse(beside_insulation(dots,far,1));self.assertFalse(beside_insulation(dots,Polygon(),1));self.assertFalse(beside_insulation(dots,None,1))
+        # The rule is for the dot proof only, and it is metric (at 2 mm per point 60 pt are 120 mm).
+        self.assertFalse(beside_insulation(strokes,box(0,250,3000,400),1))
+        self.assertFalse(beside_insulation(dots,box(0,310,1400,400),2));self.assertTrue(beside_insulation(dots,box(0,290,1400,400),2))
+
+    def test_sheet_with_grey_masonry_hatch_does_not_use_the_branch(self):
+        self.assertEqual(RULES['grey_hatch_sheet_min_length_mm'],20000)
+        self.assertFalse(sheet_uses_grey_hatch(0));self.assertFalse(sheet_uses_grey_hatch(19999))
+        self.assertTrue(sheet_uses_grey_hatch(20000));self.assertTrue(sheet_uses_grey_hatch(444e3))
+        self.assertTrue(sheet_uses_grey_hatch(500,{**RULES,'grey_hatch_sheet_min_length_mm':100}))
 
 
 if __name__=='__main__':unittest.main()

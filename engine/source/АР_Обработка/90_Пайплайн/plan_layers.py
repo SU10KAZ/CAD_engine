@@ -11,6 +11,8 @@ from shapely.geometry import Polygon,LineString,Point,box,mapping,shape
 from shapely.ops import unary_union,polygonize
 from shapely.strtree import STRtree
 from shapely import get_parts
+from shapely.errors import GEOSException
+from shapely.prepared import prep
 from facade_cladding import match_panels,TEMPLATE
 from area_geometry import area_part
 
@@ -163,6 +165,227 @@ def balanced_cross_hatch(lines,scale):
     return crossings>=3
 
 
+def diagonal_direction_share(lines,scale):
+    """Share of the weaker 45-degree direction in the length of diagonal hatch segments (0 .. 0.5), None without diagonals.
+
+    Insulation is cross hatched: both directions carry the same length. Block masonry (a shaft wall beside the dark
+    wedge of the shaft) has one hatch direction plus small triangle marks, so its weaker direction is close to zero."""
+    lengths=[0.0,0.0]
+    for item in lines:
+        points=item['points']if isinstance(item,dict)else item
+        for a,b in zip(points,points[1:]):
+            dx,dy=b[0]-a[0],b[1]-a[1];length=math.hypot(dx,dy)*scale
+            if length>=30 and min(abs(dx),abs(dy))>0 and .8<abs(dx/dy)<1.25:lengths[int(dx*dy>0)]+=length
+    return min(lengths)/sum(lengths)if sum(lengths)else None
+
+
+def diagonal_length_fraction(lines,scale):
+    """Share of the hatch length (segments, any length) that lies in 45-degree diagonals of at least 30 mm, or None
+    without hatch. A masonry hatch is mostly diagonals (dots and triangles add a little); a stone or tile pattern is not."""
+    total=diagonal=0.0
+    for item in lines:
+        points=item['points']if isinstance(item,dict)else item
+        for a,b in zip(points,points[1:]):
+            dx,dy=b[0]-a[0],b[1]-a[1];length=math.hypot(dx,dy)*scale;total+=length
+            if length>=30 and min(abs(dx),abs(dy))>0 and .8<abs(dx/dy)<1.25:diagonal+=length
+    return diagonal/total if total else None
+
+
+def buffered_strokes(strokes,radius):
+    """Union of the buffers of the strokes. A set that GEOS cannot buffer at once is halved, down to single strokes;
+    a single stroke that cannot be buffered covers nothing."""
+    try:return unary_union(strokes).buffer(radius)
+    except GEOSException:
+        if len(strokes)<=1:return Polygon()
+        half=len(strokes)//2
+        return unary_union([buffered_strokes(strokes[:half],radius),buffered_strokes(strokes[half:],radius)])
+
+
+def sampled_uncovered_area(region,strokes,radius):
+    """(sample points, a lower bound of the uncovered area) for the region farther than `radius` from every stroke.
+
+    Grid of step `radius`; a point counts when the disc of radius radius/2 around it lies in the region and the point is
+    farther than 1.5 radius from every stroke: then the whole disc is uncovered. The discs of a grid of this step do not
+    overlap, so the count times the disc area is never above the exact uncovered area. Vectorised, cheap on a whole floor."""
+    import numpy as np
+    import shapely
+    half=radius/2
+    if region.is_empty or not strokes:return 0,0.0
+    inner=region.buffer(-half)
+    if inner.is_empty:return 0,0.0
+    x0,y0,x1,y1=inner.bounds
+    xs,ys=np.meshgrid(np.arange(x0+half,x1,radius),np.arange(y0+half,y1,radius))
+    xs,ys=xs.ravel(),ys.ravel();keep=shapely.contains_xy(inner,xs,ys);xs,ys=xs[keep],ys[keep]
+    if not len(xs):return 0,0.0
+    points=shapely.points(xs,ys)
+    near=set(int(i)for i in STRtree(strokes).query(points,predicate='dwithin',distance=radius+half)[0])
+    missing=len(points)-len(near)
+    return missing,missing*math.pi*half*half
+
+
+def uncovered_area(region,strokes,radius,limit,chunk=1500):
+    """Area of the region farther than `radius` from every stroke; stops early once it is not above `limit`.
+
+    The same value as region.difference(unary_union(strokes).buffer(radius)).area, taken in spatial chunks: one buffer
+    of tens of thousands of strokes (a large underlay with every black stroke inside it) ends in std::bad_alloc.
+    With more than 1500 strokes, a lower bound from a grid sample comes first (sampled_uncovered_area): when it is
+    already above `limit` (a whole floor under one white mask), it is returned at once - the exact area is larger still
+    and would only cost time (tens of minutes on an underground sheet)."""
+    if len(strokes)>1500:
+        _,bound=sampled_uncovered_area(region,strokes,radius)
+        if bound>limit:return bound
+    rest=region
+    ordered=sorted(strokes,key=lambda line:(round(line.bounds[0]/(4*radius)),line.bounds[1]))
+    for start in range(0,len(ordered),chunk):
+        rest=rest.difference(buffered_strokes(ordered[start:start+chunk],radius))
+        if rest.area<=limit:break
+    return rest.area
+
+
+def restore_split_columns(concrete,masonry,wall_index,scale,rule,concrete_index=None):
+    """Columns whose monolith fill is cut by a wall drawn over them: the column gets its whole outline back.
+
+    The grey fill of such a column is one source object of two rectangles (or a U shape) inside the thick closed outline
+    of the whole column, or only a part of the column (the other part under the masonry underlay of the wall), and the
+    rest of the outline is a masonry underlay. The outline of the column is the rotated rectangle of the fill together
+    with the concrete hatch strokes that cross the fill (`concrete_index`): the hatch of a column runs over the whole
+    column, under the wall too. The monolith row takes that rectangle and the masonry loses it. Conditions
+    (`split_columns` extras): a small fill that leaves part of its rectangle empty, the rest of the rectangle lies in
+    masonry, the rectangle is outlined by wall strokes. Returns the evidence rows; the lists `concrete` and `masonry` are
+    changed in place (a restored column is a new dict, the source fill row is not changed). That the column is whole and the wall only abuts it is a reading of the drawing, so every restored column
+    is recorded for review."""
+    if not rule or not concrete or not masonry:return []
+    shapes=[shape(row['geometry'])for row in masonry];tree=STRtree(shapes);restored=[];cut={}
+    for position,row in enumerate(concrete):
+        fill=shape(row['geometry'])
+        if fill.area*scale*scale>rule['max_side_mm']**2:continue
+        hatch=[]
+        if concrete_index is not None:
+            hatch=[concrete_index.shapes[int(i)]for i in concrete_index.tree.query(fill)if concrete_index.shapes[int(i)].intersects(fill)]
+        rectangle=unary_union([fill,*hatch]).minimum_rotated_rectangle if hatch else fill.minimum_rotated_rectangle
+        if rectangle.geom_type!='Polygon'or rectangle.area<=0:continue
+        corners=list(rectangle.exterior.coords);sides=sorted(math.dist(a,b)*scale for a,b in zip(corners,corners[1:3]))
+        if sides[0]<rule['min_side_mm']or sides[1]>rule['max_side_mm']or fill.area/rectangle.area>rule['max_fill_ratio']:continue
+        rest=rectangle.difference(fill);near=[int(i)for i in tree.query(rectangle)if shapes[int(i)].intersects(rectangle)]
+        if rest.is_empty or not near:continue
+        share=rest.intersection(unary_union([shapes[i]for i in near])).area/rest.area
+        support=min(1,wall_index.support(rectangle.boundary,.004)/rectangle.length)
+        if share<rule['min_masonry_share_of_rest']or support<rule['min_outline_support']:continue
+        restored.append({'source_path':row['source_path'],'sides_mm':[round(v,1)for v in sides],'fill_ratio':fill.area/rectangle.area,
+            'masonry_share_of_rest':share,'outline_support':support,'outline_from_concrete_hatch':not rectangle.equals(fill.minimum_rotated_rectangle),
+            'geometry':mapping(rectangle)})
+        # A new row: the dict of the source fill stays as drawn for the other consumers of `fills`.
+        concrete[position]={**row,'source_fill_geometry':row['geometry'],'geometry':mapping(rectangle),'column_outline_restored':True}
+        for i in near:cut.setdefault(i,[]).append(rectangle)
+    for i in sorted(cut,reverse=True):
+        left,_=area_part(shapes[i].difference(unary_union(cut[i])))
+        if left.is_empty or left.area*scale*scale<rule['min_masonry_left_mm2']:del masonry[i]
+        else:masonry[i]={**masonry[i],'geometry':mapping(left),'cut_by_restored_column':True}
+    return restored
+
+
+def monolith_from_concrete_hatch(concrete,claimed,concrete_index,contours,scale,rule,view=None):
+    """Monolith printed with its concrete hatch between thick contours, but without its grey fill (a curved wall whose
+    fill path is self-intersecting and prints as slices or not at all, a short wall whose fill is missing).
+
+    Only where concrete hatch strokes lie outside every monolith fill: around them the thick solid black contours
+    (`contours`, LineStrings) and the outlines of the monolith fills are noded into faces. A face is monolith when its
+    concrete hatch is as dense as inside the monolith fills of the sheet (at least min_density_ratio of their median)
+    and it has the size and width of a wall (not a stair flight, not a room). Only the part of the face not claimed
+    yet (`claimed`: monolith, masonry, insulation) is added, and only inside `view` (the frame of the view: the fills
+    are cut by it, the hatch strokes and contours are not, so a face beyond the frame must not be read as a fill that
+    the frame cut off). Returns the new monolith rows (`concrete_hatch_monolith` extras; no rule, no concrete hatch or too
+    few hatched fills to know the hatch of the sheet: none)."""
+    if not rule or concrete_index is None or not concrete or not contours:return []
+    densities=sorted(row['concrete_hatch_density']for row in concrete if row.get('concrete_hatch_density'))
+    if len(densities)<rule['min_reference_fills']:return []
+    reference=densities[len(densities)//2];union=unary_union([shape(row['geometry'])for row in concrete])
+    inside=prep(union)
+    free=[k for k,line in enumerate(concrete_index.shapes)if not inside.covers(line)and line.difference(union).length>.5*line.length]
+    if not free:return []
+    tree=STRtree(contours);rows=[]
+    for group in polygon_parts(unary_union([concrete_index.shapes[k].buffer(rule['cluster_radius_mm']/scale)for k in free])):
+        # Strokes beyond the frame only help to close a face; a group wholly beyond it is not looked at.
+        if view is not None and not group.intersects(view):continue
+        window=box(*group.bounds).buffer(rule['cluster_radius_mm']/scale)
+        local=[contours[int(i)]for i in tree.query(window)]
+        if not local:continue
+        for face in polygonize(unary_union(local+[union.boundary.intersection(window)])):
+            if not face.intersects(group):continue
+            area_mm2=face.area*scale*scale;width=2*face.area/max(face.length,1e-9)*scale
+            if not rule['min_area_mm2']<=area_mm2<=rule['max_area_mm2']or width>rule['max_effective_width_mm']:continue
+            strokes=[int(i)for i in concrete_index.tree.query(face)]
+            density=sum(concrete_index.shapes[i].intersection(face).length for i in strokes)*scale/area_mm2
+            if density<rule['min_density_ratio']*reference:continue
+            added,_=area_part(face.difference(claimed)if view is None else face.intersection(view).difference(claimed))
+            if added.is_empty or added.area*scale*scale<rule['min_area_mm2']:continue
+            sources=sorted({concrete_index.items[i]['source_path']for i in strokes if concrete_index.shapes[i].intersects(added)})
+            if not sources:continue
+            rows.append({'source_path':sources[0],'fill':None,'geometry':mapping(added),'concrete_hatch_density':density,
+                'geometry_source':'concrete_hatch_between_thick_contours_without_grey_fill','source_hatch_paths':sources,
+                'reference_concrete_hatch_density':reference,'effective_width_mm':width,'restored_from_concrete_hatch':True,
+                'material_confirmed':False,'quantity_release_allowed':False})
+            claimed=claimed.union(added)
+    return rows
+
+
+def reference_hatch_density(densities,rule):
+    """The masonry hatch density of this sheet (mm of hatch per mm2): the median over the underlays that pass the
+    profile acceptance, or None when there are fewer than rule['min_underlays'] of them (or no rule).
+
+    The hatch is printed at a constant step on paper, so its density in building millimetres depends on the sheet
+    scale (1:200 — median 0.0122, 1:300 — 0.0069 on the same project). Density rules compare with this value, not
+    with an absolute number."""
+    if not rule or len(densities)<rule['min_underlays']:return None
+    ordered=sorted(densities);middle=len(ordered)//2
+    return ordered[middle]if len(ordered)%2 else(ordered[middle-1]+ordered[middle])/2
+
+
+def sparse_hatch_applies(rows,reference,rule):
+    """(rule or None, record): the sparse-hatch rule is kept for a sheet only while the sparse underlays are an exception.
+
+    `rows` are (area_mm2, density, accepted by the profile acceptance) of the white underlays of the sheet. Many large
+    underlays well below the reference (by count or by area, above max_share of the accepted large ones) are a second
+    masonry hatch of the sheet (aerated blocks beside brick), not openings with a few strokes left: the rule is off."""
+    if not rule or reference is None:return None,None
+    large=[(a,d)for a,d,ok in rows if ok and a>=rule['min_area_mm2']]
+    sparse=[(a,d)for a,d,ok in rows if sparse_underlay(a,d,reference,rule)]
+    if not large or not sparse:return rule,None
+    count=len(sparse)/len(large);area=sum(a for a,_ in sparse)/sum(a for a,_ in large)
+    record={'sparse_underlays':len(sparse),'accepted_large_underlays':len(large),'count_share':count,'area_share':area}
+    if max(count,area)>rule['max_share']:return None,{**record,'applied':False,'reason':'sparse_hatch_is_a_second_masonry_hatch_of_the_sheet'}
+    return rule,{**record,'applied':True}
+
+
+def sparse_underlay(area_mm2,density,reference,rule):
+    """True for a large underlay whose hatch is much sparser than the masonry hatch of the sheet: not a wall.
+
+    `rule` is the `sparse_hatch` block of the profile's acceptance extras, or None (the rule is off); `reference` is
+    reference_hatch_density of the sheet, or None (the rule is off)."""
+    return bool(rule)and reference is not None and area_mm2>=rule['min_area_mm2']and density<rule['max_density_ratio']*reference
+
+
+def halftone_face_stroke(color,width,dashes):
+    """True for a solid grey (not black, not white) stroke as wide as a wall face: the pen of a half-tone underlay.
+
+    Walls printed with such faces are the reference image of another level; the thin-pen acceptance never takes them."""
+    return(color is not None and max(color)-min(color)<.02 and .05<color[0]<.95 and .27<=width<=1
+           and dashes in(None,'[] 0','[ ] 0'))
+
+
+def thin_face_candidate(area_mm2,effective_width,density,reference,lines,scale,acceptance,rule):
+    """True when thin solid black strokes may count as the boundary of this hatched underlay (`thin_faces` extras).
+
+    A wall whose faces are drawn with a thin pen: the hatch must be the full masonry hatch of the sheet (`reference`,
+    see reference_hatch_density; None turns the rule off) of one direction (a cross hatch is insulation) and the width
+    must be a wall's width (not a 50 mm layer, not a wide hatched field)."""
+    if not rule or reference is None or area_mm2<acceptance['min_area_mm2']or len(lines)<acceptance['min_hatch_lines']:return False
+    if not rule['min_effective_width_mm']<=effective_width<=rule['max_effective_width_mm']or density<rule['min_density_ratio']*reference:return False
+    share=diagonal_direction_share(lines,scale);fraction=diagonal_length_fraction(lines,scale)
+    return(share is not None and share<=rule['max_minor_direction_share']
+           and fraction is not None and fraction>=rule['min_diagonal_fraction'])
+
+
 def select_insulation(white_fills,opaque_candidates,hatch_index,scale):
     panels=[]
     for item in opaque_candidates:
@@ -185,7 +408,11 @@ def select_insulation(white_fills,opaque_candidates,hatch_index,scale):
         lines=hatch_index.clips(poly,3/scale)
         effective_width=2*poly.area/max(poly.length,1e-9)*scale
         balanced=35<=effective_width<=300 and balanced_cross_hatch(lines,scale)
-        if len(lines)>=4 and((near and cross_hatch(lines,scale))or balanced):
+        # Beside a panel the weak cross_hatch test is enough only while the diagonals are not of one direction:
+        # a one-direction hatch with triangle marks is block masonry (shaft walls), not insulation.
+        share=diagonal_direction_share(lines,scale)if near else None
+        beside_panel=near and cross_hatch(lines,scale)and(share is None or share>=TEMPLATE['insulation_beside_panel_min_direction_share'])
+        if len(lines)>=4 and(beside_panel or balanced):
             result.append({**item,'hatch_lines':lines,
                            'classification_evidence':'facade_cladding_adjacency_and_cross_hatch'if near else'balanced_cross_hatch_in_internal_wall_underlay'})
     return result
@@ -210,12 +437,13 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         view=context
     scale=view['calibration']['mm_per_pdf_point']
     if not math.isfinite(scale) or scale<=0:raise ValueError('A positive source-bound scale is required')
-    from material_profiles import select_profile,shaft_labels
+    from material_profiles import select_profile,shaft_labels,acceptance_extras
     words=page.get_text('words');profile,profile_evidence=select_profile(drawings,words,page,crop,scale)
+    extras=acceptance_extras(profile);thin_faces=extras.get('thin_faces');sparse_hatch=extras.get('sparse_hatch')
     def gray_in(color,values):return any(p.isgray(color,value)for value in values)
     hatch_grays=profile['masonry_hatch_gray'];concrete_hatch_grays=profile['concrete_hatch_gray'];alternate_grays=profile['alternate_boundary_gray']
     from pdf_graphics_state import fill_region as clipped_fill,clip_strokes
-    fills=[];errors=[];hatches=[];concrete_hatches=[];wall_strokes=[];black_strokes=[];alternate_boundary_strokes=[];winding_resolved=[];fill_clip_corrections=[];degenerate_geometry=[]
+    fills=[];errors=[];hatches=[];concrete_hatches=[];wall_strokes=[];thin_wall_strokes=[];halftone_strokes=[];black_strokes=[];alternate_boundary_strokes=[];winding_resolved=[];fill_clip_corrections=[];degenerate_geometry=[]
     geometry={}
     def paths(sid):
         if sid not in geometry:
@@ -248,7 +476,12 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             except ValueError as error:errors.append({'source_path':sid,'error':str(error)})
         if d['type']not in('s','fs'):continue
         color=d.get('color');width=d.get('width')or 0
-        if not gray_in(color,(0,*hatch_grays,*concrete_hatch_grays,*alternate_grays)):continue
+        if not gray_in(color,(0,*hatch_grays,*concrete_hatch_grays,*alternate_grays)):
+            # Half-tone wall faces are kept only to veto the thin-pen acceptance of a wall of another level.
+            if thin_faces and halftone_face_stroke(color,width,d.get('dashes')):
+                halftone_strokes+=[{'source_path':sid,'part':part['part'],'points':part['points']}
+                    for part in clip_strokes(page,sid,paths(sid),mm_scale=scale)if len(part['points'])>=2]
+            continue
         for part in clip_strokes(page,sid,paths(sid),mm_scale=scale):
             if len(part['points'])<2:continue
             item={'source_path':sid,'part':part['part'],'points':part['points'],'closed':part['closed'],'width_pdf_pt':width,
@@ -259,7 +492,11 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             elif p.isgray(color,0):
                 black_strokes.append(item)
                 if .27<=width<=1 and d.get('dashes')in(None,'[] 0','[ ] 0'):wall_strokes.append(item)
+                elif thin_faces and thin_faces['min_face_width_pt']<=width<.27 and d.get('dashes')in(None,'[] 0','[ ] 0'):thin_wall_strokes.append(item)
     hatch_index=StrokeIndex(hatches);wall_index=StrokeIndex(wall_strokes)
+    # Faces drawn with a thin pen support a wall boundary only under the extra conditions of thin_faces (see the masonry loop).
+    thin_wall_index=StrokeIndex(wall_strokes+thin_wall_strokes)if thin_wall_strokes else None
+    halftone_index=StrokeIndex(halftone_strokes)if halftone_strokes else None
     white=[item for item in fills if p.isgray(item['fill'],1)]
     concrete=[item for item in fills if gray_in(item['fill'],profile['monolith_fill_gray'])]
     shaft_items=[item for item in fills if gray_in(item['fill'],profile['shaft_fill_gray'])and not gray_in(item['fill'],profile['monolith_fill_gray'])]
@@ -267,6 +504,14 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     structural_ids={id(item)for item in concrete}|{id(item)for item in shaft_items}
     opaque=[item for item in fills if .05<max(item['fill'])<.65 and id(item)not in structural_ids]
     shafts=[{**item,'labels':shaft_labels(shape(item['geometry']).bounds,words,page,profile)}for item in shaft_items]
+    # Concrete hatch inside every monolith-coloured fill (mm of hatch per mm2): a fill of that colour without the hatch is
+    # not concrete of this level (an equipment base, a half-tone mark). Recorded only; the export decides what to do with it.
+    concrete_index=StrokeIndex(concrete_hatches)if concrete_hatches else None
+    concrete_hatch_length_mm=sum(line.length for line in concrete_index.shapes)*scale if concrete_index else 0.0
+    if concrete_index is not None:
+        for item in concrete:
+            region=shape(item['geometry']);area_mm2=region.area*scale*scale
+            item['concrete_hatch_density']=(sum(LineString(q['points']).length for q in concrete_index.clips(region))*scale/area_mm2)if area_mm2 else 0.0
     concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))
     print(f'full plan: {len(white)} white underlays; {len(concrete)} monolith fills; facade classification',flush=True)
     insulation=select_insulation(white,opaque,hatch_index,scale)
@@ -278,12 +523,21 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         known={q['source_path']for q in insulation}
         for q in black_insulation:
             if q['source_path']in known:continue
-            g,dropped=area_part(shape(q['geometry']).difference(concrete_union))
+            # One underlay that GEOS cannot evaluate is skipped and recorded; it must not fail the whole sheet.
+            try:g,dropped=area_part(shape(q['geometry']).difference(concrete_union))
+            except GEOSException as error:
+                degenerate_geometry.append({'stage':'black_insulation_region','source_path':q['source_path'],'dropped_parts':0,
+                    'kept_area_pdf_pt2':0.0,'action':'region_skipped_no_area','error':str(error),'strokes':len(q['hatch_lines'])});continue
             if dropped:degenerate_geometry.append({'stage':'black_insulation_region','source_path':q['source_path'],'dropped_parts':dropped,
                 'kept_area_pdf_pt2':g.area,'action':'zero_area_parts_dropped'if not g.is_empty else'region_skipped_no_area'})
-            ink=unary_union([LineString(r['points'])for r in q['hatch_lines']])
-            if g.is_empty or ink.length*scale/max(g.area*scale**2,1e-12)<.002:continue
-            if g.difference(ink.buffer(300/scale)).area>max(1/scale**2,g.area*.005):continue
+            strokes=[LineString(r['points'])for r in q['hatch_lines']]
+            # The ink length is the length of the union (overlapping strokes count once), as before.
+            try:
+                if g.is_empty or unary_union(strokes).length*scale/max(g.area*scale**2,1e-12)<.002:continue
+                if uncovered_area(g,strokes,300/scale,max(1/scale**2,g.area*.005))>max(1/scale**2,g.area*.005):continue
+            except GEOSException as error:
+                degenerate_geometry.append({'stage':'black_insulation_region','source_path':q['source_path'],'dropped_parts':0,
+                    'kept_area_pdf_pt2':g.area,'action':'region_skipped_no_area','error':str(error),'strokes':len(strokes)});continue
             insulation.append({**q,'geometry':mapping(g),'classification_evidence':'independent_black_diagonals_cross_in_interiors; native_white_insulation_candidate',
                 'template_id':'native-black-crossed-insulation-v1','material_confirmed':False,'quantity_release_allowed':False})
     insulation_union,_=area_part(unary_union([shape(item['geometry'])for item in insulation]))
@@ -318,11 +572,17 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     pdf_context=PDFContext(black_strokes,spans,scale)
     assemblies,stack_keys=detect_stacks(white,hatch_index,pdf_context,scale)
     stack_fill_ids={assembly['source_fill']for assembly in assemblies}
-    ins_ids={item['source_path']for item in insulation};masonry=[];white_rejected=[];acceptance=profile['masonry_acceptance']
+    # A C112 core is hatched like insulation; once its six board interfaces are found it is the core, not insulation.
+    # The core still cuts the underlays around it, as it did while it was insulation (masonry_cut).
+    masonry_cut=insulation_union
+    if any(item['source_path']in stack_fill_ids for item in insulation):
+        insulation=[item for item in insulation if item['source_path']not in stack_fill_ids]
+        insulation_union,_=area_part(unary_union([shape(item['geometry'])for item in insulation]))
+    ins_ids={item['source_path']for item in insulation};masonry=[];white_rejected=[];acceptance=profile['masonry_acceptance'];measured=[]
     for white_index,item in enumerate(white,1):
         if white_index%100==0:report_progress('Перегородки и штриховки',white_index,len(white))
         if item['source_path']in ins_ids or item['source_path']in stack_fill_ids:continue
-        original=shape(item['geometry']);region,dropped=area_part(original.difference(concrete_union).difference(insulation_union))
+        original=shape(item['geometry']);region,dropped=area_part(original.difference(concrete_union).difference(masonry_cut))
         if dropped:degenerate_geometry.append({'stage':'masonry_region','source_path':item['source_path'],'dropped_parts':dropped,
             'kept_area_pdf_pt2':region.area,'action':'zero_area_parts_dropped'if not region.is_empty else'region_skipped_no_area'})
         if region.is_empty:continue
@@ -336,8 +596,24 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         accepted=(area_mm2>=acceptance['min_area_mm2'] and effective_width>=acceptance['min_effective_width_mm']
                   and(acceptance['max_effective_width_mm']is None or effective_width<=acceptance['max_effective_width_mm'])and len(lines)>=acceptance['min_hatch_lines']
                   and density>=acceptance['min_hatch_density'] and boundary_fraction>=acceptance['min_boundary_fraction'])
-        fragment=None
-        if not accepted:
+        measured.append((item,original,region,area_mm2,effective_width,lines,density,boundary_fraction,accepted))
+    # The density rules of the extras compare with the masonry hatch of this very sheet (its step on paper is constant).
+    reference_density=reference_hatch_density([row[6]for row in measured if row[8]],extras.get('hatch_density_reference'))
+    sparse_hatch,sparse_record=sparse_hatch_applies([(row[3],row[6],row[8])for row in measured],reference_density,sparse_hatch)
+    for item,original,region,area_mm2,effective_width,lines,density,boundary_fraction,accepted in measured:
+        fragment=None;thin_support=None
+        # A large underlay with a hatch much sparser than the masonry hatch of the sheet is not a wall (an opening in a
+        # monolith wall with a few hatch strokes left under it): it goes to review, never to masonry.
+        sparse=sparse_underlay(area_mm2,density,reference_density,sparse_hatch)
+        if sparse:accepted=False
+        elif not accepted and thin_wall_index is not None and thin_face_candidate(area_mm2,effective_width,density,reference_density,lines,scale,acceptance,thin_faces):
+            # A wall outlined with a grey half-tone pen belongs to the reference image of another level: a thin black
+            # line that happens to run along one of its faces (a grid axis, the edge of a monolith) proves nothing.
+            halftone=0.0 if halftone_index is None else halftone_index.support(region.boundary,.004)/max(region.length,1e-9)
+            if halftone<thin_faces['max_halftone_boundary_fraction']:
+                thin_support=min(1,thin_wall_index.support(region.boundary,.004)/max(region.length,1e-9))
+                accepted=thin_support>=acceptance['min_boundary_fraction']
+        if not accepted and not sparse:
             from wall_fragments import supported_remainder
             external=region.boundary.difference(concrete_union.buffer(.2/scale))
             external_fraction=min(1,wall_index.support(external,.004)/external.length)if external.length else 0
@@ -345,7 +621,8 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             accepted=fragment is not None
         if not accepted:
             if lines:white_rejected.append({'source_path':item['source_path'],'area_mm2':area_mm2,'effective_width_mm':effective_width,
-                'hatch_parts':len(lines),'density':density,'boundary_fraction':boundary_fraction,'geometry':mapping(region)})
+                'hatch_parts':len(lines),'density':density,'boundary_fraction':boundary_fraction,'geometry':mapping(region),
+                **({'reason':'hatch_sparser_than_masonry_on_a_large_underlay'}if sparse else{})})
             continue
         short=None;nominal=None
         if region.geom_type=='Polygon':
@@ -359,6 +636,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
                         'nominal_width_mm':nominal,'measured_short_side_mm':short,'boundary_support_fraction':boundary_fraction,
                         'material':'masonry_or_partition_candidate; project material not independently confirmed'})
         if fragment:masonry[-1].update(fragment)
+        elif thin_support is not None and boundary_fraction<acceptance['min_boundary_fraction']:
+            masonry[-1].update(geometry_source='source_white_fill_supported_by_wall_hatch_and_thin_pen_boundary',
+                boundary_support_fraction_with_thin_faces=thin_support,template_id='thin-pen-wall-faces-v1')
     contour_variant={'status':'not_required'};source_cells_variant={'status':'not_required'};unhatched_variant={'status':'not_required'}
     if not masonry and not hatches:
         from black_hatched_underlays import detect as detect_black_underlays
@@ -406,11 +686,31 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         additional,contour_variant=detect_contour_walls(black_strokes,scale,excluded_material)
         masonry.extend(additional)
     # Tilted masonry printed as black parallel faces with black diagonal hatching has no white underlay of its
-    # shape, so the branches above never see it. Runs on every sheet and adds only what is not already claimed.
-    from hatched_face_strips import detect as detect_hatched_face_strips,is_thick_enough
-    face_strips,face_strip_variant=detect_hatched_face_strips(
-        [{**row,'color':drawings[row['source_path']].get('color'),'dashes':drawings[row['source_path']].get('dashes')}for row in black_strokes],
-        scale,excluded_material,stack_fill_ids)
+    # shape, so the branches above never see it. Adds only what is not already claimed. Not run on a sheet whose
+    # masonry is printed with the grey hatch of the profile: black strokes between two faces are another symbol there.
+    from hatched_face_strips import detect as detect_hatched_face_strips,is_thick_enough,sheet_uses_grey_hatch,beside_insulation
+    grey_hatch_length_mm=sum(line.length for line in hatch_index.shapes)*scale
+    if sheet_uses_grey_hatch(grey_hatch_length_mm):
+        face_strips,face_strip_variant=[],{'status':'not_run_sheet_masonry_is_grey_hatched','candidates':0}
+    else:
+        face_strips,face_strip_variant=detect_hatched_face_strips(
+            [{**row,'color':drawings[row['source_path']].get('color'),'dashes':drawings[row['source_path']].get('dashes')}for row in black_strokes],
+            scale,excluded_material,stack_fill_ids)
+    face_strip_variant['grey_hatch_length_mm']=grey_hatch_length_mm
+    # Dot strips beside insulation and short dot strips are not taken as masonry, and not dropped either: a window
+    # block and a pier or an outer wall of blocks look the same, so they go to review (the QA layer) with the reason.
+    review_strips=[]
+    for row in face_strips:
+        reason=row.get('review_reason')or('dot_strip_beside_insulation'if beside_insulation(row,insulation_union,scale)else None)
+        if reason:review_strips.append((row,reason))
+    if review_strips:
+        face_strips=[row for row in face_strips if not any(row is q for q,_ in review_strips)]
+        for row,reason in review_strips:
+            region=shape(row['geometry'])
+            white_rejected.append({'source_path':row['source_path'],'area_mm2':region.area*scale*scale,'effective_width_mm':row['measured_short_side_mm'],
+                'hatch_parts':len(row['hatch_lines']),'density':None,'boundary_fraction':row['boundary_support_fraction'],'geometry':row['geometry'],
+                'reason':reason,'template_id':row['template_id'],'dot_marks':row.get('dot_marks'),'strip_length_mm':row['strip_length_mm']})
+        face_strip_variant['dot_strips_to_review']={reason:sum(r==reason for _,r in review_strips)for reason in{r for _,r in review_strips}}
     claimed=unary_union([shape(row['geometry'])for row in masonry]);strips_added=0
     for row in face_strips:
         missing=shape(row['geometry']).difference(claimed)
@@ -422,6 +722,16 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             masonry.append({**row,'geometry':mapping(missing),'retained_existing_source_wall_geometry':True})
             claimed=claimed.union(missing);strips_added+=1
     source_cells_variant['hatched_face_strips']={**face_strip_variant,'added_after_claimed_difference':strips_added}
+    restored_columns=restore_split_columns(concrete,masonry,wall_index,scale,extras.get('split_columns'),concrete_index)
+    if restored_columns:concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))
+    # Monolith drawn by its concrete hatch between thick contours where the grey fill is missing (curved walls).
+    hatch_rule=extras.get('concrete_hatch_monolith')
+    contours=[LineString(row['points'])for row in black_strokes if hatch_rule and(row['width_pdf_pt']or 0)>=hatch_rule['min_contour_width_pt']
+              and drawings[row['source_path']].get('dashes')in(None,'[] 0','[ ] 0')]if hatch_rule else[]
+    hatch_monolith=monolith_from_concrete_hatch(concrete,unary_union([concrete_union,masonry_cut,*[shape(item['geometry'])for item in masonry]]),
+                                                concrete_index,contours,scale,hatch_rule,crop_shape)
+    if hatch_monolith:
+        concrete.extend(hatch_monolith);concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))
     masonry_union=unary_union([shape(item['geometry'])for item in masonry])
     material_union=unary_union([masonry_union,insulation_union,concrete_union])
     wall_region,dropped=area_part(unary_union([masonry_union,concrete_union]))
@@ -430,7 +740,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     # Actual black source strokes adjacent to the material boundary, not the whole bounding box.
     wall_contours=wall_index.clips(wall_region.boundary.buffer(.005),.5/scale)
     all_hatch_union=unary_union([LineString(item['points']).intersection(crop_shape)for item in hatches])
-    residual_hatch=all_hatch_union.difference(unary_union([masonry_union,insulation_union]).buffer(.00002))
+    residual_hatch=all_hatch_union.difference(unary_union([masonry_union,masonry_cut]).buffer(.00002))
     unresolved_hatches=[list(line.coords)for line in get_parts(residual_hatch)if line.geom_type=='LineString'and line.length*scale>1]
     print(f'full plan: masonry fills {len(masonry)}, unresolved hatch pieces {len(unresolved_hatches)}; doors',flush=True)
     # Reapply the door template on this full calibrated plan.
@@ -534,7 +844,12 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
              'mm_per_pdf_point':scale,'source_fill_errors':errors,
              'cladding_symbol_references':len(references),'cladding_matches':len(cladding),'cladding_unmatched_source_paths':cladding_missing,
              'insulation_underlays':len(insulation),'monolith_source_fills':len(concrete),'shaft_fills':len(shafts),'masonry_source_fills':len(masonry),
-             'material_profile':{'id':profile['id'],'evidence':profile_evidence},
+             'material_profile':{'id':profile['id'],'evidence':profile_evidence},'concrete_hatch_length_mm':concrete_hatch_length_mm,
+             'masonry_hatch_reference_density':reference_density,'sparse_hatch_rule':sparse_record,
+             'restored_split_columns':restored_columns,
+             'monolith_from_concrete_hatch':[{'source_hatch_paths':q['source_hatch_paths'],'area_mm2':shape(q['geometry']).area*scale*scale,
+                 'effective_width_mm':q['effective_width_mm'],'density_ratio':q['concrete_hatch_density']/q['reference_concrete_hatch_density'],
+                 'bounds_pdf_display_pt':list(shape(q['geometry']).bounds)}for q in hatch_monolith],
              'masonry_width_counts':dict(collections.Counter(str(item['nominal_width_mm'])for item in masonry)),
              'white_hatched_underlays_requiring_review':len(white_rejected),
              'wall_hatch_total_length_mm':all_hatch_union.length*scale,

@@ -46,7 +46,8 @@ def make_pdf(path, *, dimensions=True, linework=True, title="План перво
         page.insert_text((90, 68), "1:100", fontsize=9)
         for i in range(8):
             x = 100 + i * 66
-            page.draw_rect(pdf.Rect(x, 406, x + 8, 640), color=None, fill=(.753,) * 3)
+            # Piers of a facade: 8 x 17 pt (280 x 600 mm at 1:100), as deep as a wall, so the gaps are window bays.
+            page.draw_rect(pdf.Rect(x, 406, x + 8, 423), color=None, fill=(.753,) * 3)
         if linework:
             page.draw_line((100, 445), (568, 445), color=(0, 0, 0), width=.45)
         if dimensions:
@@ -157,6 +158,8 @@ def job(root, name, env, *, dimensions=None, linework=True):
     doc = ezdxf.readfile(dxf)
     count = len(doc.modelspace())
     require(count > 0 and not doc.audit().errors, "DXF contains no entities or audit errors")
+    windows = sum(1 for entity in doc.modelspace() if entity.dxf.layer == "04_ОКНА")
+    require(windows > 0, "The facade piers of the fixture gave no window bays (04_ОКНА)")
     checks = read_json(view / "Контроль.json")
     for flag in ("native_cad_read_during_recognition", "pilot_geometry_read_during_recognition",
                  "finish_detector_called", "quantity_release_allowed"):
@@ -164,7 +167,7 @@ def job(root, name, env, *, dimensions=None, linework=True):
     links = report_links(attempt, view / "Проверка.html")
     return {"exit": process.returncode, "status": events["status"], "scale_status": scale["status"],
             "fit_controls": scale["fit_controls"], "holdout_controls": scale["heldout_controls"],
-            "dxf_version": doc.dxfversion, "dxf_entities": count, "dxf_audit_errors": 0,
+            "dxf_version": doc.dxfversion, "dxf_entities": count, "dxf_window_bays": windows, "dxf_audit_errors": 0,
             "report_links": links}
 
 

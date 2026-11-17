@@ -43,6 +43,63 @@ class PDFFinishTests(unittest.TestCase):
         hatch=StrokeIndex([stroke(90,[(100,0),(150,50)]),stroke(91,[(400,0),(450,50)])])
         self.assertEqual(detect_stacks(fills,hatch,PDFContext(lines,[],1),1)[0],[])
 
+    def test_c112_core_split_at_a_corner_is_stacked_where_all_six_interfaces_are_drawn(self):
+        # A white 50 mm core of 1030 mm: at the corner of an L stack the three outer interfaces stop 75 mm short.
+        for angle,mirror,scale in[(0,1,1),(37,-1,70.5),(91,1,35.3)]:
+            tr=lambda pts:transform(pts,angle,mirror,scale)
+            fills=[{'source_path':9002,'geometry':mapping(Polygon(tr([(0,0),(1030,0),(1030,50),(0,50)])))}]
+            lines=[stroke(20+i,tr([(0,y),(955 if y<0 else 1030,y)]))for i,y in enumerate((-25,-12.5,0,50,62.5,75))]
+            hatch=StrokeIndex([stroke(90+x,tr([(x,0),(x+50,50)]))for x in range(100,1000,150)])
+            found,keys=detect_stacks(fills,hatch,PDFContext(lines,[],scale),scale)
+            self.assertEqual([round(q['length_mm'])for q in found],[955],(angle,mirror,scale))
+            span=found[0]['core_span_mm'];self.assertAlmostEqual(span[1]-span[0],955,delta=.5);self.assertAlmostEqual(found[0]['core_length_mm'],1030,delta=.5)
+            zone=next(shape(b['geometry'])for b in found[0]['bands']if b['role']=='frame_zone')
+            self.assertAlmostEqual(zone.area*scale*scale,50*955,delta=1)
+
+    def test_core_with_c112_on_a_small_part_keeps_its_former_classification(self):
+        # A core of 2475 mm through a door of 810 mm (970 + 695 mm of boards, 0.67 of the core): not a C112 fill.
+        fills=[{'source_path':9002,'geometry':mapping(Polygon([(0,0),(2475,0),(2475,50),(0,50)]))}]
+        lines=[stroke(20+i*3+k,[(a,y),(b,y)])for i,y in enumerate((-25,-12.5,0,50,62.5,75))for k,(a,b)in enumerate(((0,970),(1780,2475)))]
+        hatch=StrokeIndex([stroke(90+x,[(x,0),(x+50,50)])for x in range(100,2400,150)])
+        self.assertEqual(detect_stacks(fills,hatch,PDFContext(lines,[],1),1),([],set()))
+
+    def test_one_fill_with_two_cores_on_both_sides_of_a_door_gives_two_stacks(self):
+        # One source path, two subpaths: cores of 965 and 700 mm, a door of 810 mm between them.
+        for angle,mirror in[(0,1),(91,-1)]:
+            tr=lambda pts:transform(pts,angle,mirror)
+            cores=[Polygon(tr([(0,0),(965,0),(965,50),(0,50)])),Polygon(tr([(1775,0),(2475,0),(2475,50),(1775,50)]))]
+            fills=[{'source_path':9004,'geometry':mapping(unary_union(cores))}]
+            lines=[stroke(20+i*2+k,tr([(a,y),(b,y)]))for i,y in enumerate((-25,-12.5,0,50,62.5,75))for k,(a,b)in enumerate(((0,965),(1775,2475)))]
+            hatch=StrokeIndex([stroke(90+x,tr([(x,0),(x+50,50)]))for x in range(100,2400,150)])
+            found,keys=detect_stacks(fills,hatch,PDFContext(lines,[],1),1)
+            self.assertEqual(sorted(round(q['length_mm'])for q in found),[700,965],(angle,mirror))
+            self.assertEqual(sorted(q['source_fill_part']for q in found),[0,1])
+            self.assertEqual(len(keys),12)
+            # A fill whose other part is not a core (a masonry underlay of 200 mm) is not taken as C112 at all.
+            mixed=[{'source_path':9005,'geometry':mapping(unary_union([cores[0],Polygon(tr([(1775,-75),(2475,-75),(2475,125),(1775,125)]))]))}]
+            self.assertEqual(detect_stacks(mixed,hatch,PDFContext(lines,[],1),1),([],set()))
+
+    def test_split_core_keeps_only_runs_of_minimum_length_and_complete_interfaces(self):
+        fills=[{'source_path':9003,'geometry':mapping(Polygon([(0,0),(2475,0),(2475,50),(0,50)]))}]
+        hatch=StrokeIndex([stroke(90,[(x,0),(x+50,50)])for x in range(100,2400,150)])
+        # The run behind the door is 400 mm: shorter than a C112 stack may be.
+        lines=[stroke(30+i,[(0,y),(1500,y)])for i,y in enumerate((-25,-12.5,0,50,62.5,75))]+\
+              [stroke(40+i,[(2075,y),(2475,y)])for i,y in enumerate((-25,-12.5,0,50,62.5,75))]
+        # 1500 + nothing of 2475 mm is 0.61 of the core: the fill is not a C112 fill.
+        self.assertEqual(detect_stacks(fills,hatch,PDFContext(lines,[],1),1)[0],[])
+        # One board interface missing over the last 200 mm: the stack is where all six are drawn (0.92 of the core).
+        lines=[stroke(50+i,[(0,y),(2475,y)])for i,y in enumerate((-25,-12.5,0,50,62.5))]+[stroke(60,[(0,75),(2275,75)])]
+        self.assertEqual([round(q['length_mm'])for q in detect_stacks(fills,hatch,PDFContext(lines,[],1),1)[0]],[2275])
+        # Over 1200 mm only (0.48 of the core): not C112, the fill stays what it was.
+        lines=lines[:5]+[stroke(60,[(0,75),(1200,75)])]
+        self.assertEqual(detect_stacks(fills,hatch,PDFContext(lines,[],1),1)[0],[])
+        # Small gaps of path fragmentation (four of 40 mm on one interface) do not split a run and count as drawn there.
+        broken=[stroke(61+k,[(a,75),(b,75)])for k,(a,b)in enumerate(((0,400),(440,900),(940,1400),(1440,1800),(1840,2275)))]
+        self.assertEqual([round(q['length_mm'])for q in detect_stacks(fills,hatch,PDFContext(lines[:5]+broken,[],1),1)[0]],[2275])
+        # A 50 mm band that never has six interfaces stays outside C112, as before.
+        lines=[stroke(70+i,[(0,y),(2475,y)])for i,y in enumerate((-25,0,50,62.5,75))]
+        self.assertEqual(detect_stacks(fills,hatch,PDFContext(lines,[],1),1)[0],[])
+
     def test_finish_requires_source_junctions_and_never_overlaps_host(self):
         for angle,mirror in[(0,1),(37,-1),(173,1)]:
             tr=lambda pts:transform(pts,angle,mirror)

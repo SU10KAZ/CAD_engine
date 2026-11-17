@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pymupdf
 import shapely
+from shapely.errors import GEOSException
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.geometry.polygon import orient
@@ -28,6 +29,7 @@ from cad_walls.openings import (
     Opening,
     apply_windows,
     build_openings,
+    drop_column_gaps,
     lintel_issues,
     lintel_material,
 )
@@ -144,6 +146,9 @@ def _construction(
         "centroid": [_r(cx), _r(cy)],
         "bbox": [_r(x0), _r(y0), _r(x1), _r(y1)],
     }
+    if c.section is not None:
+        # габарит сечения монолита (v1.17): объём такой конструкции — площадь в плане на высоту
+        item["section_mm"] = [_r(c.section[0]), _r(c.section[1])]
     if hint is not None:
         item["material_hint"] = hint.to_json()
     return item
@@ -326,6 +331,7 @@ def build(args: Args) -> Built:
     cons, shapes = _with_shapes(cons, mesh_issues)
     openings = build_openings(cons, dxf.doors, params)
     openings, window_issues = apply_windows(cons, openings, dxf.windows, params)
+    openings = drop_column_gaps(openings)
     heights = resolve_heights(args.pdf, args.page, params, args.view_zone)
     hints = material_hints(cons, legend, params.num("legend_tolerance_mm"))
     frames, frame_shapes = _with_shapes(
@@ -350,13 +356,17 @@ def build(args: Args) -> Built:
         zone_set.stairs,
     )
     axes = read_axes(args.pdf, args.page, params)
-    levels = _levels(args, params, heights, axes, slab, cons, _lintel_polygons(openings))
+    level_issues: list[Issue] = []
+    levels = _levels(
+        args, params, heights, axes, slab, cons, _lintel_polygons(openings), level_issues
+    )
     issues: list[Issue] = [
         *fill.issues,
         *mesh_issues,
         *slab.issues,
         *window_issues,
         *lintel_issues(openings, params),
+        *level_issues,
     ]
     issues += [
         Issue(
@@ -459,10 +469,13 @@ def _levels(
     slab: SlabData,
     cons: list[Construction],
     lintels: list[Polygon],
+    issues: list[Issue],
 ) -> dict[str, object]:
     """Блок `levels`; отметки листа нет в заголовке — основной уровень по знакам плана.
 
     Тогда `heights` получает отметку наибольшего участка со знаками (статус `observed`).
+    Сбой геометрии GEOS при раскладке (и на сетке запасного пути) — предупреждение
+    `levels_failed` в `issues` и уровень по заголовку: лист не падает из-за блока уровней.
     """
     if args.pdf is None or args.page is None:
         return levels_mod.missing("PDF плана не передан: уровни не определены")
@@ -484,18 +497,34 @@ def _levels(
     title = heights.get("floor_elevation_mm")
     finish = heights.get("floor_finish_mm")
     frame = None if args.frame is None else levels_mod.Frame(*args.frame)
-    out = levels_mod.build_levels(
-        slab,
-        cons,
-        lintels,
-        marks,
-        facets,
-        zero,
-        frame,
-        title if isinstance(title, int) else None,
-        finish if isinstance(finish, int) else 0,
-        params,
-    )
+    title_mm = title if isinstance(title, int) else None
+    try:
+        out = levels_mod.build_levels(
+            slab,
+            cons,
+            lintels,
+            marks,
+            facets,
+            zero,
+            frame,
+            title_mm,
+            finish if isinstance(finish, int) else 0,
+            params,
+        )
+    except GEOSException as exc:
+        # Наложение не прошло и на сетке: лист остаётся с уровнем по заголовку, задание не падает.
+        issues.append(
+            Issue(
+                "levels_failed",
+                f"уровни плиты не построены (сбой геометрии: {exc}); уровень листа — по заголовку",
+            )
+        )
+        out = levels_mod.missing(
+            "сбой геометрии при раскладке знаков отметок: уровень по заголовку",
+            "title_only" if title_mm is not None else "missing",
+        )
+        out["base_mm"], out["base_source"] = title_mm, "title" if title_mm is not None else None
+        return out
     base = out.get("base_mm")
     if title is None and isinstance(base, int) and out.get("base_source") == "marks":
         heights["floor_elevation_mm"] = base

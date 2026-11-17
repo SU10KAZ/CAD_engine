@@ -58,6 +58,13 @@ LINTEL_FIT_STEPS = 8
 WINDOW_GAP_OVERLAP = 0.5
 # Окно по пролёту, из которого вычтены двери: остаток короче этого — окна нет (одна дверь)
 WINDOW_MIN_REST_MM = 300.0
+# Контур проёма блока двери: торцевое ребро у конструкции, если к ней прижато не меньше стольких
+# из VOID_EDGE_SAMPLES точек ребра
+VOID_EDGE_SAMPLES = (0.1, 0.3, 0.5, 0.7, 0.9)
+VOID_EDGE_HITS = 3
+# Контур проёма мельче более тонкой из стен у торцов больше чем на столько — это коробка или
+# полотно, а не стена (погрешность координат контура — доли мм)
+VOID_DEPTH_TOL_MM = 2.0
 
 Pt = tuple[float, float]
 Seg = tuple[Pt, Pt]
@@ -99,6 +106,9 @@ class Opening:
     leaf_axis: Seg | None = None
     # номер пролёта окна движка (GLAZING_BAY_NNN); только у kind == window
     bay_id: str | None = None
+    # разрыв между двумя отдельно стоящими колоннами: шаг колонн, а не проём; остаётся только
+    # если на нём стоит пролёт окна движка (`drop_column_gaps` после `apply_windows`)
+    between_columns: bool = False
 
 
 def _axis_point(con: Construction, center: tuple[float, float]) -> tuple[float, float] | None:
@@ -606,10 +616,12 @@ def _door_by_ends(
     center = np.asarray(door.center, dtype=np.float64)
     near = [e for e in ends if float(np.hypot(*(e.point - center))) <= reach]
     best: tuple[float, End, End, float] | None = None
+    min_gap = p.num("min_gap_mm")
     for i, a in enumerate(near):
         for b in near[i + 1 :]:
             gap = _coaxial(a, b, cons, cos_split)
-            if gap is None or gap > reach:
+            # разрыв короче min_gap_mm — щель в узле стен, а не проём двери
+            if gap is None or gap > reach or gap < min_gap:
                 continue
             if not _span_near_door(door, a.point, b.point, p.num("door_gap_tol_mm")):
                 continue
@@ -627,6 +639,245 @@ def _door_by_ends(
         return None
     _, a, b, gap = best
     return _pair_opening(door, a, b, gap, cons, cos_split, p)
+
+
+def _axis_lines(
+    con: Construction, center: FloatArr, reach: float
+) -> list[tuple[tuple[float, float], Pt]]:
+    """Звенья осей конструкции не дальше `reach` от точки: направление и ближайшая точка звена."""
+    out: list[tuple[tuple[float, float], Pt]] = []
+    for line in con.axis:
+        arr = np.asarray(line, dtype=np.float64)
+        for a, b in pairwise(arr):
+            ab = b - a
+            denom = float(ab @ ab)
+            unit = unit_direction(float(ab[0]), float(ab[1]))
+            if denom <= 0 or unit is None or _seg_dist(center, a, b) > reach:
+                continue
+            f = min(max(float((center - a) @ ab) / denom, 0.0), 1.0)
+            out.append((unit, _round_pt(a + ab * f)))
+    return out
+
+
+def _on_jamb(door: Door, a: FloatArr, b: FloatArr) -> bool:
+    """Край разрыва a-b лежит на грани откоса из блока двери (в пределах `CLAIM_TOL_MM`)."""
+    for j0, j1 in door.jambs:
+        q0, q1 = np.asarray(j0, dtype=np.float64), np.asarray(j1, dtype=np.float64)
+        if _seg_dist(a, q0, q1) <= CLAIM_TOL_MM or _seg_dist(b, q0, q1) <= CLAIM_TOL_MM:
+            return True
+    return False
+
+
+def _void_end_lines(door: Door, reach: float) -> tuple[Seg, Seg] | None:
+    """Торцы контура проёма из блока двери, продолженные поперёк стены на `reach` в обе стороны.
+
+    Контур проёма движок строит по коробке двери; в утеплённой стене коробка стоит у грани
+    утеплителя, а разрыв кладки — дальше, за утеплителем (АР1.1 стр. 141 ЖК Знаки: 317 мм от
+    контура). Нет контура или он вырожден — None.
+    """
+    if door.void is None:
+        return None
+    rect = door.void.minimum_rotated_rectangle
+    if not isinstance(rect, Polygon):
+        return None
+    c = np.asarray(rect.exterior.coords, dtype=np.float64)[:4]
+    if float(np.hypot(*(c[1] - c[0]))) < float(np.hypot(*(c[2] - c[1]))):
+        c = np.roll(c, -1, axis=0)
+    long_side = c[1] - c[0]
+    length = float(np.hypot(*long_side))
+    if length <= 0:
+        return None
+    u = long_side / length
+    n = np.array([-u[1], u[0]], dtype=np.float64) * reach
+    mid_a, mid_b = (c[3] + c[0]) / 2, (c[1] + c[2]) / 2
+    return (
+        (_round_pt(mid_a - n), _round_pt(mid_a + n)),
+        (_round_pt(mid_b - n), _round_pt(mid_b + n)),
+    )
+
+
+def _on_void_ends(ends: tuple[Seg, Seg] | None, a: FloatArr, b: FloatArr, cos_split: float) -> bool:
+    """Края разрыва a-b лежат каждый на своём продолжении торца контура проёма (`CLAIM_TOL_MM`)."""
+    if ends is None:
+        return False
+    (e0, e1), (f0, f1) = ends
+    end_a = (np.asarray(e0, dtype=np.float64), np.asarray(e1, dtype=np.float64))
+    end_b = (np.asarray(f0, dtype=np.float64), np.asarray(f1, dtype=np.float64))
+    v = b - a
+    norm = float(np.hypot(*v))
+    along = end_b[0] + end_b[1] - end_a[0] - end_a[1]
+    span = float(np.hypot(*along))
+    if norm <= 0 or span <= 0 or abs(float(v @ along)) / (norm * span) < cos_split:
+        return False
+
+    def on(pt: FloatArr, seg: tuple[FloatArr, FloatArr]) -> bool:
+        return _seg_dist(pt, seg[0], seg[1]) <= CLAIM_TOL_MM
+
+    return (on(a, end_a) and on(b, end_b)) or (on(a, end_b) and on(b, end_a))
+
+
+@dataclass(frozen=True)
+class VoidSpan:
+    """Проём по контуру проёма из блока двери: оба торца у конструкций, между ними пусто."""
+
+    a: FloatArr  # середины торцевых рёбер контура
+    b: FloatArr
+    unit: FloatArr  # единичный вектор от a к b
+    length: float
+    depth: float
+    owners: tuple[int, int]
+    sections: tuple[Seg, Seg]
+
+    @property
+    def seg(self) -> Seg:
+        return (_round_pt(self.a), _round_pt(self.b))
+
+
+def _edge_owner(
+    e0: FloatArr, e1: FloatArr, cons: list[Construction], tree: STRtree, tol: float
+) -> int | None:
+    """Конструкция, к которой прижато торцевое ребро контура проёма; нет такой — None."""
+    points = [Point(e0 + (e1 - e0) * f) for f in VOID_EDGE_SAMPLES]
+    best: tuple[int, str, int] | None = None
+    for j in tree.query(LineString([e0, e1]).buffer(tol)):
+        poly = cons[int(j)].polygon
+        hits = sum(1 for pt in points if poly.distance(pt) <= tol)
+        key = (-hits, cons[int(j)].id, int(j))
+        if hits >= VOID_EDGE_HITS and (best is None or key < best):
+            best = key
+    return None if best is None else best[2]
+
+
+def void_span(door: Door, cons: list[Construction], tree: STRtree, p: Params) -> VoidSpan | None:
+    """Проём двери по контуру проёма из её блока (движок: прямоугольник между откосами).
+
+    Годится, когда контур свободен от конструкций, а оба торцевых ребра одного направления
+    прижаты к конструкциям (зазор не больше `door_void_contact_tol_mm`): так находятся двери в
+    углу поперёк осей соседних стен и двери между зубцами перпендикулярных стен, у которых нет
+    пары соосных торцов. Подходят оба направления — берётся длинное.
+    """
+    if door.void is None:
+        return None
+    rect = door.void.minimum_rotated_rectangle
+    if not isinstance(rect, Polygon):
+        return None
+    inner = door.void.buffer(-CLEAR_SHRINK_MM)
+    if not inner.is_empty and any(
+        cons[int(j)].polygon.intersection(inner).area > LINTEL_OVERLAP_TOL_MM2
+        for j in tree.query(inner, predicate="intersects")
+    ):
+        return None
+    c = np.asarray(rect.exterior.coords, dtype=np.float64)[:4]
+    tol = p.num("door_void_contact_tol_mm")
+    best: VoidSpan | None = None
+    for k in (0, 1):
+        p0, p1, p2, p3 = (c[(k + i) % 4] for i in range(4))
+        length = float(np.hypot(*(p1 - p0)))
+        depth = float(np.hypot(*(p2 - p1)))
+        if length < p.num("min_gap_mm") or depth < MIN_GAP_MM:
+            continue
+        first = _edge_owner(p3, p0, cons, tree, tol)
+        second = _edge_owner(p1, p2, cons, tree, tol)
+        if first is None or second is None:
+            continue
+        if best is None or length > best.length:
+            best = VoidSpan(
+                a=(p3 + p0) / 2,
+                b=(p1 + p2) / 2,
+                unit=(p1 - p0) / length,
+                length=length,
+                depth=depth,
+                owners=(first, second),
+                sections=((_round_pt(p3), _round_pt(p0)), (_round_pt(p1), _round_pt(p2))),
+            )
+    return best
+
+
+def _agrees(op: Opening, span: VoidSpan, cos_split: float) -> bool:
+    """Найденный разрыв — тот же проём, что контур блока двери: параллелен и лежит на нём."""
+    if op.span is None:
+        return False
+    a, b = np.asarray(op.span[0], dtype=np.float64), np.asarray(op.span[1], dtype=np.float64)
+    v = b - a
+    norm = float(np.hypot(*v))
+    if norm < MIN_GAP_MM or abs(float(v @ span.unit)) / norm < cos_split:
+        return False
+    return _taken(a, b, [span.seg])
+
+
+def _onto_axis(
+    con: Construction, pt: Pt, direction: tuple[float, float] | None, reach: float
+) -> Pt:
+    """Точка, сдвинутая поперёк `direction` на ось конструкции; вдоль — на месте.
+
+    Сдвиг больше `reach` (ближайшая точка оси — на чужом звене, например на перпендикулярной
+    стене той же конструкции) не делается: точка остаётся прежней. Нужна перемычке окна без
+    разрыва, урезанной по толщине хозяина.
+    """
+    near = _axis_point(con, pt)
+    if near is None or direction is None:
+        return pt
+    nx, ny = -direction[1], direction[0]
+    off = (near[0] - pt[0]) * nx + (near[1] - pt[1]) * ny
+    if abs(off) > reach:
+        return pt
+    return (round(pt[0] + nx * off, 3), round(pt[1] + ny * off, 3))
+
+
+def _void_opening(
+    door: Door, span: VoidSpan, cons: list[Construction], cos_split: float
+) -> Opening:
+    """Проём двери по контуру блока: ширина и положение — по контуру, полотно — по его оси.
+
+    Глубина контура бывает глубиной коробки или полотна, а не стены (контур 830 x 40 в стене 80).
+    Контур не мельче более тонкой из стен у торцов — перемычка по контуру. Мельче — перемычка по
+    общей полосе сечений стен у торцов проёма (`_section`), не глубже `SECTION_MERGED_RATIO` толщин
+    более тонкой стены; сечения не нашлись — на её толщину вокруг середины контура.
+    """
+    direction = unit_direction(float(span.unit[0]), float(span.unit[1]))
+    mid = _round_pt((span.a + span.b) / 2)
+    owners = sorted(set(span.owners), key=lambda i: cons[i].id)
+    host = _host(cons, owners, direction, (span.a, span.b), mid, cos_split)
+    first, second = cons[span.owners[0]], cons[span.owners[1]]
+    sa = _section(first.polygon, span.a, -span.unit, span.unit, first.thickness)
+    sb = _section(second.polygon, span.b, span.unit, span.unit, second.thickness)
+    sections = span.sections if sa is None or sb is None else (sa, sb)
+    thin = min(first.thickness, second.thickness)
+    depth = span.depth
+    if span.depth < thin - VOID_DEPTH_TOL_MM:
+        depth = thin
+    if depth > span.depth and sa is not None and sb is not None:
+        # контур мельче стены (коробка, полотно): перемычка — общая полоса сечений стен у торцов
+        n = np.array([-span.unit[1], span.unit[0]], dtype=np.float64)
+        base = np.asarray(mid, dtype=np.float64)
+        ranges = [
+            sorted(float((np.asarray(q, dtype=np.float64) - base) @ n) for q in seg)
+            for seg in (sa, sb)
+        ]
+        lo, hi = max(r[0] for r in ranges), min(r[-1] for r in ranges)
+        if hi - lo >= span.depth:
+            mid = _round_pt(base + n * (lo + hi) / 2)
+            depth = max(span.depth, min(hi - lo, SECTION_MERGED_RATIO * thin))
+    shell = lintel_shell(mid, direction, span.length, depth)
+    return Opening(
+        id=_opening_id("door", door.handle, door.center),
+        kind="door",
+        status="ok",
+        host_id=host.id,
+        adjacent_ids=[cons[i].id for i in owners],
+        width=span.length,
+        width_source="gap",
+        thickness=host.thickness,
+        block_name=door.block_name,
+        handle=door.handle,
+        center=door.center,
+        direction=direction,
+        axis_point=mid,
+        sections=sections,
+        span=span.seg,
+        lintel=None if shell is None else [(round(x, 3), round(y, 3)) for x, y in shell],
+        leaf_axis=span.seg,
+    )
 
 
 def _solid_runs(
@@ -660,8 +911,16 @@ def _search_gap(
     p: Params,
     claimed: list[Seg],
 ) -> Opening | None:
-    """Ближайший свободный разрыв вдоль оси несущей стены рядом с блоком двери."""
+    """Ближайший свободный разрыв вдоль оси несущей стены рядом с блоком двери.
+
+    Разрыв, край которого лежит на грани откоса из блока двери (`door.jambs`) и в который попадает
+    центр блока, подтверждён движком: он может быть шире блока (полуторная дверь, в блоке одно
+    полотно) — до `door_jamb_gap_ratio` больших сторон блока, и дальний край не обязан быть у
+    блока. Так же подтверждён разрыв, оба края которого лежат на продолжениях торцов контура
+    проёма поперёк стены (`_on_void_ends`): коробка у грани утеплителя, кладка — дальше.
+    """
     reach = door.max_side + p.num("door_gap_tol_mm")
+    jamb_reach = max(reach, p.num("door_jamb_gap_ratio") * door.max_side)
     min_gap = p.num("min_gap_mm")
     pt = Point(door.center)
     near = sorted(
@@ -669,15 +928,25 @@ def _search_gap(
         for j in tree.query(pt.buffer(reach))
     )
     center = np.asarray(door.center, dtype=np.float64)
+    cos_split = math.cos(math.radians(p.num("split_angle_deg")))
+    void_ends = _void_end_lines(door, p.num("door_void_reach_mm"))
     tried: list[tuple[FloatArr, FloatArr]] = []
     best: tuple[tuple[float, float], FloatArr, FloatArr, float, float, int, int] | None = None
+    # линии поиска: ось ближайшего звена каждой стены рядом; у двери с гранью откоса — ещё и
+    # остальные звенья в пределах досягаемости (стена-хозяин склеена с соседними в одну
+    # конструкцию, ближайшее звено — перпендикулярная стена), но только для разрыва на откосе
+    lines: list[tuple[tuple[float, float], Pt, bool]] = []
     for dist0, _, j in near:
         if dist0 > reach:
             continue
         unit = _axis_direction(cons[j], door.center)
         origin_pt = _axis_point(cons[j], door.center)
-        if unit is None or origin_pt is None:
-            continue
+        if unit is not None and origin_pt is not None:
+            lines.append((unit, origin_pt, True))
+        if door.jambs or void_ends:
+            lines += [(u, o, False) for u, o in _axis_lines(cons[j], center, reach)]
+    lines.sort(key=lambda item: not item[2])
+    for unit, origin_pt, primary in lines:
         d = np.asarray(unit, dtype=np.float64)
         origin = np.asarray(origin_pt, dtype=np.float64)
         nrm = np.array([-d[1], d[0]])
@@ -692,12 +961,18 @@ def _search_gap(
         for left, right in pairwise(runs):
             lo, hi = left[1], right[0]
             width = hi - lo
-            if width < min_gap or width > reach:
+            q_a, q_b = origin + d * lo, origin + d * hi
+            jamb = lo <= s_c <= hi and (
+                _on_jamb(door, q_a, q_b) or _on_void_ends(void_ends, q_a, q_b, cos_split)
+            )
+            if not primary and not jamb:
+                continue
+            if width < min_gap or width > (jamb_reach if jamb else reach):
                 continue
             dist = 0.0 if lo <= s_c <= hi else min(abs(s_c - lo), abs(s_c - hi))
             if dist > reach:
                 continue
-            if not _span_near_door(
+            if not jamb and not _span_near_door(
                 door, origin + d * lo, origin + d * hi, p.num("door_gap_tol_mm")
             ):
                 continue
@@ -718,7 +993,6 @@ def _search_gap(
     mid = origin + d * (lo + hi) / 2
     sections = None if sa is None or sb is None else (sa, sb)
     direction = unit_direction(float(d[0]), float(d[1]))
-    cos_split = math.cos(math.radians(p.num("split_angle_deg")))
     host = _host(cons, owners, direction, (q_lo, q_hi), _round_pt(mid), cos_split)
     lintel, leaf_axis = _frame(
         cons,
@@ -845,7 +1119,7 @@ def _gap_openings(
         if i > j or best.get(j, (0.0, -1))[1] != i:
             continue
         a, b = ends[i], ends[j]
-        if tree is not None and not _clear(a, b, tree):
+        if tree is not None and not (_clear(a, b, tree) and _strip_clear(a, b, cons, tree, p)):
             continue
         if not _is_jamb_pair(cons, a, b):
             continue
@@ -891,9 +1165,58 @@ def _gap_openings(
                 direction=direction,
                 sections=sections,
                 lintel=lintel,
+                between_columns=tree is not None
+                and _free_column(a.owner, cons, tree, p)
+                and _free_column(b.owner, cons, tree, p),
             )
         )
     return out
+
+
+def _strip_clear(a: End, b: End, cons: list[Construction], tree: STRtree, p: Params) -> bool:
+    """Полоса между торцами на толщину стены свободна: стена по грани проёма — не проём.
+
+    `_clear` смотрит только осевой отрезок; перегородка вдоль грани двух пилонов оси не задевает.
+    Полоса — на меньшую из толщин владельцев торцов; сами владельцы не считаются.
+    """
+    v = b.point - a.point
+    norm = float(np.hypot(*v))
+    half = min(cons[a.owner].thickness, cons[b.owner].thickness) / 2 - CLEAR_SHRINK_MM
+    if norm <= 2 * CLEAR_SHRINK_MM or half <= 0:
+        return True
+    u = v / norm
+    n = np.array([-u[1], u[0]], dtype=np.float64) * half
+    p0, p1 = a.point + u * CLEAR_SHRINK_MM, b.point - u * CLEAR_SHRINK_MM
+    strip = Polygon([p0 - n, p1 - n, p1 + n, p0 + n])
+    blocked = sum(
+        float(cons[int(j)].polygon.intersection(strip).area)
+        for j in tree.query(strip, predicate="intersects")
+        if int(j) not in (a.owner, b.owner)
+    )
+    return blocked <= p.num("gap_strip_block_share") * float(strip.area)
+
+
+def _free_column(i: int, cons: list[Construction], tree: STRtree, p: Params) -> bool:
+    """Отдельно стоящая колонна: монолитная колонна, к которой не примыкает другой монолит.
+
+    Примыкающая перегородка колонну стеной не делает (фасадная колонна с перегородкой между
+    квартирами); простенок монолитной стены у проёма примыкает к монолиту и колонной не считается.
+    """
+    con = cons[i]
+    if con.kind != "monolith_column":
+        return False
+    tol = p.num("end_contact_tol_mm")
+    return all(
+        int(j) == i
+        or cons[int(j)].family != "monolith"
+        or cons[int(j)].polygon.distance(con.polygon) > tol
+        for j in tree.query(con.polygon.buffer(tol), predicate="intersects")
+    )
+
+
+def drop_column_gaps(openings: list[Opening]) -> list[Opening]:
+    """Убирает разрывы между отдельно стоящими колоннами, не ставшие окнами по пролёту движка."""
+    return [o for o in openings if not (o.kind == "gap" and o.between_columns)]
 
 
 def _same_door(a: Door, b: Door) -> bool:
@@ -933,7 +1256,14 @@ def _merged_leaves(a: Door, b: Door) -> Door:
     x1 = max(a.center[0] + a.width / 2, b.center[0] + b.width / 2)
     y0 = min(a.center[1] - a.height / 2, b.center[1] - b.height / 2)
     y1 = max(a.center[1] + a.height / 2, b.center[1] + b.height / 2)
-    return Door(a.block_name, a.handle, ((x0 + x1) / 2, (y0 + y1) / 2), x1 - x0, y1 - y0)
+    return Door(
+        a.block_name,
+        a.handle,
+        ((x0 + x1) / 2, (y0 + y1) / 2),
+        x1 - x0,
+        y1 - y0,
+        jambs=(*a.jambs, *b.jambs),
+    )
 
 
 def _leaf_pairs(doors: list[Door], pending: list[int]) -> list[tuple[int, int]]:
@@ -955,15 +1285,35 @@ def _leaf_pairs(doors: list[Door], pending: list[int]) -> list[tuple[int, int]]:
 
 
 def build_openings(cons: list[Construction], doors: list[Door], p: Params) -> list[Opening]:
+    """Проёмы дверей и разрывы без двери.
+
+    Контур проёма из блока двери (`void_span`) — опорное свидетельство: разрыв, найденный по
+    торцам или вдоль оси, принимается у такой двери, только если лежит на её контуре, иначе проём
+    строится по самому контуру; чужой контур другая дверь занять не может.
+    """
     doors = _dedupe_doors(doors)
     free = free_ends(cons, p)
     tree = STRtree([c.polygon for c in cons])
     every = free_ends(cons, p, touching=True)
+    cos_split = math.cos(math.radians(p.num("split_angle_deg")))
+    spans = [void_span(door, cons, tree, p) if cons else None for door in doors]
     found: list[Opening | None] = []
     claimed: list[Seg] = []
-    for door in doors:
-        op = _door_by_ends(door, free, cons, p, None, claimed) or _door_by_ends(
-            door, every, cons, p, tree, claimed
+
+    def taken(k: int) -> list[Seg]:
+        """Занятые разрывы для двери k: уже найденные и контуры проёмов других дверей."""
+        return [*claimed, *(s.seg for j, s in enumerate(spans) if s is not None and j != k)]
+
+    def confirmed(k: int, op: Opening | None) -> Opening | None:
+        """Разрыв двери с контуром проёма принимается, только если лежит на этом контуре."""
+        span = spans[k]
+        if op is not None and span is not None and not _agrees(op, span, cos_split):
+            return None
+        return op
+
+    for k, door in enumerate(doors):
+        op = confirmed(k, _door_by_ends(door, free, cons, p, None, taken(k))) or confirmed(
+            k, _door_by_ends(door, every, cons, p, tree, taken(k))
         )
         if op is not None and op.span is not None:
             claimed.append(op.span)
@@ -972,7 +1322,10 @@ def build_openings(cons: list[Construction], doors: list[Door], p: Params) -> li
     pending: list[int] = []
     for k, (door, op) in enumerate(zip(doors, found, strict=True)):
         if op is None:
-            op = _search_gap(door, cons, tree, p, claimed)
+            op = confirmed(k, _search_gap(door, cons, tree, p, taken(k)))
+            span = spans[k]
+            if op is None and span is not None and not _taken(span.a, span.b, claimed):
+                op = _void_opening(door, span, cons, cos_split)
             if op is None:
                 pending.append(k)
                 continue
@@ -1154,6 +1507,19 @@ def apply_windows(
             )
             continue
         center, direction, length, depth = frame
+        if length > p.num("window_max_length_mm") or depth > p.num("window_max_depth_mm"):
+            # «окно» во весь проезд (9,6 x 16 м) или на глубину лестничного узла (2,4 x 7,6 м) —
+            # сбой пролёта движка: перемычка по нему вышла бы в десятки м², а настоящий разрыв
+            # стены рядом стал бы «окном»; пролёт не участвует, разрыв остаётся разрывом
+            issues.append(
+                Issue(
+                    "window_bay_oversize",
+                    f"пролёт окна {bay.bay_id}: длина {length:.0f} мм, глубина {depth:.0f} мм — "
+                    f"больше предела ({p.num('window_max_length_mm'):.0f} x "
+                    f"{p.num('window_max_depth_mm'):.0f} мм), окно пропущено",
+                )
+            )
+            continue
         best: tuple[float, int] | None = None
         for k, op in enumerate(openings):
             if op.kind != "gap" or k in taken:
@@ -1211,6 +1577,27 @@ def apply_windows(
                 )
             )
             continue
+        if (
+            depth > p.num("window_deep_bay_mm")
+            and host.polygon.intersection(wrect).area <= LINTEL_OVERLAP_TOL_MM2
+        ):
+            # глубокий пролёт (опоры 1–2 м) без разрыва лишь касается стены: перемычка легла бы на
+            # сплошную стену рядом — обрыв плана у рамки вида (стр. 56 АР1.1, 9400 x 1178) или
+            # лоджия, окно которой разрывом не подтверждено; окно не строится
+            issues.append(
+                Issue(
+                    "window_bay_without_host",
+                    f"пролёт окна {bay.bay_id}: глубина {depth:.0f} мм, разрыва нет, стена рядом "
+                    "пролёт не пересекает — окно не построено",
+                )
+            )
+            continue
+        lintel_center = wcenter
+        if depth > SECTION_MERGED_RATIO * host.thickness:
+            # перемычка не глубже стены-хозяина и лежит на ней: центр — на оси хозяина в пределах
+            # пролёта (пролёт 1500 x 700 над стеной 200 — по стене, а не в середине пролёта)
+            lintel_center = _onto_axis(host, wcenter, direction, depth / 2)
+            depth = host.thickness
         added.append(
             Opening(
                 id=wid,
@@ -1225,8 +1612,8 @@ def apply_windows(
                 handle=bay.handle,
                 center=_round_pt(np.asarray(wcenter, dtype=np.float64)),
                 direction=direction,
-                axis_point=_round_pt(np.asarray(wcenter, dtype=np.float64)),
-                lintel=_bay_ring(wcenter, direction, width, depth),
+                axis_point=_round_pt(np.asarray(lintel_center, dtype=np.float64)),
+                lintel=_bay_ring(lintel_center, direction, width, depth),
                 bay_id=bay.bay_id,
             )
         )

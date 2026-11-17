@@ -56,7 +56,7 @@ def _hint(item: dict[str, object]) -> dict[str, object]:
 
 def test_hints_legend_and_frame_partitions(tmp_path: Path) -> None:
     doc = _run(tmp_path, True)
-    assert doc["generator"] == "cad_walls.v1.16"
+    assert doc["generator"] == "cad_walls.v1.17"
     legend = cast(dict[str, object], doc["legend"])
     assert legend["heading_found"] is True
     assert cast(dict[str, object], legend["masonry"]).keys() == {"100"}
@@ -70,8 +70,9 @@ def test_hints_legend_and_frame_partitions(tmp_path: Path) -> None:
     )
     assert _hint(masonry100)["source"] == "legend"
     assert cast(list[object], _hint(masonry100)["evidence"])
-    # v1.16: легенда листа даёт только 100 мм — стена 150 мм остаётся без номинала
-    assert (masonry150["thickness_nominal_mm"], masonry150["thickness_status"]) == (None, "check")
+    # v1.17: в легенде листа только 100 мм — стена 150 x 3000 получает номинал по измерению,
+    # материал остаётся «нет в легенде», предупреждение thickness_not_in_legend
+    assert (masonry150["thickness_nominal_mm"], masonry150["thickness_status"]) == (150, "matched")
     assert (_hint(masonry150)["status"], _hint(masonry150)["value"]) == ("not_in_legend", None)
     codes = [w["code"] for w in _items(cast(dict[str, object], doc["checks"]), "warnings")]
     assert codes.count("thickness_not_in_legend") == 1
@@ -138,7 +139,7 @@ def test_deterministic_bytes(tmp_path: Path) -> None:
 def test_params_carry_new_keys() -> None:
     p = load_params()
     assert p.num("legend_tolerance_mm") == p.num("tolerance_masonry_mm")
-    assert p.texts("frame_partition_layers") == ("07_C112_*",)
+    assert p.texts("frame_partition_layers") == ("07_C112_*", "AUX_C112_*")
     assert p.nums("frame_partition_nominals_mm") == (75, 100, 125, 150, 175, 200)
 
 

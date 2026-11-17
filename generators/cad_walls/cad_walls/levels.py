@@ -38,13 +38,14 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import pymupdf
 import shapely
 from shapely import STRtree
-from shapely.geometry import MultiPoint, Point, Polygon, box
+from shapely.errors import GEOSException
+from shapely.geometry import MultiPoint, MultiPolygon, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 
 from cad_walls.constructions import Construction
@@ -52,6 +53,10 @@ from cad_walls.params import Params
 from cad_walls.slab import SlabData
 
 MITRE = "mitre"
+# Сетка запасного пути наложения (мм): операции GEOS над почти совпадающими границами плиты, стен и
+# участков падают с TopologyException («unable to assign free hole to a shell», АР1.1 стр. 58 ЖК
+# Знаки, DXF движка 2026.11.16); на сетке наложение устойчиво. Миллиметр меньше любого допуска.
+OVERLAY_GRID_MM = 1.0
 SOURCE_MARKS = "marks"
 SOURCE_BASE = "base"
 USE_SURFACE = "surface"
@@ -294,7 +299,7 @@ def read_facets(
     visible: list[BaseGeometry] = []
     for i, geom in enumerate(raw):
         later = [g for g in raw[i + 1 :] if g.intersects(geom)]
-        part = geom.difference(shapely.union_all(later)) if later else geom
+        part = _diff(geom, _union_all(later)) if later else geom
         if not part.is_empty and part.area >= min_area:
             visible.append(part)
     return visible
@@ -302,6 +307,54 @@ def read_facets(
 
 def _parts(geom: BaseGeometry) -> list[Polygon]:
     return [g for g in shapely.get_parts(geom) if isinstance(g, Polygon) and not g.is_empty]
+
+
+def _polygonal(geom: BaseGeometry) -> BaseGeometry:
+    """Только площадные части геометрии: линии и точки (следы `make_valid`) отбрасываются."""
+    found: list[Polygon] = []
+    stack: list[BaseGeometry] = [geom]
+    while stack:
+        g = stack.pop()
+        if isinstance(g, Polygon):
+            if not g.is_empty:
+                found.append(g)
+        elif hasattr(g, "geoms"):
+            stack.extend(g.geoms)
+    return MultiPolygon(found) if found else Polygon()
+
+
+def _on_grid(geom: BaseGeometry) -> BaseGeometry:
+    """Геометрия, исправленная и привязанная к сетке `OVERLAY_GRID_MM` (только площадные части)."""
+    fixed = _polygonal(shapely.make_valid(geom))
+    return _polygonal(shapely.set_precision(fixed, OVERLAY_GRID_MM))
+
+
+def _overlay(op: Callable[..., BaseGeometry], a: BaseGeometry, b: BaseGeometry) -> BaseGeometry:
+    """Наложение двух геометрий; сбой GEOS — повтор по исправленным входам на сетке."""
+    try:
+        return op(a, b)
+    except GEOSException:
+        return op(_on_grid(a), _on_grid(b), grid_size=OVERLAY_GRID_MM)
+
+
+def _diff(a: BaseGeometry, b: BaseGeometry) -> BaseGeometry:
+    return _overlay(shapely.difference, a, b)
+
+
+def _inter(a: BaseGeometry, b: BaseGeometry) -> BaseGeometry:
+    return _overlay(shapely.intersection, a, b)
+
+
+def _union(a: BaseGeometry, b: BaseGeometry) -> BaseGeometry:
+    return _overlay(shapely.union, a, b)
+
+
+def _union_all(geoms: Sequence[BaseGeometry]) -> BaseGeometry:
+    """Объединение набора; сбой GEOS — повтор по исправленным входам на сетке."""
+    try:
+        return shapely.union_all(list(geoms))
+    except GEOSException:
+        return shapely.union_all([_on_grid(g) for g in geoms], grid_size=OVERLAY_GRID_MM)
 
 
 def _clusters(values: Sequence[int], gap: float) -> list[list[int]]:
@@ -331,17 +384,17 @@ def _split_face(
         cell = next((c for c in cells if c.covers(here)), None)
         if cell is None:
             continue
-        piece = cell.intersection(face).intersection(here.buffer(reach))
+        piece = _inter(_inter(cell, face), here.buffer(reach))
         taken[group_of[m.mark.value_mm]].append(piece)
     zones: list[_Zone] = []
     others: list[BaseGeometry] = []
     for i, group in enumerate(groups):
         if i == dominant or not taken[i]:
             continue
-        geom = shapely.union_all(taken[i])
+        geom = _union_all(taken[i])
         others.append(geom)
         zones.append(_Zone(geom, group[0], group[-1], SOURCE_MARKS, counts[i]))
-    rest = face.difference(shapely.union_all(others)) if others else face
+    rest = _diff(face, _union_all(others)) if others else face
     g = groups[dominant]
     zones.append(_Zone(rest, g[0], g[-1], SOURCE_MARKS, counts[dominant]))
     return zones
@@ -393,20 +446,18 @@ def build_levels(
         out["base_mm"], out["base_source"] = title_mm, "title" if title_mm is not None else None
         return out
     facets = _facets_mm(facets_pt, frame)
-    facet_union = shapely.union_all(facets) if facets else Polygon()
+    facet_union = _union_all(facets) if facets else Polygon()
     if slab.shell is not None:
         holes = [*slab.holes, *slab.lintel_holes]
-        slab_area = slab.shell.difference(shapely.union_all(holes)) if holes else slab.shell
+        slab_area = _diff(slab.shell, _union_all(holes)) if holes else slab.shell
     else:
         slab_area = Polygon()
-    area = slab_area.union(facet_union)
+    area = _union(slab_area, facet_union)
     if area.is_empty:
         return missing("нет ни контура плиты, ни скатов кровли: уровни не определены")
-    walls = shapely.union_all([c.polygon for c in cons] + list(lintels))
+    walls = _union_all([c.polygon for c in cons] + list(lintels))
     min_area = p.num("level_face_min_area_mm2")
-    faces = [
-        f for f in _parts(slab_area.difference(walls).difference(facet_union)) if f.area >= min_area
-    ]
+    faces = [f for f in _parts(_diff(_diff(slab_area, walls), facet_union)) if f.area >= min_area]
     units: list[tuple[str, BaseGeometry]] = [(UNIT_FACET, f) for f in facets]
     units += [(UNIT_FACE, f) for f in faces]
     unit_tree = STRtree([u[1] for u in units])
@@ -486,12 +537,12 @@ def build_levels(
     covered: BaseGeometry = Polygon()
     tiles: list[_Zone] = []
     for z in order:
-        piece = z.geom.buffer(margin, join_style=MITRE).intersection(area).difference(covered)
+        piece = _diff(_inter(z.geom.buffer(margin, join_style=MITRE), area), covered)
         if piece.is_empty:
             continue
-        covered = covered.union(piece)
+        covered = _union(covered, piece)
         tiles.append(_Zone(piece, z.low, z.high, z.source, z.marks))
-    rest = area.difference(covered)
+    rest = _diff(area, covered)
     if not rest.is_empty and rest.area >= min_area:
         tiles.append(_Zone(rest, base, base, SOURCE_BASE, 0))
 
@@ -502,7 +553,7 @@ def build_levels(
         merged[key] = (
             t
             if prev is None
-            else _Zone(prev.geom.union(t.geom), t.low, t.high, t.source, prev.marks + t.marks)
+            else _Zone(_union(prev.geom, t.geom), t.low, t.high, t.source, prev.marks + t.marks)
         )
     tol = p.num("level_simplify_mm")
     rows: list[dict[str, object]] = []

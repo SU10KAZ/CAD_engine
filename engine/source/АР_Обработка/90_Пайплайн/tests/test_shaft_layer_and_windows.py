@@ -139,6 +139,21 @@ class WindowBayLayerTests(unittest.TestCase):
         self.assertEqual(len(left),1)
         self.assertIsNone(left[0]['host_thickness_mm'])
 
+    def test_gap_between_supports_deeper_than_a_wall_is_not_given_a_window_host(self):
+        def pier(x0,y0,x1,y1):return {'type':'f','fill':(.753,.753,.753),'rect':fitz.Rect(x0,y0,x1,y1)}
+        core=fitz.Rect(0,0,400,400)
+        self.assertEqual(wp.T['host_thickness_max_mm'],2000)
+        # left facade x=10: a passage between two building blocks, supports 150 pt deep (5250 mm) on both sides of the gap.
+        blocks=[pier(10,10,160,50),pier(10,80,160,120),pier(300,10,302,120)]
+        left=[b for b in wp.find_bays(blocks,core,SCALE)if b['side']=='left']
+        self.assertEqual(len(left),1);self.assertIsNone(left[0]['host_thickness_mm'])
+        rows,warnings=at.window_bay_rows(left);self.assertEqual(rows,[]);self.assertEqual(len(warnings),1)
+        # Piers 600 mm deep and the 1178 mm side walls of a deep loggia are still window hosts.
+        for depth_pt,expected in((600/SCALE,600.0),(1178/SCALE,1178.0)):
+            piers=[pier(10,10,10+depth_pt,50),pier(10,80,10+depth_pt,120),pier(300,10,302,120)]
+            left=[b for b in wp.find_bays(piers,core,SCALE)if b['side']=='left']
+            self.assertAlmostEqual(left[0]['host_thickness_mm'],expected,delta=.01)
+
     def test_cad_consumers_do_not_pick_the_window_layer_as_walls(self):
         import json
         params=json.loads((Path(__file__).resolve().parents[5]/'generators/cad_walls/params/v1.json').read_text(encoding='utf-8'))

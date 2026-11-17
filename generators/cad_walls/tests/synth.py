@@ -79,6 +79,35 @@ def add_door(
     msp.add_blockref(name, (x0, y0), dxfattribs={"layer": DOORS})
 
 
+APPID = "AR_PLAN_PASS"
+
+
+def add_engine_door(
+    doc: Drawing,
+    msp: Modelspace,
+    name: str,
+    bbox: tuple[float, float, float, float],
+    void: Pts | None = None,
+    jambs: Sequence[Pts] = (),
+) -> None:
+    """Блок двери как у движка: габарит (полотно с дугой), контур проёма и грани откосов с XDATA.
+
+    Части блока — в координатах листа относительно точки вставки (левый нижний угол габарита).
+    """
+    if APPID not in doc.appids:
+        doc.appids.new(APPID)
+    x0, y0, x1, y1 = bbox
+    block = doc.blocks.new(name)
+    block.add_lwpolyline([(0, 0), (x1 - x0, 0), (x1 - x0, y1 - y0), (0, y1 - y0)], close=True)
+    if void is not None:
+        outline = block.add_lwpolyline([(x - x0, y - y0) for x, y in void], close=True)
+        outline.set_xdata(APPID, [(1000, name), (1000, "opening_void_boundary_not_material")])
+    for face in jambs:
+        line = block.add_lwpolyline([(x - x0, y - y0) for x, y in face])
+        line.set_xdata(APPID, [(1000, name), (1000, "opening_jamb_face_partial_geometry")])
+    msp.add_blockref(name, (x0, y0), dxfattribs={"layer": DOORS})
+
+
 def run(
     tmp_path: Path, doc: Drawing, pdf: Path | None = None, page: int | None = None
 ) -> dict[str, object]:

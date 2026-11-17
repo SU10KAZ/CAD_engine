@@ -25,6 +25,7 @@ import scale_validation as sv
 import pdf_finish_engine
 from PIL import Image
 from shapely.geometry import shape,Polygon
+from shapely.ops import unary_union
 from shapely.strtree import STRtree
 from shapely import get_parts
 from architectural_geometry import source_strokes
@@ -188,6 +189,54 @@ def configure_transfer_styles(*, profile_connections=False):
         fp.STYLES=with_cad_style(fp.STYLES)
 
 
+# A monolith-coloured fill that is not a wall of this level: an area (a hatched zone of a technical space) or a fill without
+# the concrete hatch (an equipment base, a half-tone mark of a lower level). Its contour goes to its own QA layer and to
+# Контроль_CAD.json, never to the monolith layer. data['monolith'] keeps the source fill (ownership checks).
+MONOLITH_REVIEW_KEY='qa_monolith_review'
+MONOLITH_REVIEW_STYLE=('Монолит: заливка без признаков стены — проверить',(235,90,0),'QA_МОНОЛИТ_НЕ_СТЕНА_ПРОВЕРИТЬ',30)
+
+
+def unhatched_monolith_rows(rows,scale,sheet_hatch_length_mm,rule):
+    """(rows, record): monolith-coloured source fills without the concrete hatch, on a sheet that does hatch its concrete.
+
+    The density of a hatch in building millimetres depends on the sheet scale (its step is constant on paper), so a fill
+    is compared with the median density of the large monolith fills of its own sheet (max_density_ratio of it). When the
+    unhatched fills are not an exception (above max_share of the large fills by count or by area: columns drawn without
+    the hatch beside hatched walls, a sheet that hatches only some of its concrete) it is the drawing convention, the
+    rule is not applied and the record says so. Restored monolith (concrete hatch, column outlines) is not judged."""
+    if not rule or sheet_hatch_length_mm<rule['min_sheet_hatch_length_mm']:return [],None
+    large=[(row,shape(row['geometry']).area*scale*scale)for row in rows if row.get('concrete_hatch_density')is not None
+           and not row.get('restored_from_concrete_hatch')and shape(row['geometry']).area*scale*scale>=rule['min_area_mm2']]
+    if len(large)<rule['min_reference_fills']:return [],None
+    densities=sorted(row['concrete_hatch_density']for row,_ in large);median=densities[len(densities)//2]
+    found=[(row,area)for row,area in large if row['concrete_hatch_density']<rule['max_density_ratio']*median]
+    if not found:return [],None
+    record={'fills':len(found),'large_fills':len(large),'reference_density':median,
+            'count_share':len(found)/len(large),'area_share':sum(a for _,a in found)/sum(a for _,a in large)}
+    if max(record['count_share'],record['area_share'])>rule['max_share']:
+        return [],{**record,'applied':False,'reason':'fills_without_hatch_are_the_drawing_convention_of_the_sheet'}
+    return [row for row,_ in found],{**record,'applied':True}
+
+
+def split_monolith_area_fills(polygons,scale,rule):
+    """(walls, area_fills). An area fill is the part of a monolith polygon that survives a morphological opening by half of
+    min_inscribed_square_mm (a square of that side fits) and is larger than min_area_mm2. Wall-like remainders of the
+    same polygon stay monolith when they are at least min_wall_remainder_mm2; smaller scraps go with the area fill. The
+    remainder is opened by half of min_remainder_width_mm first: the opening leaves needles of zero width along a slanted
+    edge of the polygon (a nub at one corner joined to a nub at the other by an 8 m sliver); they go with the area fill."""
+    if not rule:return list(polygons),[]
+    walls=[];areas=[];radius=rule['min_inscribed_square_mm']/2/scale
+    for polygon in polygons:
+        core=mt.opening(polygon,radius)if polygon.area*scale*scale>rule['min_area_mm2']else None
+        if core is None or core.is_empty or core.area*scale*scale<=rule['min_area_mm2']:
+            walls.append(polygon);continue
+        loose=polygon.difference(core);loose=mt.opening(loose,rule['min_remainder_width_mm']/2/scale).intersection(loose)
+        rest=[part for part in fp.polygon_parts(loose)if part.area*scale*scale>=rule['min_wall_remainder_mm2']]
+        walls+=rest
+        areas+=fp.polygon_parts(polygon.difference(unary_union(rest))if rest else polygon)
+    return walls,areas
+
+
 def build_transfer_scene(data,delta):
     """Construct the actual configured pre-profile Scene used by export."""
     configure_transfer_styles()
@@ -197,6 +246,34 @@ def build_transfer_scene(data,delta):
     }
     fp.STYLES.update({key:style for key,style in source_review_styles.items() if data.get(key)})
     scene=arch.ArchitectureScene(data)
+    from material_profiles import profile_for_data,acceptance_extras
+    scale=(data.get('summary')or{}).get('mm_per_pdf_point')
+    extras=acceptance_extras(profile_for_data(data))if scale else{};review=[]
+    unhatched,unhatched_record=(unhatched_monolith_rows(data['monolith'],scale,data['summary'].get('concrete_hatch_length_mm',0.0),
+                                                        extras.get('monolith_without_hatch'))if scale else([],None))
+    if unhatched_record and not unhatched_record['applied']:data['summary']['monolith_without_hatch_not_applied']=unhatched_record
+    polygons=scene.layers['monolith']['polygons']
+    if unhatched:
+        skip={id(row)for row in unhatched}
+        polygons=fp.polygon_parts(unary_union([shape(row['geometry'])for row in data['monolith']if id(row)not in skip]))
+        bare=unary_union([shape(row['geometry'])for row in unhatched]).difference(unary_union(polygons))
+        review+=[('no_concrete_hatch',part)for part in fp.polygon_parts(bare)]
+    walls,areas=split_monolith_area_fills(polygons,scale,extras.get('massive_monolith'))
+    review+=[('area_fill',part)for part in areas]
+    if review:
+        parts=[part for _,part in review]
+        fp.STYLES[MONOLITH_REVIEW_KEY]=MONOLITH_REVIEW_STYLE
+        scene.layers['monolith'].update(polygons=walls,polygon_tree=STRtree(walls))
+        scene.layers[MONOLITH_REVIEW_KEY]={'polygons':parts,'lines':[],'polygon_tree':STRtree(parts),'line_tree':STRtree([])}
+        # The wall contours that outline only such a fill are not wall contours either; a contour shared with remaining
+        # material (a wall beside the zone) stays.
+        tolerance=.5/scale
+        kept=unary_union([*walls,*scene.layers['masonry']['polygons'],*scene.layers['insulation']['polygons']]).boundary.buffer(tolerance)
+        strip=unary_union([q.boundary for q in parts]).buffer(tolerance).difference(kept)
+        lines=[g for line in scene.layers['walls']['lines']for g in get_parts(line.difference(strip))if g.geom_type=='LineString'and g.length>tolerance]
+        scene.layers['walls'].update(lines=lines,line_tree=STRtree(lines))
+        data['summary']['monolith_fills_for_review']=[{'reason':reason,'area_m2':round(q.area*scale*scale/1e6,3),
+            'bounds_pdf_display_pt':[round(v,2)for v in q.bounds]}for reason,q in review]
     boundaries=[part for room in data['common_rooms']if room.get('topology_status')in('single_public_room_cell','source_supported_room_cell_requires_review')and room.get('geometry')
                 for part in get_parts(shape(room['geometry']).boundary)if part.geom_type=='LineString']
     portals=[shape(q['geometry'])for q in delta['portals']['portals']]
@@ -312,7 +389,7 @@ def cad_export(data,scene,folder,*,require_geometry=False):
             polygons=[]
         for geometry in polygons:
             for polygon in fp.polygon_parts(geometry):
-                if key=='qa':
+                if key in('qa',MONOLITH_REVIEW_KEY):
                     rings=[polygon.exterior,*polygon.interiors]
                     for ring in rings:doc.modelspace().add_lwpolyline(model(ring.coords),close=True,dxfattribs={'layer':layer});count+=1
                     continue
@@ -345,7 +422,18 @@ def cad_export(data,scene,folder,*,require_geometry=False):
     return {'file':target.name,'sha256':p.digest(target),'audit_errors':errors,'door_block_inserts':len(expected_doors),'gate_block_inserts':len(expected_gates),
             'source_closure_system_inserts':len(expected_closures),
             'one_insert_per_door_block':True,'units':'mm','origin_pdf_display_pt':origin,'layers':counts,'dwg_exported':False,'quantity_release_allowed':False,
-            **({'masonry_by_thickness':masonry_report}if masonry_report else{})}
+            **({'masonry_by_thickness':masonry_report}if masonry_report else{}),
+            **({'monolith_from_concrete_hatch':[{'source_hatch_paths':q['source_hatch_paths'],'area_m2':round(q['area_mm2']/1e6,3),
+                'effective_width_mm':round(q['effective_width_mm'],1),'density_ratio':round(q['density_ratio'],2),
+                'bbox_mm':[round(v,1)for v in(*model([q['bounds_pdf_display_pt'][0::3]])[0],*model([q['bounds_pdf_display_pt'][2:0:-1]])[0])]}
+                for q in summary['monolith_from_concrete_hatch']]}if summary.get('monolith_from_concrete_hatch')else{}),
+            **({'monolith_without_hatch_not_applied':summary['monolith_without_hatch_not_applied']}if summary.get('monolith_without_hatch_not_applied')else{}),
+            **({'restored_split_columns':[{'source_path':q['source_path'],'sides_mm':q['sides_mm'],
+                'bbox_mm':[round(v,1)for v in(*model([shape(q['geometry']).bounds[0::3]])[0],*model([shape(q['geometry']).bounds[2:0:-1]])[0])]}
+                for q in summary['restored_split_columns']]}if summary.get('restored_split_columns')else{}),
+            **({'monolith_fills_for_review':[{'reason':q['reason'],'area_m2':q['area_m2'],'layer':MONOLITH_REVIEW_STYLE[2],
+                'bbox_mm':[round(v,1)for v in(*model([q['bounds_pdf_display_pt'][0::3]])[0],*model([q['bounds_pdf_display_pt'][2:0:-1]])[0])]}
+                for q in summary['monolith_fills_for_review']]}if summary.get('monolith_fills_for_review')else{})}
 
 
 CSS='''*{box-sizing:border-box}body{margin:0;background:#f0f4f7;color:#172d3c;font:16px/1.55 "Segoe UI",sans-serif}main{max-width:1160px;margin:32px auto;padding:0 22px}h1{font-size:32px;line-height:1.2}h2{font-size:22px}section,.card{background:white;border:1px solid #dbe4ea;border-radius:16px;padding:24px;margin:20px 0}a{color:#006e79;overflow-wrap:anywhere}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px 9px;border-bottom:1px solid #e1e8ed}small,.muted{color:#596d7c}.scroll{overflow:auto}img{display:block;width:100%;height:auto;margin-top:14px}details{margin:16px 0}summary{cursor:pointer;font-weight:600}.pill{display:inline-block;background:#fff1cf;color:#815500;border-radius:99px;padding:4px 12px}.steps{display:flex;gap:6px;flex-wrap:wrap}.steps span{padding:5px 10px;border-radius:6px;background:#e9f2f0}.error{color:#aa2733}code{overflow-wrap:anywhere}button{padding:9px 14px;border:1px solid #abc1c7;border-radius:7px;background:white;cursor:pointer}@media(max-width:620px){main{margin:18px auto;padding:0 12px}section,.card{padding:16px}h1{font-size:26px}td,th{padding:8px}}'''
@@ -627,6 +715,17 @@ def run_view(page,drawings,record,region,view,run,root):
             with gzip.open(folder/'Геометрия.json.gz','wt',encoding='utf-8')as f:json.dump(data,f,ensure_ascii=False,separators=(',',':'))
             p.write_json(folder/'Контроль.json',checks);p.write_json(folder/'Топология.json',delta)
             scene=build_transfer_scene(data,delta)
+            if data['summary'].get('restored_split_columns'):
+                job['issues'].append(f"Колонны, заливку которых разрезает стена, обведены по полному габариту: {len(data['summary']['restored_split_columns'])}. "
+                    'Кладка внутри габарита исключена — проверьте по КР.')
+            if data['summary'].get('monolith_from_concrete_hatch'):
+                job['issues'].append(f"Монолит по штриховке бетона между жирными контурами без серой заливки: {len(data['summary']['monolith_from_concrete_hatch'])} участков. "
+                    'Добавлен в монолит — проверьте.')
+            if data['summary'].get('monolith_fills_for_review'):
+                # Геометрия.json.gz was written before the scene: it gets the list too.
+                with gzip.open(folder/'Геометрия.json.gz','wt',encoding='utf-8')as f:json.dump(data,f,ensure_ascii=False,separators=(',',':'))
+                job['issues'].append(f"Заливки цвета монолита без признаков стены (площадная зона либо нет штриховки бетона): {len(data['summary']['monolith_fills_for_review'])}. "
+                    f'Вынесены в слой {MONOLITH_REVIEW_STYLE[2]}, в монолит не включены — проверьте.')
             from source_profile_connections import attach_to_data,install_review_scene
             data=attach_to_data(data,profile_connections,scene=scene)
             fp.STYLES=install_review_scene(scene,data,fp.STYLES)

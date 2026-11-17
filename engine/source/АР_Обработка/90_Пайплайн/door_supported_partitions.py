@@ -68,6 +68,18 @@ def detect(strokes,scale,material,doors,spans=()):
                     'reason':'unhatched_hollow_enclosure_contains_explicit_native_lift_mark',
                     'excluded_from_wall_candidates':True})
                 continue
+        # The free space of a lift shaft behind the car is a U-shaped cell, not a ring: the lift mark lies in the opening
+        # of the U. A cell whose convex hull holds the mark, is as large as a shaft and wraps it (at least 3/4 of the hull
+        # outline is the cell's own outline; an L partition at the corner of a shaft has about 0.6) is that space.
+        hull=g.convex_hull
+        labels=[q for q in spans if re.fullmatch(r'Лф\s*[-–]\s*\d+',q['text'].strip(),re.I)
+                and hull.covers(box(*q['bbox']).centroid)]
+        wraps=bool(labels)and hull.boundary.intersection(g.boundary.buffer(1/scale)).length>=.75*hull.length
+        if wraps and hull.area*scale**2>=1e6:
+            equipment.append({'bounds':list(g.bounds),'source_equipment_labels':labels,
+                'reason':'unhatched_open_enclosure_hull_contains_explicit_native_lift_mark',
+                'excluded_from_wall_candidates':True})
+            continue
         rect=g.minimum_rotated_rectangle;pts=list(rect.exterior.coords);vectors=[(np.array(b)-a,math.dist(a,b))for a,b in zip(pts,pts[1:])]
         vector,long=max(vectors,key=lambda q:q[1]);direction=vector/np.linalg.norm(vector);related=[]
         for id,c,t,u in anchors:

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pipeline
 import numpy as np
-from scale_validation import dimension_candidates,validate_candidates,analyze,native_spans
+from scale_validation import dimension_candidates,validate_candidates,analyze,native_spans,tolerate_outliers
 from unittest.mock import patch
 
 
@@ -67,8 +67,12 @@ class ScaleValidationTests(unittest.TestCase):
             before=analyze(None,None,None,spans+[number])
             number['apartment_label_context']={'text':'Кв 6033','block_index':0,'line_index':0}
             after=analyze(None,None,None,spans+[number])
-        self.assertEqual(before['status'],'needs_review')
+        # The unexplained duplicate is a single gross outlier: tolerated, but kept as a documentation question.
+        self.assertEqual(before['status'],'dimension_checks_passed')
+        self.assertEqual(before['outlier_tolerance']['rule'],'single_gross_outlier')
+        self.assertEqual([q['label_mm']for q in before['outlier_tolerance']['outliers']],[6033])
         self.assertEqual(after['status'],'dimension_checks_passed')
+        self.assertNotIn('outlier_tolerance',after)
         self.assertEqual(before['controls'],after['controls'])
         self.assertEqual([r['reason'] for r in after['unassociated_numeric_labels']],['native_apartment_number'])
 
@@ -149,6 +153,51 @@ class ScaleValidationTests(unittest.TestCase):
         row=next(row for row in result['controls'] if row['span_index']==changed['span_index'])
         self.assertAlmostEqual(row['residual_mm'],5)
         self.assertFalse(result['anchored_conflicts'])
+
+    @staticmethod
+    def _perturbed(indices,ratio,interval_counts=None):
+        segments,spans,_=drawing(interval_counts=interval_counts)
+        controls,_=dimension_candidates(segments,spans)
+        for i in indices:
+            controls[i]['length_pt']/=ratio
+            controls[i]['scale_mm_per_pt']*=ratio
+        return controls
+
+    def test_one_outlier_among_many_agreeing_dimensions_is_tolerated_as_a_question(self):
+        many=((6,6,6,6),(6,6,6,6))
+        result=validate_candidates(self._perturbed([0],1.02,many))
+        self.assertEqual(result['status'],'needs_review')
+        self.assertTrue(result['geometry_checks_passed'])
+        tolerated=tolerate_outliers(result)
+        self.assertEqual(tolerated['status'],'dimension_checks_passed')
+        self.assertEqual(tolerated['outlier_tolerance']['rule'],'few_outliers_among_many_agreeing')
+        self.assertEqual(len(tolerated['outlier_tolerance']['documentation_questions']),1)
+        self.assertEqual(len(tolerated['anchored_conflicts']),1)
+        self.assertEqual(tolerated['mm_per_pdf_point_fitted'],result['mm_per_pdf_point_fitted'])
+
+    def test_too_many_outliers_still_block(self):
+        many=((6,6,6,6),(6,6,6,6))
+        result=validate_candidates(self._perturbed([0,7,14,21,28],1.02,many))
+        self.assertGreaterEqual(len(result['anchored_conflicts']),5)
+        self.assertIsNone(tolerate_outliers(result))
+
+    def test_single_outlier_needs_many_agreeing_unless_it_is_gross(self):
+        slight=validate_candidates(self._perturbed([0],1.02))
+        self.assertLess(len(slight['controls']),20)
+        self.assertIsNone(tolerate_outliers(slight))
+        gross=tolerate_outliers(validate_candidates(self._perturbed([0],3)))
+        self.assertEqual(gross['status'],'dimension_checks_passed')
+        self.assertEqual(gross['outlier_tolerance']['rule'],'single_gross_outlier')
+
+    def test_outlier_tolerance_never_overrides_failed_geometry_or_printed_scale(self):
+        segments,spans,_=drawing()
+        controls,_=dimension_candidates(segments,spans)
+        controls[0]['length_pt']/=3;controls[0]['scale_mm_per_pt']*=3
+        wrong_print=validate_candidates(controls,[200])
+        self.assertFalse(wrong_print['geometry_checks_passed'])
+        self.assertIsNone(tolerate_outliers(wrong_print))
+        one_axis=validate_candidates([q for q in controls if round(q['axis_angle_deg'])%180==round(controls[0]['axis_angle_deg'])%180])
+        self.assertIsNone(tolerate_outliers(one_axis))
 
 
 if __name__=='__main__':unittest.main()

@@ -7,15 +7,29 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
-from shapely.geometry import Polygon
+import shapely
+from shapely.geometry import LineString, Polygon
 from shapely.geometry.base import BaseGeometry
 
-from cad_walls.cat import MeshError, Pt, RawPiece, decompose, min_rect_sides
+from cad_walls.cat import Blockers, MeshError, Pt, RawPiece, decompose, min_rect_sides
 from cad_walls.errors import Issue
 from cad_walls.fill import Fill
 from cad_walls.params import Params
 
 MIN_AXIS_POINTS = 2
+# Толщина по площади и периметру совпала с короткой стороной описанного прямоугольника с такой
+# точностью — прямоугольник точный
+RECT_EXACT_TOL_MM = 0.5
+# Обрубок (`_end_contact`): контур самого куска вычитается из заливки с этим запасом, чтобы шов
+# разбиения (расхождение координат в доли мм) не читался как примыкание по всем сторонам
+STUB_SELF_MARGIN_MM = 0.5
+# Вырожденная игла во входе (перемычка нулевой ширины после вычитания в движке): части куска
+# уже 2·OUTLINE_EPS_MM не участвуют в габарите, если без них теряется не больше
+# OUTLINE_AREA_SHARE площади
+OUTLINE_EPS_MM = 0.5
+OUTLINE_AREA_SHARE = 0.001
+# Полоска монолита (`_attach_slivers`) касается соседней заливки, если зазор не больше этого
+SLIVER_CONTACT_TOL_MM = 1.0
 
 
 @dataclass
@@ -31,6 +45,10 @@ class Construction:
     source_layers: list[str] = field(default_factory=list)
     # параллельно axis: полигон участка линии до склейки одной толщины; в выходной JSON не выводится
     axis_parts: list[Polygon] = field(default_factory=list)
+    # габарит сечения монолита в плане: стороны описанного прямоугольника (короткая, длинная), мм
+    section: tuple[float, float] | None = None
+    # номинал кладки принят по измерению: толщины нет в легенде листа (`thickness_not_in_legend`)
+    off_legend: bool = False
 
     @property
     def thickness(self) -> float:
@@ -75,6 +93,74 @@ def _rect_piece(poly: Polygon) -> RawPiece:
     return RawPiece(poly, [[p0, p1]], [], [poly])
 
 
+def _outline(raw: RawPiece, p: Params) -> RawPiece:
+    """Участок без вырожденных игл: по нему меряются стороны, вид, толщина и bbox.
+
+    Игла нулевой ширины (остаток вычитания в движке) уводит описанный прямоугольник на метры:
+    выступ 300 x 200 мерился как монолит со стороной 8413 мм (`column_too_large`). Участок, у
+    которого открытие на `OUTLINE_EPS_MM` меняет габарит, а площадь — не больше
+    `OUTLINE_AREA_SHARE`, заменяется открытым контуром одной конструкцией; иначе — без изменений.
+    """
+    poly = raw.polygon
+    opened = poly.buffer(-OUTLINE_EPS_MM, join_style="mitre").buffer(
+        OUTLINE_EPS_MM, join_style="mitre"
+    )
+    parts = [g for g in shapely.get_parts(opened.intersection(poly)) if isinstance(g, Polygon)]
+    if not parts:
+        return raw
+    best = max(parts, key=lambda g: g.area)
+    moved = max(abs(a - b) for a, b in zip(best.bounds, poly.bounds, strict=True))
+    if moved <= 2 * OUTLINE_EPS_MM or best.area < poly.area * (1 - OUTLINE_AREA_SHARE):
+        return raw
+    _, _, rect_area = min_rect_sides(best)
+    if rect_area > 0 and best.area / rect_area >= p.num("rect_fill_ratio"):
+        return _rect_piece(best)  # ось и ширины куска шли по игле: блок — одна конструкция
+    return RawPiece(best, raw.axis, raw.widths, raw.axis_parts)
+
+
+def _attach_slivers(parts: list[Polygon], p: Params) -> list[Polygon]:
+    """Полоска монолита не шире `sliver_max_width_mm`, касающаяся другой заливки монолита.
+
+    Это край соседа (щепка между гранью и заливкой), а не колонна: присоединяется к соседу,
+    площадь сохраняется (зазор до `SLIVER_CONTACT_TOL_MM` закрывается перемычкой по пересечению
+    окрестностей).
+    """
+    limit = p.num("sliver_max_width_mm")
+    cur: list[Polygon | None] = list(parts)
+    tree = shapely.STRtree(parts)
+    for i, sliver in enumerate(parts):
+        if min_rect_sides(sliver)[0] > limit:
+            continue
+        near = [
+            int(j)
+            for j in tree.query(sliver, predicate="dwithin", distance=SLIVER_CONTACT_TOL_MM)
+            if int(j) != i and cur[int(j)] is not None and min_rect_sides(parts[int(j)])[0] > limit
+        ]
+        if not near:
+            continue
+        j = max(near, key=lambda k: parts[k].area)
+        host = cur[j]
+        if host is None:
+            continue
+        merged = shapely.union_all([host, sliver])
+        if not isinstance(merged, Polygon):
+            reach = SLIVER_CONTACT_TOL_MM
+            bridge = sliver.buffer(reach, join_style="mitre").intersection(
+                host.buffer(reach, join_style="mitre")
+            )
+            whole = shapely.union_all([merged, bridge])
+            # окрестности пересекаются и в стороне от зазора: такие кусочки моста — не заливка
+            keep = [
+                g
+                for g in shapely.get_parts(whole)
+                if isinstance(g, Polygon) and g.intersection(merged).area > 0
+            ]
+            merged = keep[0] if len(keep) == 1 else whole
+        if isinstance(merged, Polygon):
+            cur[j], cur[i] = merged, None
+    return [g for g in cur if g is not None]
+
+
 def _axis(raw: RawPiece) -> tuple[list[list[Pt]], list[Polygon]]:
     """Оси конструкции и полигоны их участков; нет оси — средняя линия описанного прямоугольника."""
     parts = (
@@ -100,6 +186,143 @@ def _measure(raw: RawPiece, p: Params) -> float:
     if raw.widths:
         return float(np.median(raw.widths))
     return t_rect if t_rect > 0 else short
+
+
+def _rect_side(
+    poly: Polygon,
+    t: float,
+    nominals: tuple[float, ...],
+    tol: float,
+    p: Params,
+    family: str,
+    others: Blockers,
+) -> float:
+    """Толщина почти-прямоугольника по сторонам описанного прямоугольника.
+
+    Толщина по площади и периметру занижена у зубчатого или надрезанного контура (периметр
+    завышен) и может случайно лечь на чужой номинал (колонна 400 x 600 с надрезом — «350»): когда
+    она расходится с короткой стороной описанного прямоугольника, сторона важнее. Номинала нет —
+    измеренной считается сторона. Толщина по длинной стороне — только у обрубка (`_is_stub`).
+    Не почти-прямоугольник — `t` как есть, кроме зубчатого (`_jagged_side`).
+    """
+    short, long_side, rect_area = min_rect_sides(poly)
+    if short <= 0 or rect_area <= 0:
+        return t
+    fill = poly.area / rect_area
+    if fill < p.num("rect_fill_ratio"):
+        return _jagged_side(poly, t, (short, long_side), fill, nominals, tol, p)
+    if abs(t - short) <= RECT_EXACT_TOL_MM:
+        # точный прямоугольник: обе оценки совпадают, спорить не о чем
+        if match_nominal(t, nominals, tol) is not None:
+            return t
+    elif match_nominal(short, nominals, tol) is not None:
+        return short  # надрез или зубцы: сторона надёжнее площади и периметра
+    elif match_nominal(t, nominals, tol) is not None:
+        return t
+    if _is_stub(poly, (short, long_side), nominals, tol, p, family, others):
+        return long_side
+    return short
+
+
+def _is_stub(
+    poly: Polygon,
+    sides: tuple[float, float],
+    nominals: tuple[float, ...],
+    tol: float,
+    p: Params,
+    family: str,
+    others: Blockers,
+) -> bool:
+    """Почти-прямоугольник короче своей толщины: толщина — длинная сторона.
+
+    Длинная сторона совпадает с номиналом и не длиннее `stub_max_aspect` коротких, а короткая не
+    похожа ни на один номинал общего списка (`off_legend_tolerance_mm`): кусок 100 x 200 при
+    легенде 80/200 — перегородка 100, а не «стена 200». Дальше по виду:
+    - монолит — колонна при любом прочтении сторон (длинная не больше `column_max_aspect`
+      коротких): 500 x 412 — колонна с номиналом 500; 235 x 600 остаётся пилоном на проверке;
+    - кладка — торец стены: одна длинная сторона прижата к другой конструкции не меньше чем на
+      `stub_contact_share` своей длины, а короткие стороны (грани стены) свободны (обрубок стены
+      200 длиной 156 мм между колонной и фасадом). Отдельно стоящий короткий кусок — не обрубок.
+    """
+    short, long_side = sides
+    if match_nominal(long_side, nominals, tol) is None:
+        return False
+    if long_side > p.num("stub_max_aspect") * short:
+        return False
+    general = p.nums(f"nominals_{family}_mm")
+    if match_nominal(short, general, p.num("off_legend_tolerance_mm")) is not None:
+        return False
+    if family == "monolith":
+        return long_side <= p.num("column_max_aspect") * short
+    return _end_contact(poly, others, p)
+
+
+def _end_contact(poly: Polygon, others: Blockers, p: Params) -> bool:
+    """Кусок прижат к чужой заливке одной длинной стороной, короткие стороны свободны."""
+    rect = poly.minimum_rotated_rectangle
+    if others.tree is None or not isinstance(rect, Polygon):
+        return False
+    c = list(rect.exterior.coords)[:4]
+    sides = [LineString([c[i], c[(i + 1) % 4]]) for i in range(4)]
+    tol = p.num("stub_contact_tol_mm")
+    near = [others.polygons[int(i)] for i in others.tree.query(poly.buffer(tol))]
+    # сам кусок (с запасом на шов разбиения) вычитается: остаются соседи по заливке и чужая заливка
+    other = shapely.union_all(near).difference(poly.buffer(STUB_SELF_MARGIN_MM)) if near else None
+    if other is None or other.is_empty:
+        return False
+    zone = other.buffer(tol)
+    share = [s.intersection(zone).length / s.length if s.length > 0 else 0.0 for s in sides]
+    order = sorted(range(4), key=lambda i: -sides[i].length)
+    need = p.num("stub_contact_share")
+    return max(share[i] for i in order[:2]) >= need and max(share[i] for i in order[2:]) <= 1 - need
+
+
+def _jagged_side(
+    poly: Polygon,
+    t: float,
+    sides: tuple[float, float],
+    fill: float,
+    nominals: tuple[float, ...],
+    tol: float,
+    p: Params,
+) -> float:
+    """Толщина зубчатого повёрнутого куска: средняя ширина по описанному прямоугольнику.
+
+    Заливка повёрнутой стены, сведённая к ступенькам (подземный этаж, косые оси), заполняет
+    описанный прямоугольник на `jagged_fill_min` … `rect_fill_ratio`: периметр завышен зубцами, и
+    толщина по площади и периметру занижена (стена 400 — «277»), а короткая сторона завышена на
+    высоту зубца. Средняя ширина — площадь / длинная сторона (= заполнение x короткая сторона) —
+    берётся, только если ложится на номинал, а `t` номинала не даёт; иначе `t` как есть.
+    Зубцы — когда периметр больше периметра описанного прямоугольника хотя бы в
+    `jagged_perimeter_ratio` раз: у блока со срезанными углами (950 x 4800, заполнение 0,95)
+    периметр меньше, и средняя ширина (905) толщиной не становится.
+    """
+    short, long_side = sides
+    if fill < p.num("jagged_fill_min") or long_side <= 0:
+        return t
+    if poly.length < p.num("jagged_perimeter_ratio") * 2 * (short + long_side):
+        return t
+    if match_nominal(t, nominals, tol) is not None:
+        return t
+    mean = poly.area / long_side
+    return mean if match_nominal(mean, nominals, tol) is not None else t
+
+
+def _section(poly: Polygon, kind: str, p: Params) -> tuple[float, float] | None:
+    """Габарит сечения монолита: колонна, пилон или прямоугольный блок не шире предела колонны.
+
+    У таких конструкций площадь в плане точная и объём — площадь на высоту, даже когда сторона
+    вне сетки номиналов (колонна 700 x 900, блок 950 мм). Стена — None.
+    """
+    short, long_side, rect_area = min_rect_sides(poly)
+    if short <= 0 or rect_area <= 0:
+        return None
+    block = poly.area / rect_area >= p.num("rect_fill_ratio") and short <= p.num(
+        "column_max_side_mm"
+    )
+    if kind in ("monolith_column", "monolith_pylon") or block:
+        return (short, long_side)
+    return None
 
 
 def _monolith_kind(poly: Polygon, t: float, p: Params) -> str:
@@ -160,25 +383,60 @@ def _layers_of(poly: Polygon, layers: dict[str, BaseGeometry]) -> list[str]:
     return sorted(name for name, geom in layers.items() if geom.intersection(poly).area > 1.0)
 
 
+def _off_legend_nominal(raw: RawPiece, t: float, p: Params) -> float | None:
+    """Номинал общего списка для стены, толщины которой нет в легенде листа; обрывок — None.
+
+    Легенда листа перечисляет не все стены (наружные стены террас 250 мм при легенде 80/100/200):
+    номинал принимается по измерению, когда это стена, а не обрывок, — измеренная толщина ложится
+    на номинал общего списка в узком допуске `off_legend_tolerance_mm`, длина по оси не меньше
+    `off_legend_min_aspect` толщин и ширины участка устойчивы (не меньше `off_legend_width_share`
+    хорд в допуске). Иначе толщина остаётся на проверке: 65 мм при легенде 80 не становится «75»,
+    блок 300 x 600 у окна — «кладкой 300».
+    """
+    tol = p.num("off_legend_tolerance_mm")
+    nominal = match_nominal(t, p.nums("nominals_masonry_mm"), tol)
+    if nominal is None or raw.polygon.area / t < p.num("off_legend_min_aspect") * t:
+        return None
+    if raw.widths:
+        steady = sum(1 for w in raw.widths if abs(w - nominal) <= tol)
+        if steady < p.num("off_legend_width_share") * len(raw.widths):
+            return None
+    return nominal
+
+
 def _off_legend_issues(
     cons: list[Construction], legend: tuple[float, ...], p: Params
 ) -> list[Issue]:
-    """Кладка без номинала, чья толщина совпала бы с номиналом общего списка вне легенды листа.
+    """Кладка с толщиной вне легенды листа: номинал принят по измерению либо не присвоен.
 
-    Предупреждение — на толщину, если таких кусков набралось на `legend_gap_min_area_mm2`:
-    обрезки у примыканий остаются только со статусом `check`.
+    Принятый по измерению номинал (`off_legend`) — предупреждение всегда. Кладка без номинала,
+    чья толщина совпала бы с номиналом общего списка, — если таких кусков набралось на
+    `legend_gap_min_area_mm2`: обрезки у примыканий остаются только со статусом `check`.
     """
     tol = p.num("tolerance_masonry_mm")
     min_area = p.num("legend_gap_min_area_mm2")
     known = ", ".join(f"{t:g}" for t in legend)
+    taken: dict[float, list[Construction]] = {}
     groups: dict[float, list[Construction]] = {}
     for c in cons:
-        if c.family != "masonry" or c.thickness_nominal is not None:
+        if c.family != "masonry":
             continue
-        other = match_nominal(c.thickness_measured, p.nums("nominals_masonry_mm"), tol)
-        if other is not None:
-            groups.setdefault(other, []).append(c)
-    return [
+        if c.off_legend and c.thickness_nominal is not None:
+            taken.setdefault(c.thickness_nominal, []).append(c)
+        elif c.thickness_nominal is None:
+            other = match_nominal(c.thickness_measured, p.nums("nominals_masonry_mm"), tol)
+            if other is not None:
+                groups.setdefault(other, []).append(c)
+    out = [
+        Issue(
+            "thickness_not_in_legend",
+            f"кладка {nominal:g} мм: {len(items)} шт., "
+            f"{sum(c.polygon.area for c in items) / 1e6:.2f} м² — толщины нет в легенде листа "
+            f"({known} мм), номинал принят по измерению — проверить",
+        )
+        for nominal, items in sorted(taken.items())
+    ]
+    out += [
         Issue(
             "thickness_not_in_legend",
             f"кладка {nominal:g} мм: {len(items)} шт., "
@@ -188,6 +446,7 @@ def _off_legend_issues(
         for nominal, items in sorted(groups.items())
         if sum(c.polygon.area for c in items) >= min_area
     ]
+    return out
 
 
 def build_constructions(
@@ -209,22 +468,33 @@ def build_constructions(
     out: list[Construction] = []
     too_large: list[Construction] = []
     min_area = p.num("min_construction_area_mm2")
+    # монолит рядом с кладкой: по нему узнаётся остаток стены вдоль колонны (cat._merge_fragments)
+    monolith = Blockers.of(fill.polygons["monolith"])
+    # вся заливка: по ней узнаётся торец стены у обрубка (`_is_stub`)
+    every = Blockers.of([*fill.polygons["masonry"], *fill.polygons["monolith"]])
     for family in ("masonry", "monolith"):
         nominals = p.nums(f"nominals_{family}_mm")
         if family == "masonry" and legend_masonry:
             nominals = tuple(sorted(legend_masonry))
         tol = p.num(f"tolerance_{family}_mm")
-        for comp in fill.polygons[family]:
+        comps = fill.polygons[family]
+        if family == "monolith":
+            comps = _attach_slivers(comps, p)
+        for comp in comps:
             _, _, rect_area = min_rect_sides(comp)
-            if (
+            whole = (
                 not comp.interiors
                 and rect_area > 0
                 and comp.area / rect_area >= p.num("rect_fill_ratio")
-            ):
+            )
+            # малый не-прямоугольный монолит (Т-, Г-образная колонна) — одна колонна без разбиения
+            if whole or (family == "monolith" and _small_column_side(comp, p) is not None):
                 pieces = [_rect_piece(comp)]
             else:
                 try:
-                    pieces = decompose(comp, nominals, tol, p)
+                    pieces = decompose(
+                        comp, nominals, tol, p, monolith if family == "masonry" else None
+                    )
                 except MeshError as exc:
                     if issues is not None:
                         c = comp.representative_point()
@@ -236,10 +506,12 @@ def build_constructions(
                             )
                         )
                     continue
-            for raw in pieces:
+            for piece in pieces:
+                raw = _outline(piece, p)
                 t = _measure(raw, p)
                 if t <= 0 or raw.polygon.area < min_area:
                     continue  # обрывок штриховки: конструкцией не считается
+                t = _rect_side(raw.polygon, t, nominals, tol, p, family, every)
                 kind = family if family == "masonry" else _monolith_kind(raw.polygon, t, p)
                 if family == "monolith":
                     side = _small_column_side(raw.polygon, p)
@@ -248,6 +520,11 @@ def build_constructions(
                         kind, t = "monolith_column", side
                 oversize = kind == "monolith_column" and _column_too_large(raw.polygon, p)
                 axis, axis_parts = _axis(raw)
+                nominal = None if oversize else match_nominal(t, nominals, tol)
+                off_legend = False
+                if nominal is None and family == "masonry" and legend_masonry:
+                    nominal = _off_legend_nominal(raw, t, p)
+                    off_legend = nominal is not None
                 con = Construction(
                     id="",
                     # блок больше предела колонны: вид — общий монолит, толщина на проверку
@@ -256,10 +533,14 @@ def build_constructions(
                     polygon=raw.polygon,
                     axis=axis,
                     thickness_measured=t,
-                    thickness_nominal=None if oversize else match_nominal(t, nominals, tol),
+                    thickness_nominal=nominal,
                     length_axis=raw.polygon.area / t,
                     source_layers=_layers_of(raw.polygon, layers[family]),
                     axis_parts=axis_parts,
+                    section=(
+                        None if family != "monolith" or oversize else _section(raw.polygon, kind, p)
+                    ),
+                    off_legend=off_legend,
                 )
                 out.append(con)
                 if oversize:

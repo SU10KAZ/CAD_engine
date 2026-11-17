@@ -14,6 +14,13 @@ import pymupdf as fitz
 TEMPLATE=Path(__file__).resolve().parent/'templates'/'material-profiles-v1.json'
 GRAY_FIELDS=('monolith_fill_gray','shaft_fill_gray','masonry_hatch_gray','concrete_hatch_gray','alternate_boundary_gray')
 ACCEPTANCE_FIELDS=('min_area_mm2','min_effective_width_mm','min_hatch_lines','min_hatch_density','min_boundary_fraction','max_effective_width_mm')
+EXTRA_FIELDS={'thin_faces':('min_face_width_pt','min_density_ratio','min_effective_width_mm','max_effective_width_mm','max_minor_direction_share','max_halftone_boundary_fraction','min_diagonal_fraction'),
+              'sparse_hatch':('min_area_mm2','max_density_ratio','max_share'),
+              'hatch_density_reference':('min_underlays',),
+              'massive_monolith':('min_area_mm2','min_inscribed_square_mm','min_wall_remainder_mm2','min_remainder_width_mm'),
+              'monolith_without_hatch':('min_area_mm2','max_density_ratio','max_share','min_reference_fills','min_sheet_hatch_length_mm'),
+              'concrete_hatch_monolith':('min_contour_width_pt','cluster_radius_mm','min_area_mm2','max_area_mm2','max_effective_width_mm','min_density_ratio','min_reference_fills'),
+              'split_columns':('min_side_mm','max_side_mm','max_fill_ratio','min_masonry_share_of_rest','min_outline_support','min_masonry_left_mm2')}
 
 
 def check_profile_fields(profile,name):
@@ -40,6 +47,14 @@ def load_template(path=TEMPLATE):
     if len(set(ids))!=len(ids):raise ValueError('Material profile ids must be unique')
     if template.get('default_profile')not in ids:raise ValueError('Default material profile is not defined')
     for profile in profiles:check_profile_fields(profile,f'Material profile {profile["id"]}')
+    extras=template.get('acceptance_extras')or{}
+    if not isinstance(extras,dict)or set(extras)-set(ids):raise ValueError('acceptance_extras must be keyed by defined profile ids')
+    for name,block in extras.items():
+        for key,fields in EXTRA_FIELDS.items():
+            rule=block.get(key)
+            if rule is None:continue
+            missing=[f for f in fields if isinstance(rule.get(f),bool)or not isinstance(rule.get(f),(int,float))]
+            if missing:raise ValueError(f'acceptance_extras {name}: {key} needs numbers: {", ".join(missing)}')
     return template
 
 
@@ -96,6 +111,15 @@ def clear_operator_profile():
 
 def active_operator_profile():
     return _operator_active[0]if _operator_active else None
+
+
+def acceptance_extras(profile,template=None):
+    """Extra masonry acceptance rules of a built-in profile (template `acceptance_extras`, keyed by profile id), or {}.
+
+    They are measured for one drawing convention, so an operator profile and a profile without an entry get none:
+    their acceptance stays exactly the `masonry_acceptance` block."""
+    template=template or load_template()
+    return(template.get('acceptance_extras')or{}).get(profile.get('id'),{})
 
 
 def default_profile(template=None):

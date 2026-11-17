@@ -39,14 +39,17 @@ def host_thickness_mm(solids,side,plane,lo,hi,scale):
     """Thickness of the wall that hosts a bay: depth (normal to the facade plane) of the monolith supports that end exactly at the bay edges.
 
     The supports touching the facade plane whose along-interval ends at `lo` (before) or starts at `hi` (after) must agree within
-    HOST_THICKNESS_TOL_MM; any disagreement, or no support at either edge, leaves the host undetermined (None): nothing is guessed."""
+    HOST_THICKNESS_TOL_MM; any disagreement, or no support at either edge, leaves the host undetermined (None): nothing is guessed.
+    Supports deeper than host_thickness_max_mm are not the piers of a window: the gap between them is a passage between
+    building blocks or a stair and lift core, so the host stays undetermined and no window is written for the bay."""
     vertical=side in('left','right')
     touching={'left':lambda r:r.x0<=plane+.03,'right':lambda r:r.x1>=plane-.03,'top':lambda r:r.y0<=plane+.03,'bottom':lambda r:r.y1>=plane-.03}[side]
     along=(lambda r:(r.y0,r.y1))if vertical else(lambda r:(r.x0,r.x1))
     depth=(lambda r:r.x1-r.x0)if vertical else(lambda r:r.y1-r.y0)
     values=[depth(r)*scale for r in solids if touching(r)and(abs(along(r)[1]-lo)<=EDGE_TOL_PT or abs(along(r)[0]-hi)<=EDGE_TOL_PT)]
     if not values or max(values)-min(values)>HOST_THICKNESS_TOL_MM:return None
-    return sum(values)/len(values)
+    thickness=sum(values)/len(values)
+    return thickness if thickness<=T['host_thickness_max_mm']else None
 
 
 def find_bays(drawings,core,scale,solid_grays=(.753,)):

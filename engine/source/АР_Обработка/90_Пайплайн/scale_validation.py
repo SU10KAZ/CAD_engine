@@ -312,9 +312,10 @@ def validate_candidates(candidates,printed_scales=(),existing_scale=None):
     fit_axes={round(q['axis_angle_deg']/5)*5%180 for q in fit}
     denominator=scale*72/25.4 if scale else None
     printed_ok=not printed_scales or any(abs(denominator/q-1)<=.005 for q in printed_scales)
-    passed=(len(controls)>=3 and len(fit)>=3 and independent_axes and orthogonal_axes(holdout_axes)and orthogonal_axes(fit_axes)
-        and all(q['within_tolerance']for q in chosen)and not conflicts and printed_ok)
-    return {'status':'dimension_checks_passed'if passed else'needs_review',
+    geometry_ok=(len(controls)>=3 and len(fit)>=3 and independent_axes and orthogonal_axes(holdout_axes)and orthogonal_axes(fit_axes)
+        and all(q['within_tolerance']for q in chosen)and printed_ok)
+    passed=geometry_ok and not conflicts
+    return {'status':'dimension_checks_passed'if passed else'needs_review','geometry_checks_passed':geometry_ok,
         'method':'geometric_tick_intervals_with_whole_chain_holdout','mm_per_pdf_point_fitted':scale,
         'existing_cad_mm_per_pdf_point':existing_scale,'scale_denominator_fitted':denominator,
         'printed_scale_labels':list(printed_scales),'printed_scale_consistent':printed_ok,
@@ -400,10 +401,64 @@ def analyze(page,drawings,crop,spans,printed_scales=(),existing_scale=None):
             return reviewed
     # Keep incomplete evidence visible for diagnosis; never discard anchored
     # conflicts or weaken the independent-chain acceptance requirements.
-    if len(padded.get('controls',[]))>len(strict.get('controls',[])):return padded
-    strict['font_edge_attempt']={k:padded.get(k)for k in(
-        'status','mm_per_pdf_point_fitted','fit_controls','heldout_controls')}
-    return strict
+    if len(padded.get('controls',[]))>len(strict.get('controls',[])):final=padded
+    else:
+        strict['font_edge_attempt']={k:padded.get(k)for k in(
+            'status','mm_per_pdf_point_fitted','fit_controls','heldout_controls')}
+        final=strict
+    return tolerate_outliers(final) or final
+
+
+# Outlier tolerance (owner decision 2026-11-18, consumer ADR-0045): a few dimension labels that disagree
+# with otherwise consistent chains must not block the sheet. Applied only after every stricter path above
+# failed and only when all geometric checks passed (agreeing controls on both axes, whole-chain holdout,
+# printed scale label consistent with the fit when the sheet has one). The outliers stay in the report as
+# documentation questions. Two cases:
+#  - many agreeing controls: at least OUTLIER_MIN_AGREEING, outliers at most max(1, OUTLIER_MAX_SHARE of them);
+#  - one gross outlier: its label and tick interval imply a scale more than GROSS_OUTLIER_SCALE_DEVIATION off
+#    the fit (a mislabelled or misassociated interval, not a scale ambiguity), with at least
+#    GROSS_OUTLIER_MIN_AGREEING agreeing controls from GROSS_OUTLIER_MIN_CHAINS chains.
+OUTLIER_MIN_AGREEING=20
+OUTLIER_MAX_SHARE=.10
+GROSS_OUTLIER_SCALE_DEVIATION=.20
+GROSS_OUTLIER_MIN_AGREEING=8
+GROSS_OUTLIER_MIN_CHAINS=3
+DUPLICATE_LABEL='multiple_numeric_labels_for_one_tick_interval'
+
+
+def outlier_tolerance(chosen,outliers,scale):
+    """The tolerance record when the outliers may stay as documentation questions, else None."""
+    if not outliers or not scale or not chosen:return None
+    agreeing=len(chosen);chains=len({q['chain_id']for q in chosen})
+    rows=[]
+    for q in outliers:
+        implied=q.get('scale_mm_per_pt')
+        rows.append({'span_index':q.get('span_index'),'label_mm':q.get('label_mm'),'length_pt':q.get('length_pt'),
+            'reason':q.get('reason','anchored_conflict'),'implied_scale_ratio':implied/scale if implied else None,
+            'fitted_measured_mm':q['length_pt']*scale if q.get('length_pt')else None})
+    if agreeing>=OUTLIER_MIN_AGREEING and len(rows)<=max(1,int(OUTLIER_MAX_SHARE*agreeing)):
+        rule='few_outliers_among_many_agreeing'
+    elif (len(rows)==1 and agreeing>=GROSS_OUTLIER_MIN_AGREEING and chains>=GROSS_OUTLIER_MIN_CHAINS
+            and rows[0]['implied_scale_ratio']is not None and abs(rows[0]['implied_scale_ratio']-1)>GROSS_OUTLIER_SCALE_DEVIATION):
+        rule='single_gross_outlier'
+    else:return None
+    questions=[f"Подпись размера {r['label_mm']:g} мм не согласуется с размерными цепочками листа"
+        +(f" (по масштабу листа {r['fitted_measured_mm']:.0f} мм)"if r['fitted_measured_mm']is not None else'')
+        +' — проверить документацию'for r in rows]
+    return {'rule':rule,'agreeing_controls':agreeing,'agreeing_chains':chains,'outliers':rows,
+        'documentation_questions':questions}
+
+
+def tolerate_outliers(result):
+    """Accept a result that failed only because of a few outlying labels; None when the rule does not apply."""
+    if result.get('status')=='dimension_checks_passed' or not result.get('geometry_checks_passed'):return None
+    duplicates=[q for q in result.get('unassociated_numeric_labels',[])if q.get('reason')==DUPLICATE_LABEL]
+    tolerance=outlier_tolerance(result.get('controls',[]),list(result.get('anchored_conflicts',[]))+duplicates,
+        result.get('mm_per_pdf_point_fitted'))
+    if tolerance is None:return None
+    existing=result.get('existing_cad_mm_per_pdf_point')
+    return {**result,'status':'dimension_checks_passed','outlier_tolerance':tolerance,
+        'existing_cad_scale_validated':bool(existing and all(q.get('existing_cad_within_tolerance')for q in result['controls']))}
 
 
 def load_approved_exclusion(root, scope, source_sha256):

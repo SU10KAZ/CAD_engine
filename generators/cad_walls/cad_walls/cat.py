@@ -23,6 +23,7 @@ import shapely
 from shapely.errors import GEOSException
 from shapely.geometry import LineString, Polygon
 from shapely.geometry.base import BaseGeometry
+from shapely.strtree import STRtree
 
 from cad_walls.params import Params
 
@@ -33,10 +34,27 @@ FloatArr = npt.NDArray[np.float64]
 # касающиеся кольца куска заливки ломают ограниченную триангуляцию GEOS («Unable to find a convex
 # corner», АР1.2 л.6 ЖК Знаки). Миллиметр меньше любого допуска толщины.
 SNAP_GRID_MM = 1.0
+# Доводка триангуляции до Делоне: ребро переворачивается, если синус суммы противолежащих углов
+# ниже -LEGALIZE_EPS (точки на одной окружности не переворачиваются — нет зацикливания);
+# предел переворотов на треугольник страхует от зацикливания на вырожденной сетке.
+LEGALIZE_EPS = 1e-9
+LEGALIZE_FLIPS_PER_TRIANGLE = 200
 
 
 class MeshError(Exception):
     """Кусок заливки не триангулируется и после привязки вершин к сетке."""
+
+
+@dataclass
+class Blockers:
+    """Чужая заливка рядом с разбиваемым куском (монолит для кладки) и индекс по ней."""
+
+    polygons: list[Polygon] = field(default_factory=list)
+    tree: STRtree | None = None
+
+    @classmethod
+    def of(cls, polygons: list[Polygon]) -> Blockers:
+        return cls(polygons, STRtree(polygons) if polygons else None)
 
 
 @dataclass
@@ -77,11 +95,104 @@ def _triangulate(poly: Polygon, step: float) -> BaseGeometry:
     return tris
 
 
+def _legalize(xy: list[Pt], tris: list[tuple[int, int, int]]) -> int:
+    """Доводит триангуляцию до ограниченной Делоне переворотами рёбер (Лоусон); число переворотов.
+
+    `shapely.constrained_delaunay_triangles` (GEOS) улучшает триангуляцию «ушами» ограниченным
+    числом проходов и на больших кусках оставляет «веера» — треугольники длиной в метры вдоль
+    стены: хордовая ось читает их как тонкие рукава и режет стену на обрывки. Внутреннее ребро
+    переворачивается, пока сумма противолежащих углов больше 180°; граничные рёбра (у них один
+    треугольник) не трогаются, объединение треугольников не меняется. `tris` — тройки номеров
+    вершин против часовой стрелки, правится на месте.
+    """
+    owner: dict[tuple[int, int], int] = {}
+    for t, (a, b, c) in enumerate(tris):
+        owner[(a, b)] = t
+        owner[(b, c)] = t
+        owner[(c, a)] = t
+    stack = [e for e in owner if e[0] < e[1] and (e[1], e[0]) in owner]
+    budget = LEGALIZE_FLIPS_PER_TRIANGLE * len(tris)
+    flips = 0
+    while stack and flips < budget:
+        a, b = stack.pop()
+        t1, t2 = owner.get((a, b)), owner.get((b, a))
+        if t1 is None or t2 is None or t1 == t2:
+            continue
+        apex1 = _third(tris[t1], a, b)
+        apex2 = _third(tris[t2], b, a)
+        if apex1 is None or apex2 is None or apex1 == apex2:
+            continue
+        c, d = apex1, apex2
+        (ax, ay), (bx, by), (cx, cy), (dx, dy) = xy[a], xy[b], xy[c], xy[d]
+        cax, cay, cbx, cby = ax - cx, ay - cy, bx - cx, by - cy
+        dax, day, dbx, dby = ax - dx, ay - dy, bx - dx, by - dy
+        # sin суммы углов при c и d отрицателен — сумма больше 180°: d внутри окружности (a, b, c)
+        sin_sum = (cax * cby - cay * cbx) * (dax * dbx + day * dby) + (cax * cbx + cay * cby) * (
+            dbx * day - dby * dax
+        )
+        scale = math.sqrt(
+            (cax * cax + cay * cay)
+            * (cbx * cbx + cby * cby)
+            * (dax * dax + day * day)
+            * (dbx * dbx + dby * dby)
+        )
+        if sin_sum >= -LEGALIZE_EPS * scale:
+            continue
+        # новые треугольники (a, d, c) и (d, b, c) обязаны остаться против часовой стрелки
+        if (dx - ax) * (cy - ay) - (dy - ay) * (cx - ax) <= 0 or (bx - dx) * (cy - dy) - (
+            by - dy
+        ) * (cx - dx) <= 0:
+            continue
+        del owner[(a, b)], owner[(b, a)]
+        tris[t1] = (a, d, c)
+        tris[t2] = (d, b, c)
+        owner[(a, d)] = owner[(d, c)] = owner[(c, a)] = t1
+        owner[(d, b)] = owner[(b, c)] = owner[(c, d)] = t2
+        stack += [(a, d), (d, b), (b, c), (c, a)]
+        flips += 1
+    return flips
+
+
+def _third(tri: tuple[int, int, int], a: int, b: int) -> int | None:
+    """Вершина треугольника против направленного ребра a→b; ребра в треугольнике нет — None."""
+    for k in range(3):
+        if tri[k] == a and tri[(k + 1) % 3] == b:
+            return tri[(k + 2) % 3]
+    return None
+
+
+def _delaunay_coords(coords: FloatArr) -> FloatArr:
+    """Треугольники GEOS (n, 3, 2), доведённые до ограниченной Делоне; площадь не меняется."""
+    ids: dict[tuple[float, float], int] = {}
+    xy: list[Pt] = []
+    tris: list[tuple[int, int, int]] = []
+    for t in range(len(coords)):
+        tri: list[int] = []
+        for k in range(3):
+            x, y = float(coords[t, k, 0]), float(coords[t, k, 1])
+            key = (round(x, 3), round(y, 3))
+            known = ids.get(key)
+            if known is None:
+                known = len(xy)
+                ids[key] = known
+                xy.append((x, y))
+            tri.append(known)
+        (ax, ay), (bx, by), (cx, cy) = xy[tri[0]], xy[tri[1]], xy[tri[2]]
+        if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) < 0:
+            tri[1], tri[2] = tri[2], tri[1]
+        tris.append((tri[0], tri[1], tri[2]))
+    if not _legalize(xy, tris):
+        return coords
+    return np.array([[xy[a], xy[b], xy[c]] for a, b, c in tris], dtype=np.float64)
+
+
 def _build_mesh(poly: Polygon, step: float) -> _Mesh:
     tris = _triangulate(poly, step)
-    coords = np.array(
-        [np.asarray(g.exterior.coords, dtype=np.float64)[:3, :2] for g in tris.geoms],
-        dtype=np.float64,
+    coords = _delaunay_coords(
+        np.array(
+            [np.asarray(g.exterior.coords, dtype=np.float64)[:3, :2] for g in tris.geoms],
+            dtype=np.float64,
+        )
     )
     ids: dict[tuple[float, float], int] = {}
     vid = np.zeros((len(coords), 3), dtype=np.int64)
@@ -407,17 +518,121 @@ def _merge_small(pieces: dict[int, _Piece], p: Params) -> None:
         if not small:
             return
         _, p_id = min(small)
-        piece = pieces[p_id]
-        target = max(piece.adj, key=lambda r: (piece.adj[r], pieces[r].area, -r))
-        host = pieces[target]
-        host.tris += piece.tris
-        host.area += piece.area
-        for r, length in piece.adj.items():
-            del pieces[r].adj[p_id]
-            if r != target:
-                host.adj[r] = host.adj.get(r, 0.0) + length
-                pieces[r].adj[target] = pieces[r].adj.get(target, 0.0) + length
-        del pieces[p_id]
+        _absorb(pieces, p_id, _longest_border(pieces, p_id, list(pieces[p_id].adj)))
+
+
+def _longest_border(pieces: dict[int, _Piece], p_id: int, among: list[int]) -> int:
+    """Сосед с самой длинной общей границей; при равенстве — больший по площади, меньший номер."""
+    piece = pieces[p_id]
+    return max(among, key=lambda r: (piece.adj[r], pieces[r].area, -r))
+
+
+def _absorb(pieces: dict[int, _Piece], p_id: int, target: int) -> None:
+    """Присоединяет участок к соседу: треугольники и площадь; его оси и ширины не берутся."""
+    piece = pieces[p_id]
+    host = pieces[target]
+    host.tris += piece.tris
+    host.area += piece.area
+    for r, length in piece.adj.items():
+        del pieces[r].adj[p_id]
+        if r != target:
+            host.adj[r] = host.adj.get(r, 0.0) + length
+            pieces[r].adj[target] = pieces[r].adj.get(target, 0.0) + length
+    del pieces[p_id]
+
+
+def _is_wedge(geom: BaseGeometry, p: Params) -> bool:
+    """Клин: выпуклый кусок, заполняющий описанный прямоугольник не больше `wedge_fill_max`."""
+    if not isinstance(geom, Polygon) or geom.is_empty:
+        return False
+    _, _, rect_area = min_rect_sides(geom)
+    hull = geom.convex_hull.area
+    if rect_area <= 0 or hull <= 0:
+        return False
+    area = float(geom.area)
+    return area / rect_area <= p.num("wedge_fill_max") and area / float(hull) >= p.num(
+        "wedge_convexity_min"
+    )
+
+
+def _residue_host(
+    geom: BaseGeometry,
+    piece: _Piece,
+    pieces: dict[int, _Piece],
+    p_id: int,
+    nominals: tuple[float, ...],
+    tol: float,
+    p: Params,
+    blockers: Blockers,
+) -> int | None:
+    """Стена, которую продолжает остаток вдоль чужой заливки (кладка у колонны); нет — None.
+
+    Остаток — участок без номинала тоньше соседней стены с номиналом, не длиннее
+    `residue_max_length_mm`, прижатый к чужой заливке (`blockers`) не меньше чем на
+    `residue_contact_share` своей длины: чужая заливка (монолит) закрыла часть толщины стены.
+    """
+    if blockers.tree is None or not isinstance(geom, Polygon):
+        return None
+    hosts = [
+        r
+        for r in piece.adj
+        if pieces[r].label >= 0 and _width(piece) < nominals[pieces[r].label] - tol
+    ]
+    if not hosts:
+        return None
+    _, long_side, _ = min_rect_sides(geom)
+    if long_side <= 0 or long_side > p.num("residue_max_length_mm"):
+        return None
+    touch = p.num("end_contact_tol_mm")
+    near = [blockers.polygons[int(i)] for i in blockers.tree.query(geom.buffer(touch))]
+    if not near:
+        return None
+    contact = geom.exterior.intersection(shapely.union_all(near).buffer(touch)).length
+    if contact < p.num("residue_contact_share") * long_side:
+        return None
+    return _longest_border(pieces, p_id, hosts)
+
+
+def _merge_fragments(
+    mesh: _Mesh,
+    pieces: dict[int, _Piece],
+    nominals: tuple[float, ...],
+    tol: float,
+    p: Params,
+    blockers: Blockers,
+) -> bool:
+    """Обрезки разбиения отдаёт соседям; возвращает, менялось ли разбиение.
+
+    Клин (треугольный обрезок у скошенной грани, дверной четверти, угла колонны) — не участок
+    стены, какой бы ни вышла его «ширина»: целиком уходит соседу по самой длинной общей границе,
+    если не больше его. Полоска без номинала не шире `sliver_max_width_mm` — туда же (выступ грани
+    заливки, тоньше любой стены). Остаток стены без номинала вдоль чужой заливки
+    (`_residue_host`) получает номинал стены, которую продолжает, и склеивается с ней вместе с
+    осью; собственные ширины остатка в толщину стены не идут.
+    """
+    changed = False
+    for q in sorted(pieces):
+        piece = pieces.get(q)
+        if piece is None or not piece.adj:
+            continue
+        geom = shapely.union_all(shapely.polygons(mesh.tri[piece.tris]))
+        target = _longest_border(pieces, q, list(piece.adj))
+        if _is_wedge(geom, p) and piece.area <= pieces[target].area:
+            _absorb(pieces, q, target)
+            changed = True
+            continue
+        if piece.label >= 0:
+            continue
+        if isinstance(geom, Polygon) and min_rect_sides(geom)[0] <= p.num("sliver_max_width_mm"):
+            _absorb(pieces, q, target)  # полоска тоньше любой стены — край соседнего участка
+            changed = True
+            continue
+        host = _residue_host(geom, piece, pieces, q, nominals, tol, p, blockers)
+        if host is not None:
+            piece.label = pieces[host].label
+            piece.chords = []
+            changed = True
+    return changed
 
 
 def _compatible(a: _Piece, b: _Piece, tol: float) -> bool:
@@ -468,8 +683,18 @@ def _simplify_axis(line: list[Pt]) -> list[Pt]:
     return [(float(x), float(y)) for x, y in simple.coords]
 
 
-def decompose(poly: Polygon, nominals: tuple[float, ...], tol: float, p: Params) -> list[RawPiece]:
-    """Разбивает связный кусок на участки; сумма площадей участков равна площади куска."""
+def decompose(
+    poly: Polygon,
+    nominals: tuple[float, ...],
+    tol: float,
+    p: Params,
+    blockers: Blockers | None = None,
+) -> list[RawPiece]:
+    """Разбивает связный кусок на участки; сумма площадей участков равна площади куска.
+
+    `blockers` — чужая заливка рядом (монолит для кладки): по ней узнаётся остаток стены вдоль
+    колонны (`_merge_fragments`).
+    """
     mesh = _build_mesh(poly, p.num("segmentize_step_mm"))
     n = len(mesh.tri)
     owner = [-1] * n
@@ -491,6 +716,8 @@ def decompose(poly: Polygon, nominals: tuple[float, ...], tol: float, p: Params)
     _assign_junctions(mesh, pieces, owner, nominals, p)
     _adjacency(mesh, pieces, owner)
     _merge_small(pieces, p)
+    if _merge_fragments(mesh, pieces, nominals, tol, p, blockers or Blockers()):
+        _merge_small(pieces, p)
     for piece in pieces.values():
         snapshot = list(piece.tris)  # состав участка до склейки; общий для всех его линий оси
         piece.axis_tris = [snapshot for _ in piece.axis]

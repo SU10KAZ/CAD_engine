@@ -6,12 +6,18 @@ band between two parallel faces over their whole overlap; every counted stroke r
 the other. Short pairs (door ends) accept fewer strokes and a looser face touch. A second proof is
 dense small black marks (dots, triangles: concrete-like stipple without grey fill) between the faces,
 which is block masonry here. Quantities are never released here.
+
+What is not this masonry: a sparse diagonal hatch (the step between neighbouring parallel strokes, measured
+across the strokes on paper, is above max_hatch_step_pt), strokes of both diagonal directions running from face to face
+(zigzag or cross hatching of insulation or a shaft lining; the hatch of masonry has one direction), and any strip
+on a sheet whose masonry is printed with the grey hatch of the material profile (sheet_uses_grey_hatch): there
+black strokes between two faces are another symbol.
 """
 from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from shapely.geometry import LineString,Point,Polygon,mapping
+from shapely.geometry import LineString,Point,Polygon,mapping,shape
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 from shapely import get_parts
@@ -35,6 +41,42 @@ def is_thick_enough(geometry,scale,rules=None):
     """True when some part of the geometry is at least added_min_width_mm wide (not just a sliver beside claimed material)."""
     R=rules or RULES
     return not geometry.buffer(-R['added_min_width_mm']/2/scale).is_empty
+
+
+def sheet_uses_grey_hatch(grey_hatch_length_mm,rules=None):
+    """True when the sheet prints its masonry with the grey hatch of the material profile.
+
+    The black face strips are the convention of sheets without that hatch (underground plans). On a sheet with
+    the grey hatch a white band with black diagonal strokes or small black marks between two faces is something
+    else (a kerb or a beam below the cut plane, a window frame, a strip of insulation), so the branch is not run."""
+    R=rules or RULES
+    return grey_hatch_length_mm>=R['grey_hatch_sheet_min_length_mm']
+
+
+def beside_insulation(row,insulation,scale,rules=None):
+    """True for a dot strip that touches insulation or lies within dot_strip_insulation_clearance_mm of it.
+
+    Such a strip is more likely a facade element (a window block with the small marks of its frame, a band around the
+    insulation of a column) than a block wall; it can also be an outer wall of blocks with insulation along the facade,
+    so the caller sends it to review, not to masonry and not to nothing."""
+    R=rules or RULES
+    if'dot_marks'not in row or insulation is None or insulation.is_empty:return False
+    return shape(row['geometry']).distance(insulation)*scale<=R['dot_strip_insulation_clearance_mm']
+
+
+def hatch_step(lines,along,wall,distinct):
+    """Typical distance between neighbouring parallel strokes, measured across the strokes (source units), or None.
+
+    The strokes (all of one direction) are ordered along the wall; a gap along the wall times the sine of the angle
+    between the stroke and the wall is the distance between the two hatch lines. A missing stroke (cut by a text, not
+    reaching a face) only makes a gap longer, so the step is the lower quartile of the gaps and not their mean."""
+    rows=sorted((along(line.interpolate(.5,normalized=True).coords[0]),k)for k,line in enumerate(lines));gaps=[]
+    for(p0,k0),(p1,_)in zip(rows,rows[1:]):
+        if p1-p0<distinct:continue
+        (x0,y0),(x1,y1)=lines[k0].coords[0],lines[k0].coords[-1];length=math.hypot(x1-x0,y1-y0)
+        gaps.append((p1-p0)*abs(wall[0]*(y1-y0)-wall[1]*(x1-x0))/length)
+    if not gaps:return None
+    gaps.sort();return gaps[(len(gaps)-1)//4]
 
 
 def join_faces(faces,scale,R):
@@ -102,17 +144,17 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
         for a,b in zip(row['points'],row['points'][1:]):
             dx,dy=abs(b[0]-a[0]),abs(b[1]-a[1]);length=math.hypot(dx,dy)*scale
             if min(dx,dy)>0 and abs(dx/dy-ratio)<R['hatch_ratio_tolerance']and R['hatch_min_length_mm']<length<R['hatch_max_length_mm']:
-                texture.append((row,LineString([a,b])))
+                texture.append((row,LineString([a,b]),1 if(b[0]-a[0])*(b[1]-a[1])>0 else-1))
             elif length>=R['face_min_length_short_mm']:faces.append((row,a,b))
     if not faces or not(texture or marks):return [],{'status':'no_source_face_strips','candidates':0}
     joined=join_faces(faces,scale,R);faces+=joined
-    tlines=[t[1]for t in texture];ttree=STRtree(tlines)
+    tlines=[t[1]for t in texture];tfamily=[t[2]for t in texture];ttree=STRtree(tlines)
     mtree=STRtree([m[1]for m in marks])if marks else None
     flines=[LineString([a,b])for _,a,b in faces];ftree=STRtree(flines)
     tol_normal=R['face_touch_tolerance_mm']/scale;dot_tolerance=R['dot_face_tolerance_mm']/scale;tol_short=R['face_touch_tolerance_short_mm']/scale;tol_junction=R['face_touch_tolerance_junction_mm']/scale
     distinct=R['hatch_distinct_spacing_short_mm']/scale;smin=R['width_min_mm']/scale;smin_junction=R['junction_width_min_mm']/scale;smax=R['width_max_mm']/scale
     excluded_empty=excluded is None or excluded.is_empty
-    result=[];seen=set();drawn=len(faces)-len(joined)
+    result=[];seen=set();drawn=len(faces)-len(joined);rejected={'two_directions':0,'sparse_hatch':0}
     # Phase 0 pairs the faces as drawn. Phase 1 pairs the extra faces of join_faces: weaker proof, kept as junction fill.
     for phase in(0,1):
         for i,(_,a,b)in enumerate(faces):
@@ -143,6 +185,13 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
                     if t.intersection(zone).length<.9*t.length:continue
                     e0,e1=Point(t.coords[0]),Point(t.coords[-1])
                     if(e0.distance(fa)<tol and e1.distance(fc)<tol)or(e0.distance(fc)<tol and e1.distance(fa)<tol):hits.append(k)
+                # The hatch of masonry has one direction. Strokes of both directions from face to face are a zigzag or a cross
+                # hatch (insulation, a shaft lining): the pair is dropped whole, the dot proof included. A stray stroke of
+                # the other direction is tolerated up to max_minor_direction_share and is not counted.
+                major=1 if 2*sum(tfamily[k]>0 for k in hits)>=len(hits)else-1
+                if sum(tfamily[k]!=major for k in hits)>R['max_minor_direction_share']*len(hits):
+                    rejected['two_directions']+=1;continue
+                hits=[k for k in hits if tfamily[k]==major]
                 counted=len(hits)
                 if short or phase:
                     counted=0;last=None
@@ -153,7 +202,13 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
                     along=[proj(q)for k in hits for q in tlines[k].coords]
                     lo2,hi2=max(lo,min(along)),min(hi,max(along))
                     spacing=(hi2-lo2)*scale/max(counted-1,1)
-                    if(short or(hi2-lo2)*scale>=R['overlap_min_mm'])and spacing<=R['max_hatch_spacing_mm']:diagonal=spacing
+                    if(short or(hi2-lo2)*scale>=R['overlap_min_mm'])and spacing<=R['max_hatch_spacing_mm']:
+                        # The step between neighbouring parallel strokes, across the strokes: a hatch sparser than the
+                        # template allows is another symbol (a kerb, a beam below the cut plane), not masonry. The step
+                        # of a hatch is constant on paper, so it is compared in points of the sheet, not in mm of the building.
+                        across=hatch_step([tlines[k]for k in hits],proj,(ux,uy),distinct)
+                        if across is not None and across<=R['max_hatch_step_pt']:diagonal=spacing
+                        else:rejected['sparse_hatch']+=1
                 inside=[]
                 if diagonal is None and mtree is not None and not stub and not phase:
                     # Dots and triangles of a block fill: small black marks whose centres lie between the faces, not on them.
@@ -213,13 +268,16 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
                 if phase:row.update(junction_fill=True,added_area_cap_mm2=R['junction_max_added_area_mm2'])
                 if diagonal is not None:
                     row.update(geometry_source='source_black_parallel_faces_with_diagonal_strokes_between_faces',
-                        hatch_strokes=len(hits),hatch_spacing_mm=diagonal,
+                        hatch_strokes=len(hits),hatch_spacing_mm=diagonal,hatch_step_mm=across*scale,hatch_step_pt=across,
                         material='masonry_or_partition_candidate; project material not independently confirmed')
                 else:
                     row.update(geometry_source='source_black_parallel_faces_with_dot_marks_between_faces',
                         hatch_strokes=0,hatch_spacing_mm=None,dot_marks=len(inside),dot_marks_per_m=per_metre,
                         material='masonry_block_candidate; project material not independently confirmed')
+                    # A short dot strip is as likely a window block or a frame as a pier of blocks: it is kept for review.
+                    if(bhi-blo)*scale<R['dot_strip_min_length_mm']:row['review_reason']='dot_strip_shorter_than_min_length'
                 result.append(row)
     return result,{'status':'source_black_face_pair_strips','candidates':len(result),'texture_parts':len(texture),
-                   'face_parts':drawn,'joined_face_parts':len(joined),'junction_strips':sum(bool(r.get('junction_fill'))for r in result),'dot_mark_parts':len(marks),'dot_strips':sum('dot_marks'in r for r in result),'hatch_angle_deg':R['hatch_angle_deg'],'white_underlay_required':False,
+                   'face_parts':drawn,'joined_face_parts':len(joined),'junction_strips':sum(bool(r.get('junction_fill'))for r in result),'dot_mark_parts':len(marks),'dot_strips':sum('dot_marks'in r for r in result),
+                   'rejected_two_direction_pairs':rejected['two_directions'],'rejected_sparse_hatch_pairs':rejected['sparse_hatch'],'hatch_angle_deg':R['hatch_angle_deg'],'white_underlay_required':False,
                    'material_assignment_verified':False}

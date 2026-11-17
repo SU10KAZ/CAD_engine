@@ -68,6 +68,40 @@ class MaterialProfilesTests(unittest.TestCase):
         # Sparse dotted block hatching (density 0.001-0.0018 on sheet 9) passes; wide rooms with a few strokes do not.
         self.assertEqual((dark['masonry_acceptance']['min_hatch_density'],dark['masonry_acceptance']['max_effective_width_mm']),(.0009,300))
 
+    def test_acceptance_extras_belong_to_the_built_in_default_profile_only(self):
+        template=mp.load_template()
+        extras=mp.acceptance_extras(mp.default_profile(template),template)
+        self.assertEqual(extras['thin_faces']['min_face_width_pt'],.23)
+        self.assertEqual((extras['thin_faces']['min_density_ratio'],extras['thin_faces']['min_effective_width_mm'],
+                          extras['thin_faces']['max_effective_width_mm'],extras['thin_faces']['max_minor_direction_share']),(.66,60,300,.2))
+        self.assertEqual((extras['thin_faces']['max_halftone_boundary_fraction'],extras['thin_faces']['min_diagonal_fraction']),(.2,.4))
+        self.assertEqual((extras['sparse_hatch']['min_area_mm2'],extras['sparse_hatch']['max_density_ratio']),(50000,.57))
+        self.assertEqual(extras['hatch_density_reference']['min_underlays'],20)
+        self.assertEqual((extras['massive_monolith']['min_area_mm2'],extras['massive_monolith']['min_inscribed_square_mm']),(4000000,1500))
+        self.assertEqual((extras['monolith_without_hatch']['min_area_mm2'],extras['monolith_without_hatch']['max_density_ratio'],
+                          extras['monolith_without_hatch']['max_share']),(50000,.3,.25))
+        self.assertEqual((extras['split_columns']['max_side_mm'],extras['split_columns']['min_masonry_share_of_rest'],extras['split_columns']['min_outline_support']),(900,.95,.9))
+        # Another convention and an operator profile keep exactly their masonry_acceptance block.
+        self.assertEqual(mp.acceptance_extras(mp.profile_by_id('dark-monolith-shaft754-v1',template),template),{})
+        self.assertEqual(mp.acceptance_extras({'id':'operator:x@v1'},template),{})
+        # The strict field set of masonry_acceptance (operator profiles) is unchanged.
+        self.assertEqual(set(mp.default_profile(template)['masonry_acceptance']),set(mp.ACCEPTANCE_FIELDS))
+
+    def test_template_rejects_unknown_profile_or_incomplete_rule_in_acceptance_extras(self):
+        with tempfile.TemporaryDirectory()as folder:
+            path=Path(folder)/'t.json'
+            template=json.loads(mp.TEMPLATE.read_text(encoding='utf-8'))
+            for mutate in(lambda t:t['acceptance_extras'].update(missing={}),
+                          lambda t:t['acceptance_extras']['gray753-monolith-v1']['sparse_hatch'].pop('min_area_mm2'),
+                          lambda t:t['acceptance_extras']['gray753-monolith-v1']['thin_faces'].update(min_density_ratio='0.66'),
+                          lambda t:t['acceptance_extras']['gray753-monolith-v1']['hatch_density_reference'].pop('min_underlays')):
+                broken=json.loads(json.dumps(template));mutate(broken)
+                path.write_text(json.dumps(broken),encoding='utf-8')
+                with self.assertRaises(ValueError):mp.load_template(path)
+            trimmed=json.loads(json.dumps(template));trimmed.pop('acceptance_extras')
+            path.write_text(json.dumps(trimmed),encoding='utf-8')
+            self.assertEqual(mp.acceptance_extras(mp.default_profile(mp.load_template(path)),mp.load_template(path)),{})
+
     def test_template_rejects_missing_default_and_bad_fields(self):
         with tempfile.TemporaryDirectory()as folder:
             path=Path(folder)/'t.json'

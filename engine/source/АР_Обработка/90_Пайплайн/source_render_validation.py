@@ -11,12 +11,19 @@ from shapely.ops import unary_union
 import pipeline as p
 
 
+def printed_monolith(data):
+    """Union of the monolith that is printed as a grey fill. Monolith restored from the concrete hatch and the outline of
+    a column under a wall are white in the render by nature: the first is left out, the second counts as its source fill."""
+    return unary_union([shape(row.get('source_fill_geometry')or row['geometry'])for row in data['monolith']
+                        if not row.get('restored_from_concrete_hatch')])
+
+
 def monolith_mask_metrics(page,data,width=3200):
     crop=p.fitz.Rect(data['summary']['crop_pdf_display_pt']);factor=width/crop.width
     pix=page.get_pixmap(matrix=p.fitz.Matrix(factor,factor),clip=crop,colorspace=p.fitz.csRGB,alpha=False)
     rgb=np.frombuffer(pix.samples,dtype=np.uint8).reshape(pix.height,pix.width,3)
     image=Image.new('L',(pix.width,pix.height));draw=ImageDraw.Draw(image)
-    union=unary_union([shape(row['geometry'])for row in data['monolith']])
+    union=printed_monolith(data)
     def polygons(g):
         if g.geom_type=='Polygon':return[g]
         return[part for q in getattr(g,'geoms',[])for part in polygons(q)]
