@@ -181,6 +181,15 @@ class ScaleValidationTests(unittest.TestCase):
         self.assertGreaterEqual(len(result['anchored_conflicts']),5)
         self.assertIsNone(tolerate_outliers(result))
 
+    def test_outliers_agreeing_with_each_other_are_a_second_scale_not_a_typo(self):
+        many=((6,6,6,6),(6,6,6,6))
+        result=validate_candidates(self._perturbed([0,7],2,many))
+        self.assertTrue(result['geometry_checks_passed'])
+        self.assertEqual(len(result['anchored_conflicts']),2)
+        self.assertIsNone(tolerate_outliers(result))
+        apart=validate_candidates(self._perturbed([0],2,many))
+        self.assertIsNotNone(tolerate_outliers(apart))
+
     def test_single_outlier_needs_many_agreeing_unless_it_is_gross(self):
         slight=validate_candidates(self._perturbed([0],1.02))
         self.assertLess(len(slight['controls']),20)

@@ -423,6 +423,7 @@ OUTLIER_MAX_SHARE=.10
 GROSS_OUTLIER_SCALE_DEVIATION=.20
 GROSS_OUTLIER_MIN_AGREEING=8
 GROSS_OUTLIER_MIN_CHAINS=3
+SECOND_SCALE_AGREEMENT=.002
 DUPLICATE_LABEL='multiple_numeric_labels_for_one_tick_interval'
 
 
@@ -436,6 +437,10 @@ def outlier_tolerance(chosen,outliers,scale):
         rows.append({'span_index':q.get('span_index'),'label_mm':q.get('label_mm'),'length_pt':q.get('length_pt'),
             'reason':q.get('reason','anchored_conflict'),'implied_scale_ratio':implied/scale if implied else None,
             'fitted_measured_mm':q['length_pt']*scale if q.get('length_pt')else None})
+    # Two outliers that agree with each other describe a second scale on the view (a detail drawn at another
+    # scale), not a typo: the sheet stays on review.
+    ratios=sorted(r['implied_scale_ratio']for r in rows if r['implied_scale_ratio'])
+    if any(b/a-1<=SECOND_SCALE_AGREEMENT for a,b in zip(ratios,ratios[1:])):return None
     if agreeing>=OUTLIER_MIN_AGREEING and len(rows)<=max(1,int(OUTLIER_MAX_SHARE*agreeing)):
         rule='few_outliers_among_many_agreeing'
     elif (len(rows)==1 and agreeing>=GROSS_OUTLIER_MIN_AGREEING and chains>=GROSS_OUTLIER_MIN_CHAINS
