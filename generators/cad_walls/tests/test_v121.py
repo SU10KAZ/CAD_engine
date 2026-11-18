@@ -1,0 +1,81 @@
+"""cad_walls v1.21: кладка со штриховкой железобетона по легенде - монолит (объект 346)."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import cast
+
+from ezdxf.layouts.layout import Modelspace
+
+from tests import synth
+from tests.test_legend import HEADING, Item, make_page
+
+STROKES = "AUX_КЛАДКА_ШТРИХОВКА"
+WITH_CONCRETE: list[Item] = [
+    (400, 300, HEADING, None),
+    (430, 330, "Конструкция из железобетона, см. КР", None),
+    (430, 360, "Перегородка из газобетонных блоков D600 - 200 мм", None),
+    (430, 390, "Пазогребневые силикатные плиты - 80 мм", None),
+]
+WITHOUT_CONCRETE: list[Item] = [
+    (400, 300, HEADING, None),
+    (430, 360, "Перегородка из газобетонных блоков D600 - 200 мм", None),
+]
+
+
+def diagonal(msp: Modelspace, x0: float, x1: float, y0: float, thick: float, step: float) -> None:
+    """Диагональная штриховка 45° через всю толщину горизонтальной стены."""
+    x = x0
+    while x + thick <= x1:
+        msp.add_lwpolyline([(x, y0), (x + thick, y0 + thick)], dxfattribs={"layer": STROKES})
+        x += step
+
+
+def dots(msp: Modelspace, x0: float, x1: float, y0: float, thick: float) -> None:
+    x = x0 + 50
+    while x < x1:
+        msp.add_lwpolyline(
+            [(x, y0 + thick / 2), (x + 10, y0 + thick / 2)], dxfattribs={"layer": STROKES}
+        )
+        x += 60
+
+
+def _doc():  # type: ignore[no-untyped-def]
+    doc, msp = synth.new_doc()
+    doc.layers.add(STROKES)
+    synth.add_rect(msp, synth.MASONRY, 0, 0, 4000, 250)  # железобетон 250: диагональ
+    diagonal(msp, 0, 4000, 0, 250, 150)
+    synth.add_rect(msp, synth.MASONRY, 0, 3000, 4000, 3200)  # газобетон 200: точки
+    dots(msp, 0, 4000, 3000, 200)
+    synth.add_rect(msp, synth.MASONRY, 0, 6000, 4000, 6080)  # силикатная плита 80: диагональ
+    diagonal(msp, 0, 4000, 6000, 80, 100)
+    return doc
+
+
+def _kinds(doc: dict[str, object]) -> list[tuple[str, float]]:
+    items = cast(list[dict[str, object]], doc["constructions"])
+    return sorted(
+        (str(c["kind"]), round(cast(float, cast(list[float], c["bbox"])[1])))
+        for c in items
+        if c["kind"] != "floor_slab"
+    )
+
+
+def test_concrete_hatch_of_the_legend_makes_a_thick_wall_monolith(tmp_path: Path) -> None:
+    pdf = make_page(tmp_path / "legend.pdf", WITH_CONCRETE)
+    doc = synth.run(tmp_path, _doc(), pdf, 0)
+    kinds = _kinds(doc)
+    assert ("monolith_wall", 0) in kinds
+    assert ("masonry", 3000) in kinds  # точки газобетона - кладка
+    assert ("masonry", 6000) in kinds  # 80 мм тоньше предела - кладка
+    checks = cast(dict[str, object], doc["checks"])
+    codes = [w["code"] for w in cast(list[dict[str, str]], checks["warnings"])]
+    assert "masonry_concrete_hatch" in codes
+
+
+def test_without_concrete_in_the_legend_hatch_is_not_judged(tmp_path: Path) -> None:
+    pdf = make_page(tmp_path / "legend.pdf", WITHOUT_CONCRETE)
+    doc = synth.run(tmp_path, _doc(), pdf, 0)
+    assert all(kind == "masonry" for kind, _y in _kinds(doc))
+    assert math.isfinite(len(_kinds(doc)))

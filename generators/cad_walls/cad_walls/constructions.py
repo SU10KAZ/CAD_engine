@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import shapely
@@ -449,12 +449,83 @@ def _off_legend_issues(
     return out
 
 
+def _angle_deg(seg: tuple[Pt, Pt]) -> float:
+    (x0, y0), (x1, y1) = seg
+    return math.degrees(math.atan2(y1 - y0, x1 - x0)) % 180.0
+
+
+def concrete_by_hatch(
+    cons: list[Construction], strokes: list[tuple[Pt, Pt]], p: Params
+) -> tuple[list[Construction], int, float]:
+    """Кладка со штриховкой железобетона - монолит; конструкции, число переведённых, их площадь.
+
+    Штрих железобетона (объект 346) - диагональ 45/135° через всю толщину стены; газобетон -
+    точки, силикатная плита 80 мм - диагональ, но тоньше `concrete_hatch_min_wall_mm`. Переводится
+    стена не тоньше этого предела, у которой не меньше `concrete_hatch_min_strokes` штрихов внутри,
+    доля штрихов одного диагонального направления не меньше `concrete_hatch_diagonal_share` и
+    верхняя четверть длин штриха не короче `concrete_hatch_span_ratio` толщины. Вид монолита - по обычному правилу (`_monolith_kind`).
+    Вызывается, только если в легенде листа есть железобетон: смысл штриховки задаёт легенда.
+    """
+    if not strokes:
+        return cons, 0, 0.0
+    lines = [LineString(s) for s in strokes]
+    tree = shapely.STRtree(lines)
+    min_wall = p.num("concrete_hatch_min_wall_mm")
+    min_strokes = p.count("concrete_hatch_min_strokes")
+    share = p.num("concrete_hatch_diagonal_share")
+    span = p.num("concrete_hatch_span_ratio")
+    tol = p.num("concrete_hatch_angle_tol_deg")
+    nominals = p.nums("nominals_monolith_mm")
+    mono_tol = p.num("tolerance_monolith_mm")
+    out: list[Construction] = []
+    moved, area = 0, 0.0
+    for c in cons:
+        if c.family != "masonry" or c.thickness_measured < min_wall:
+            out.append(c)
+            continue
+        zone = c.polygon.buffer(1.0)
+        inside = [
+            strokes[i]
+            for i in tree.query(c.polygon)
+            if zone.contains(lines[i].interpolate(0.5, normalized=True))
+        ]
+        if len(inside) < min_strokes:
+            out.append(c)
+            continue
+        # одно диагональное направление (штриховка железобетона), а не точки газобетона вразброс
+        diagonal = max(
+            sum(1 for s in inside if abs(_angle_deg(s) - 45.0) <= tol),
+            sum(1 for s in inside if abs(_angle_deg(s) - 135.0) <= tol),
+        )
+        lengths = sorted(math.dist(*s) for s in inside)
+        # верхняя четверть длин: штрих обрезан у торцов и проёмов, но часть идёт через всю стену
+        upper = lengths[(3 * len(lengths)) // 4]
+        if diagonal < share * len(inside) or upper < span * c.thickness_measured:
+            out.append(c)
+            continue
+        kind = _monolith_kind(c.polygon, c.thickness_measured, p)
+        out.append(
+            replace(
+                c,
+                kind=kind,
+                family="monolith",
+                thickness_nominal=match_nominal(c.thickness_measured, nominals, mono_tol),
+                section=_section(c.polygon, kind, p),
+                off_legend=False,
+            )
+        )
+        moved += 1
+        area += c.polygon.area
+    return out, moved, area
+
+
 def build_constructions(
     fill: Fill,
     layers: dict[str, dict[str, BaseGeometry]],
     p: Params,
     issues: list[Issue] | None = None,
     legend_masonry: tuple[float, ...] = (),
+    concrete_strokes: list[tuple[Pt, Pt]] | None = None,
 ) -> list[Construction]:
     """Конструкции по обоим видам; `layers[family]` — геометрия слоёв для source_layers.
 
@@ -464,6 +535,9 @@ def build_constructions(
     `legend_masonry` — толщины кладки из легенды листа: номинал кладки подбирается только из них;
     пусто (легенды нет или толщин в ней нет) — из общего списка `nominals_masonry_mm`.
     Монолит больше предела колонны остаётся `monolith_wall` без номинала (`column_too_large`).
+
+    `concrete_strokes` - штрихи штриховки кладки, когда в легенде листа есть железобетон: кладка с
+    его штриховкой переводится в монолит (`concrete_by_hatch`, объект 346).
     """
     out: list[Construction] = []
     too_large: list[Construction] = []
@@ -545,6 +619,16 @@ def build_constructions(
                 out.append(con)
                 if oversize:
                     too_large.append(con)
+    if concrete_strokes:
+        out, moved, moved_area = concrete_by_hatch(out, concrete_strokes, p)
+        if moved and issues is not None:
+            issues.append(
+                Issue(
+                    "masonry_concrete_hatch",
+                    f"кладка со штриховкой железобетона по легенде листа переведена в монолит: "
+                    f"{moved} шт., {moved_area / 1e6:.2f} м² — проверить",
+                )
+            )
     order = {"masonry": 0, "monolith_wall": 1, "monolith_pylon": 2, "monolith_column": 3}
     out.sort(
         key=lambda c: (

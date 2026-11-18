@@ -81,6 +81,8 @@ class DxfInput:
     monolith_layers: dict[str, BaseGeometry] = field(default_factory=dict)
     doors: list[Door] = field(default_factory=list)
     windows: list[WindowBay] = field(default_factory=list)
+    # Исходные штрихи штриховки кладки (слой движка AUX_КЛАДКА_ШТРИХОВКА): начало и конец штриха.
+    hatch_strokes: list[Seg] = field(default_factory=list)
 
 
 def file_sha256(path: Path) -> str:
@@ -211,6 +213,7 @@ def read_dxf(path: Path, params: Params) -> DxfInput:
     masonry = set(params.texts("layers_masonry"))
     monolith = set(params.texts("layers_monolith"))
     doors_layers = set(params.texts("layers_doors"))
+    stroke_layers = set(params.texts("layers_masonry_hatch_strokes"))
     arc_tol = params.num("arc_tolerance_mm")
     out = DxfInput(dxf_sha256=file_sha256(path))
     parts: dict[str, dict[str, list[BaseGeometry]]] = {"masonry": {}, "monolith": {}}
@@ -229,6 +232,10 @@ def read_dxf(path: Path, params: Params) -> DxfInput:
             bay = _window_bay(entity)
             if bay is not None:
                 out.windows.append(bay)
+        elif isinstance(entity, LWPolyline) and layer in stroke_layers:
+            points = [(float(q[0]), float(q[1])) for q in entity.get_points("xy")]
+            if len(points) >= 2 and points[0] != points[-1]:
+                out.hatch_strokes.append((points[0], points[-1]))
     for layer in sorted(parts["masonry"]):
         out.masonry_layers[layer] = shapely.union_all(parts["masonry"][layer])
     for layer in sorted(parts["monolith"]):
