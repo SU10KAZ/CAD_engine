@@ -184,6 +184,17 @@ def test_rotated_page_uses_display_coordinates(tmp_path: Path) -> None:
         ("0Е", True),  # буквенная ось паркинга
         ("05", True),
         ("010", True),
+        ("А.2", True),  # секция после оси (лист 31 АР1 объекта 393)
+        ("Ж.2", True),
+        ("4.2/1", True),
+        ("11/3.2", True),  # ось 11 корпуса 3.2 (АР4 объекта 20-1-2022)
+        ("А/3.1", True),
+        ("1/4.1", True),
+        ("1*", True),  # дополнительная ось
+        ("А'", True),
+        ("9′", True),
+        ("1**", False),
+        ("А.", False),
         ("00Е", False),
         ("4/5/6.1", False),
         ("Кв.1", False),
@@ -255,3 +266,126 @@ def test_other_diameter_single_row_is_not_axes(tmp_path: Path) -> None:
     block = read_axes(make_sheet(tmp_path / "m.pdf", [*_grid(), *callouts]), 0, P)
     assert len(_items(block)) == 6
     assert block["rejected"] == 3
+
+
+def _dashed(page: pymupdf.Page, a: tuple[float, float], b: tuple[float, float]) -> None:
+    """Штрихпунктир осевой линии отдельными отрезками: штрих 20 пт, точка 1,5 пт, разрывы 4 пт."""
+    length = math.dist(a, b)
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    s = 0.0
+    while s < length:
+        for piece in (20.0, 1.5):
+            e = min(s + piece, length)
+            page.draw_line((a[0] + ux * s, a[1] + uy * s), (a[0] + ux * e, a[1] + uy * e))
+            s = e + 4.0
+            if s >= length:
+                break
+
+
+def make_axis_sheet(
+    path: Path,
+    circles: Sequence[Circle],
+    lines: Sequence[tuple[tuple[float, float], tuple[float, float]]] = (),
+    shx: bool = False,
+    rotation: int = 0,
+) -> Path:
+    """Лист с линиями осей; при `shx` марки - не текстом, а аннотациями «AutoCAD SHX Text»."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=800, height=600)
+    for cx, cy, d, text in circles:
+        page.draw_polyline([*_polygon(cx, cy, d), _polygon(cx, cy, d)[0]], color=(0, 0, 0))
+        if not text:
+            continue
+        if shx:
+            annot = page.add_rect_annot(pymupdf.Rect(cx - 4, cy - 3, cx + 4, cy + 3))
+            annot.set_info(title="AutoCAD SHX Text", content=text)
+            annot.update()
+        else:
+            page.insert_text((cx - 5, cy + 3), text, fontsize=7, fontname="helv")
+    for a, b in lines:
+        _dashed(page, a, b)
+    if rotation:
+        page.set_rotation(rotation)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _grid_lines() -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Линии осей `_grid`: к кружкам не примыкают, проходят через их центры."""
+    verticals = [((100.0 + 80 * k, 480.0), (100.0 + 80 * k, 60.0)) for k in range(4)]
+    horizontals = [((60.0, y), (720.0, y)) for y in (100.0, 300.0)]
+    return [*verticals, *horizontals]
+
+
+def test_line_through_centre_beats_more_numerous_room_marks(tmp_path: Path) -> None:
+    # Номера помещений в кружках другого диаметра стоят в ряд, и их больше, чем осей
+    # (лист 31 АР1 объекта 393). Без линий выиграли бы они; линия через центр решает в пользу осей.
+    rooms: list[Circle] = [(150.0 + 60 * k, 200.0, 24.0, str(47 + k)) for k in range(8)]
+    without = read_axes(make_axis_sheet(tmp_path / "n0.pdf", [*_grid(), *rooms]), 0, P)
+    assert ("47", "vertical") in _items(without)
+    pdf = make_axis_sheet(tmp_path / "n.pdf", [*_grid(), *rooms], _grid_lines())
+    block = read_axes(pdf, 0, P)
+    assert block["status"] == "found"
+    assert set(_items(block)) == {
+        ("3.1", "vertical"),
+        ("3.2", "vertical"),
+        ("3.3", "vertical"),
+        ("3.4", "vertical"),
+        ("3.A", "horizontal"),
+        ("3.B", "horizontal"),
+    }
+    assert block["rejected"] == 8
+    assert block["diameter_pt"] == pytest.approx(D, abs=0.1)
+
+
+def test_short_line_does_not_prove_a_bubble(tmp_path: Path) -> None:
+    # Черта внутри кружка и короткая выноска - не линия оси: выбор остаётся по числу кружков.
+    rooms: list[Circle] = [(150.0 + 60 * k, 200.0, 24.0, str(47 + k)) for k in range(8)]
+    stubs = [((100.0 + 80 * k, 480.0), (100.0 + 80 * k, 470.0)) for k in range(4)]
+    block = read_axes(make_axis_sheet(tmp_path / "o.pdf", [*_grid(), *rooms], stubs), 0, P)
+    assert ("47", "vertical") in _items(block)
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_marks_from_shx_annotations(tmp_path: Path, rotation: int) -> None:
+    # Комплект 228-24 АР2: марки нарисованы шрифтом SHX, текст - только в аннотациях.
+    pdf = make_axis_sheet(tmp_path / f"p{rotation}.pdf", _grid(), shx=True, rotation=rotation)
+    block = read_axes(pdf, 0, P)
+    assert block["status"] == "found"
+    assert len(_items(block)) == 6
+    if rotation:
+        got = _items(block)
+        assert got[("3.1", "horizontal")] == pytest.approx(100.0, abs=0.05)
+        assert got[("3.A", "vertical")] == pytest.approx(500.0, abs=0.05)
+
+
+def test_real_text_wins_over_shx(tmp_path: Path) -> None:
+    # Если в кружке есть обычный текст, аннотации не склеиваются с ним в «3.13.1».
+    pdf = make_axis_sheet(tmp_path / "q.pdf", _grid())
+    doc = pymupdf.open(str(pdf))
+    page = doc[0]
+    for cx, cy, _, text in _grid():
+        annot = page.add_rect_annot(pymupdf.Rect(cx - 4, cy - 3, cx + 4, cy + 3))
+        annot.set_info(title="AutoCAD SHX Text", content=text)
+        annot.update()
+    doc.saveIncr()
+    doc.close()
+    block = read_axes(pdf, 0, P)
+    assert {label for label, _ in _items(block)} == {"3.1", "3.2", "3.3", "3.4", "3.A", "3.B"}
+
+
+def test_room_marks_of_other_diameter_not_added_when_axes_have_lines(tmp_path: Path) -> None:
+    # Оси (17 пт, с линиями) и номера помещений (24 пт, ряд и колонка, без линий): раньше
+    # группа другого диаметра с рядом и колонкой добавлялась к осям целиком.
+    rooms: list[Circle] = [
+        (420.0, 200.0, 24.0, "21"),
+        (500.0, 200.0, 24.0, "22"),
+        (600.0, 380.0, 24.0, "31"),
+        (600.0, 450.0, 24.0, "32"),
+    ]
+    without = read_axes(make_axis_sheet(tmp_path / "r0.pdf", [*_grid(), *rooms]), 0, P)
+    assert ("21", "vertical") in _items(without)
+    block = read_axes(make_axis_sheet(tmp_path / "r.pdf", [*_grid(), *rooms], _grid_lines()), 0, P)
+    assert len(_items(block)) == 6
+    assert ("21", "vertical") not in _items(block)

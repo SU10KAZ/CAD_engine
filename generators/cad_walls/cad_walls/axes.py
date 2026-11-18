@@ -11,6 +11,16 @@
 группа кружков другого диаметра с рядом и колонкой (оси паркинга и соседних секций на сводном
 плане) добавляет марки, которых ещё нет; прочие кружки с текстом (выноски, узлы) — в `rejected`.
 
+Подтверждение линией: кружок, через центр которого проходит прямая (сумма отрезков одного
+направления на линии через центр не короче `axis_line_min_len_ratio` диаметров, допуск
+`axis_line_tol_pt`), — марка оси наверняка. Группа выбирается сначала по числу подтверждённых
+кружков (если их не меньше `axis_line_min_proven`), потом по числу выстроенных: номера квартир и
+помещений в кружках того же вида (лист 31 АР1 объекта 393) больше не перебивают оси, а группа
+другого диаметра без линий к осям с линиями не добавляется. Без линий на листе выбор прежний.
+
+Марка — обычный текст PDF; если его в кружке нет, — аннотации «AutoCAD SHX Text»: AutoCAD рисует
+шрифты SHX линиями, а текст кладёт скрытыми аннотациями (комплект 228-24 АР2: марки только так).
+
 Координаты — в точках PDF, начало в левом верхнем углу ОТОБРАЖАЕМОЙ страницы (как у `heights.py` и
 у привязки кадра чертежа). PyMuPDF отдаёт пути и слова в системе неповёрнутой страницы, поэтому
 центры кружков переводятся матрицей `page.rotation_matrix`; сопоставление марок и кружков идёт до
@@ -31,8 +41,16 @@ import pymupdf
 from cad_walls.errors import WallsError
 from cad_walls.params import Params
 
-LABEL = re.compile(r"(?:\d{1,2}(?:[/\-]\d{1,2})?[.\-])?(?:\d{1,3}|0?[А-ЯЁA-Z]{1,2})(?:/\d{1,2})?")
+LABEL = re.compile(
+    # секция впереди: «3.1», «4/5.1», «12-14.Г», «0Е», «Б/2»
+    r"(?:(?:\d{1,2}(?:[/\-]\d{1,2})?[.\-])?(?:\d{1,3}|0?[А-ЯЁA-Z]{1,2})(?:/\d{1,2})?"
+    # секция после оси: «А.2», «11/3.2», «А/3.1», «1/4.1» (листы 393 и 20-1-2022)
+    r"|(?:\d{1,3}|[А-ЯЁA-Z]{1,2})(?:/\d{1,2})?\.\d{1,2})"
+    # штрих или звёздочка у дополнительной оси: «1*», «А'», «9′»
+    r"[*'′’]?"
+)
 LINE_OPS = frozenset({"l", "c"})
+SHX_TITLE = "AutoCAD SHX Text"
 
 
 @dataclass(frozen=True)
@@ -43,11 +61,14 @@ class Bubble:
     cx: float
     cy: float
     d: float
+    # Через центр проходит прямая оси (см. `_line_through`).
+    proven: bool = False
 
 
 def is_axis_label(text: str) -> bool:
     """Марка оси: необязательный номер секции («3.», «4/5.», «12-14.»), затем номер или буква(ы)
-    (у паркинга — с нулём впереди: «0Е»), доля через «/»."""
+    (у паркинга — с нулём впереди: «0Е»), доля через «/»; или секция после оси («А.2», «11/3.2»);
+    в конце — штрих или звёздочка дополнительной оси («1*», «А'»)."""
     return LABEL.fullmatch(text) is not None
 
 
@@ -110,6 +131,61 @@ def _label_at(words: Sequence[Sequence[object]], cx: float, cy: float, reach: fl
         return None
     text = "".join(t for _, _, t in sorted(inside))
     return text if is_axis_label(text) else None
+
+
+def _shx_words(page: pymupdf.Page) -> list[tuple[float, float, float, float, str]]:
+    """Текст аннотаций «AutoCAD SHX Text» в виде слов: прямоугольник и строка."""
+    out: list[tuple[float, float, float, float, str]] = []
+    for annot in page.annots() or []:
+        info = annot.info
+        text = " ".join(str(info.get("content") or "").split())
+        if str(info.get("title") or "") != SHX_TITLE or not text:
+            continue
+        r = annot.rect
+        out.append((r.x0, r.y0, r.x1, r.y1, text))
+    return out
+
+
+def _segments(drawings: Sequence[dict[str, object]], min_len: float) -> list[tuple[float, ...]]:
+    """Прямые отрезки путей листа длиннее `min_len`: из них проверяется линия оси."""
+    out: list[tuple[float, ...]] = []
+    for drawing in drawings:
+        for it in cast(Sequence[Sequence[object]], drawing["items"]):
+            if it[0] != "l":
+                continue
+            a, b = cast(pymupdf.Point, it[1]), cast(pymupdf.Point, it[2])
+            if math.dist((a.x, a.y), (b.x, b.y)) >= min_len:
+                out.append((a.x, a.y, b.x, b.y))
+    return out
+
+
+def _line_through(
+    segments: Sequence[tuple[float, ...]], cx: float, cy: float, d: float, p: Params
+) -> bool:
+    """Через центр кружка проходит прямая: отрезки, чья линия ближе `axis_line_tol_pt` к центру,
+    одного направления (до градуса) и вне кружка, вместе не короче `axis_line_min_len_ratio`·d.
+
+    Линии осей к кружкам не примыкают и рвутся штрихпунктиром, поэтому считается сумма кусков на
+    одной прямой, а не один отрезок от кружка.
+    """
+    tol = p.num("axis_line_tol_pt")
+    need = p.num("axis_line_min_len_ratio") * d
+    by_angle: dict[int, float] = {}
+    for x0, y0, x1, y1 in segments:
+        dx, dy = x1 - x0, y1 - y0
+        length = math.hypot(dx, dy)
+        if abs((cx - x0) * dy - (cy - y0) * dx) / length > tol:
+            continue
+        # отрезок целиком внутри кружка (черта в самой марке) — не линия оси
+        if max(math.dist((x0, y0), (cx, cy)), math.dist((x1, y1), (cx, cy))) <= d / 2:
+            continue
+        key = round(math.degrees(math.atan2(dy, dx))) % 180
+        by_angle[key] = by_angle.get(key, 0.0) + length
+    if not by_angle:
+        return False
+    # соседние градусы — одна прямая
+    best = max(by_angle.get(k, 0.0) + by_angle.get((k + 1) % 180, 0.0) for k in by_angle)
+    return best >= need
 
 
 def _chains(values: Sequence[float], tol: float) -> list[list[int]]:
@@ -210,18 +286,24 @@ def _absorb(
     return out
 
 
-def _other_diameters(best: Sequence[Aligned], groups: Sequence[Sequence[Aligned]]) -> list[Aligned]:
+def _other_diameters(
+    best: Sequence[Aligned], groups: Sequence[Sequence[Aligned]], by_lines: bool
+) -> list[Aligned]:
     """Оси из групп другого диаметра: на сводном плане паркинг и секции подписаны кружками разного
     размера (лист 8 АР1.2 объекта 342: секции 16-20 — 22,7 пт, паркинг и секции 8-10 — 16,9 пт).
 
     Группа берётся, только если в ней есть и ряд, и колонка (выноски и узлы в одну линию осями не
     становятся), и только марками, которых в этой ориентации ещё нет: основную группу она не
-    перебивает и конфликтов с ней не создаёт.
+    перебивает и конфликтов с ней не создаёт. Если основная группа подтверждена линиями
+    (`by_lines`), другая берётся, только когда линиями подтверждена хотя бы половина её кружков:
+    номера помещений в кружках стоят рядами и колонками, но линий осей через них нет.
     """
     used = {(a.bubble.label, a.orient) for a in best}
     out: list[Aligned] = []
     for aligned in groups:
         if aligned is best or {a.orient for a in aligned} != {"vertical", "horizontal"}:
+            continue
+        if by_lines and 2 * sum(1 for a in aligned if a.bubble.proven) < len(aligned):
             continue
         fresh = [a for a in aligned if (a.bubble.label, a.orient) not in used]
         used.update((a.bubble.label, a.orient) for a in fresh)
@@ -261,22 +343,35 @@ def _to_display(page: pymupdf.Page, bubbles: Sequence[Bubble]) -> list[Bubble]:
     out: list[Bubble] = []
     for b in bubbles:
         pt = pymupdf.Point(b.cx, b.cy) * page.rotation_matrix
-        out.append(Bubble(b.label, pt.x, pt.y, b.d))
+        out.append(Bubble(b.label, pt.x, pt.y, b.d, b.proven))
     return out
 
 
 def _find_bubbles(page: pymupdf.Page, p: Params) -> list[Bubble]:
     words = cast(Sequence[Sequence[object]], page.get_text("words"))
-    found: list[Bubble] = []
-    for drawing in page.get_drawings():
+    shx: list[tuple[float, float, float, float, str]] | None = None
+    drawings = page.get_drawings()
+    circles: list[tuple[float, float, float, str]] = []
+    for drawing in drawings:
         circle = _circle_center(drawing, p)
         if circle is None:
             continue
         cx, cy, d = circle
-        label = _label_at(words, cx, cy, p.num("axis_label_reach_ratio") * d / 2)
+        reach = p.num("axis_label_reach_ratio") * d / 2
+        label = _label_at(words, cx, cy, reach)
+        if label is None:
+            if shx is None:
+                shx = _shx_words(page)
+            label = _label_at(shx, cx, cy, reach) if shx else None
         if label is not None:
-            found.append(Bubble(label, cx, cy, d))
-    return found
+            circles.append((cx, cy, d, label))
+    if not circles:
+        return []
+    segments = _segments(drawings, p.num("axis_line_min_seg_pt"))
+    return [
+        Bubble(label, cx, cy, d, _line_through(segments, cx, cy, d, p))
+        for cx, cy, d, label in circles
+    ]
 
 
 def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
@@ -287,14 +382,20 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
     main: list[Aligned] = []
     best_d = 0.0
     groups: list[list[Aligned]] = []
+    best_score = (0, 0)
     for group in _by_diameter(bubbles, p.num("axis_diameter_tol")):
         aligned = _align(group, p)
         groups.append(aligned)
-        if len(aligned) > len(main):
-            main, best_d = aligned, sum(b.d for b in group) / len(group)
+        # сначала подтверждённые линией, потом все выстроенные; без линий на листе - как прежде
+        # меньше `axis_line_min_proven` подтверждённых - случайные совпадения, а не линии осей
+        proven = sum(1 for a in aligned if a.bubble.proven)
+        score = (proven if proven >= p.count("axis_line_min_proven") else 0, len(aligned))
+        if aligned and score > best_score:
+            main, best_d, best_score = aligned, sum(b.d for b in group) / len(group), score
     if not main:
         return _missing("Кружки с марками есть, но не выстроены в ряды или колонки: оси не найдены")
-    best = [*main, *_other_diameters(main, groups)]
+    by_lines = best_score[0] > 0
+    best = [*main, *_other_diameters(main, groups, by_lines)]
     tol = p.num("axis_align_tol_ratio") * best_d
     items, conflicts = _merge(best, tol)
     if items:
@@ -304,10 +405,10 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
         solid = [a for a in main if (a.bubble.label, a.orient) in kept]
         taken = {id(a.bubble) for a in best}
         used = {(a.bubble.label, a.orient) for a in best}
+        # при осях, подтверждённых линиями, присоединяются только подтверждённые кружки
+        rest = [b for b in bubbles if id(b) not in taken and (b.proven or not by_lines)]
         extra = [
-            a
-            for a in _absorb(solid, [b for b in bubbles if id(b) not in taken], best_d, p)
-            if (a.bubble.label, a.orient) not in used
+            a for a in _absorb(solid, rest, best_d, p) if (a.bubble.label, a.orient) not in used
         ]
         if extra:
             best = [*best, *extra]
