@@ -195,6 +195,19 @@ class ScaleValidationTests(unittest.TestCase):
         apart=validate_candidates(self._perturbed([0],2,many))
         self.assertIsNotNone(tolerate_outliers(apart))
 
+    def test_copies_of_one_outlying_dimension_are_not_a_second_scale(self):
+        # Object 346, building 7: «1205» on a 1444 mm interval, repeated in the mirrored section of the plan.
+        many=((6,6,6,6),(6,6,6,6))
+        rows=self._perturbed([0,1],2,many)
+        self.assertEqual(rows[0]['label_mm'],rows[1]['label_mm'])
+        self.assertAlmostEqual(rows[0]['length_pt'],rows[1]['length_pt'],places=6)
+        result=validate_candidates(rows)
+        self.assertEqual(len(result['anchored_conflicts']),2)
+        tolerated=tolerate_outliers(result)
+        self.assertEqual(tolerated['status'],'dimension_checks_passed')
+        self.assertEqual(tolerated['outlier_tolerance']['rule'],'few_outliers_among_many_agreeing')
+        self.assertEqual(len(tolerated['outlier_tolerance']['documentation_questions']),2)
+
     def test_single_outlier_needs_many_agreeing_unless_it_is_gross(self):
         slight=validate_candidates(self._perturbed([0],1.02))
         self.assertLess(len(slight['controls']),20)

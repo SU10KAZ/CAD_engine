@@ -493,8 +493,12 @@ def outlier_tolerance(chosen,outliers,scale):
             'reason':q.get('reason','anchored_conflict'),'implied_scale_ratio':implied/scale if implied else None,
             'fitted_measured_mm':q['length_pt']*scale if q.get('length_pt')else None})
     # Two outliers that agree with each other describe a second scale on the view (a detail drawn at another
-    # scale), not a typo: the sheet stays on review.
-    ratios=sorted(r['implied_scale_ratio']for r in rows if r['implied_scale_ratio'])
+    # scale), not a typo: the sheet stays on review. Copies of one dimension (the same label on the same length,
+    # e.g. a mirrored section of the plan, object 346) are one piece of evidence, not two.
+    distinct={}
+    for r in rows:
+        if r['implied_scale_ratio']:distinct.setdefault((r['label_mm'],round(r['length_pt']or 0,1)),r['implied_scale_ratio'])
+    ratios=sorted(distinct.values())
     if any(b/a-1<=SECOND_SCALE_AGREEMENT for a,b in zip(ratios,ratios[1:])):return None
     if agreeing>=OUTLIER_MIN_AGREEING and len(rows)<=max(1,int(OUTLIER_MAX_SHARE*agreeing)):
         rule='few_outliers_among_many_agreeing'
