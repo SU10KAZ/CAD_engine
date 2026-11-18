@@ -29,6 +29,12 @@
 Марка — обычный текст PDF; если его в кружке нет, — аннотации «AutoCAD SHX Text»: AutoCAD рисует
 шрифты SHX линиями, а текст кладёт скрытыми аннотациями (комплект 228-24 АР2: марки только так).
 
+Кружок, разрезанный на пути по одному отрезку (объект 346, листы корпусов 2, 7, 8: 24 пути на
+кружок, под ним белый квадрат), склеивается по общим концам отрезков и проверяется как один путь
+(`_split_rings`). Группа кружков другого диаметра добавляется к осям, только если её диаметр
+отличается от основного не больше чем в `axis_odd_diameter_ratio` раз: мелкие кружки схемы
+расположения корпусов в углу листа (13,4 пт при 22,7 пт у осей корпуса) — не оси плана.
+
 Координаты — в точках PDF, начало в левом верхнем углу ОТОБРАЖАЕМОЙ страницы (как у `heights.py` и
 у привязки кадра чертежа). PyMuPDF отдаёт пути и слова в системе неповёрнутой страницы, поэтому
 центры кружков переводятся матрицей `page.rotation_matrix`; сопоставление марок и кружков идёт до
@@ -63,6 +69,8 @@ LABEL = re.compile(
 )
 LINE_OPS = frozenset({"l", "c"})
 SHX_TITLE = "AutoCAD SHX Text"
+# Допуск совпадения концов отрезков, склеиваемых в кружок (`_split_rings`), пт.
+SNAP_PT = 0.05
 
 
 @dataclass(frozen=True)
@@ -132,6 +140,72 @@ def _circle_center(drawing: dict[str, object], p: Params) -> tuple[float, float,
     if any(abs(math.dist((pt.x, pt.y), (cx, cy)) - radius) > tol for pt in points):
         return None
     return cx, cy, d
+
+
+def _split_rings(drawings: Sequence[dict[str, object]], p: Params) -> list[dict[str, object]]:
+    """Замкнутые ломаные, разрезанные на пути по одному отрезку, — как пути для `_circle_center`.
+
+    Берутся пути ровно из одного отрезка не длиннее хорды кружка наибольшего диаметра при
+    `axis_min_segments` сторонах (с запасом 1,5); отрезки склеиваются по концам, совпадающим с
+    допуском `SNAP_PT`. Связка, где у каждого конца ровно один сосед, — замкнутый путь.
+    """
+    n_min = p.count("axis_min_segments")
+    longest = math.pi * p.num("axis_bubble_max_d_pt") / n_min * 1.5
+    segs: list[tuple[pymupdf.Point, pymupdf.Point]] = []
+    for drawing in drawings:
+        items = cast(Sequence[Sequence[object]], drawing["items"])
+        if len(items) != 1 or items[0][0] != "l":
+            continue
+        a, b = cast(pymupdf.Point, items[0][1]), cast(pymupdf.Point, items[0][2])
+        if 0 < math.dist((a.x, a.y), (b.x, b.y)) <= longest:
+            segs.append((a, b))
+    if len(segs) < n_min:
+        return []
+    ends = [pt for a, b in segs for pt in (a, b)]
+    cells: dict[tuple[int, int], list[int]] = {}
+    for k, pt in enumerate(ends):
+        cells.setdefault((math.floor(pt.x / SNAP_PT), math.floor(pt.y / SNAP_PT)), []).append(k)
+    parent = list(range(len(segs)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    partners = [0] * len(ends)
+    for k, pt in enumerate(ends):
+        gx, gy = math.floor(pt.x / SNAP_PT), math.floor(pt.y / SNAP_PT)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for j in cells.get((gx + dx, gy + dy), ()):
+                    if j // 2 == k // 2:
+                        continue
+                    q = ends[j]
+                    if abs(q.x - pt.x) <= SNAP_PT and abs(q.y - pt.y) <= SNAP_PT:
+                        partners[k] += 1
+                        ri, rj = root(k // 2), root(j // 2)
+                        if ri != rj:
+                            parent[ri] = rj
+    rings: dict[int, list[int]] = {}
+    for i in range(len(segs)):
+        rings.setdefault(root(i), []).append(i)
+    out: list[dict[str, object]] = []
+    for members in rings.values():
+        if len(members) < n_min:
+            continue
+        if any(partners[2 * i] != 1 or partners[2 * i + 1] != 1 for i in members):
+            continue
+        xs = [pt.x for i in members for pt in segs[i]]
+        ys = [pt.y for i in members for pt in segs[i]]
+        out.append(
+            {
+                "rect": pymupdf.Rect(min(xs), min(ys), max(xs), max(ys)),
+                "items": [("l", segs[i][0], segs[i][1]) for i in members],
+                "closePath": True,
+            }
+        )
+    return out
 
 
 def _label_at(words: Sequence[Sequence[object]], cx: float, cy: float, reach: float) -> str | None:
@@ -305,7 +379,11 @@ def _absorb(
 
 
 def _other_diameters(
-    best: Sequence[Aligned], groups: Sequence[Sequence[Aligned]], by_lines: bool
+    best: Sequence[Aligned],
+    groups: Sequence[Sequence[Aligned]],
+    by_lines: bool,
+    best_d: float = 0.0,
+    ratio: float = 0.0,
 ) -> list[Aligned]:
     """Оси из групп другого диаметра: на сводном плане паркинг и секции подписаны кружками разного
     размера (лист 8 АР1.2 объекта 342: секции 16-20 — 22,7 пт, паркинг и секции 8-10 — 16,9 пт).
@@ -315,11 +393,18 @@ def _other_diameters(
     перебивает и конфликтов с ней не создаёт. Если основная группа подтверждена линиями
     (`by_lines`), другая берётся, только когда линиями подтверждена хотя бы половина её кружков:
     номера помещений в кружках стоят рядами и колонками, но линий осей через них нет.
+
+    Группа с диаметром, отличным от `best_d` больше чем в `ratio` раз, не берётся (v1.23): схема
+    расположения корпусов в углу листа объекта 346 (13,4 пт при 22,7 пт у осей корпуса) несёт марки
+    других корпусов, и они садились на этаж как его оси.
     """
     used = {(a.bubble.label, a.orient) for a in best}
     out: list[Aligned] = []
     for aligned in groups:
         if aligned is best or {a.orient for a in aligned} != {"vertical", "horizontal"}:
+            continue
+        group_d = sum(a.bubble.d for a in aligned) / len(aligned)
+        if best_d and ratio and not best_d / ratio <= group_d <= best_d * ratio:
             continue
         if by_lines and 2 * sum(1 for a in aligned if a.bubble.proven) < len(aligned):
             continue
@@ -376,7 +461,7 @@ def _find_bubbles(page: pymupdf.Page, p: Params) -> list[Bubble]:
     shx: list[tuple[float, float, float, float, str]] | None = None
     drawings = page.get_drawings()
     circles: list[tuple[float, float, float, str]] = []
-    for drawing in drawings:
+    for drawing in [*drawings, *_split_rings(drawings, p)]:
         circle = _circle_center(drawing, p)
         if circle is None:
             continue
@@ -495,7 +580,8 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
     if not main and not o_items:
         return _missing("Кружки с марками есть, но не выстроены в ряды или колонки: оси не найдены")
     by_lines = best_score[0] > 0
-    best = [*main, *_other_diameters(main, groups, by_lines)] if main else []
+    ratio = p.num("axis_odd_diameter_ratio")
+    best = [*main, *_other_diameters(main, groups, by_lines, best_d, ratio)] if main else []
     tol = p.num("axis_align_tol_ratio") * best_d
     items, conflicts = _merge(best, tol)
     if items:
