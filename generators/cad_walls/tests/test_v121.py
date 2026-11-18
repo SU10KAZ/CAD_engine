@@ -79,3 +79,17 @@ def test_without_concrete_in_the_legend_hatch_is_not_judged(tmp_path: Path) -> N
     doc = synth.run(tmp_path, _doc(), pdf, 0)
     assert all(kind == "masonry" for kind, _y in _kinds(doc))
     assert math.isfinite(len(_kinds(doc)))
+
+
+WITH_BRICK: list[Item] = [
+    (400, 300, HEADING, None),
+    (430, 330, "Монолитные железобетонные конструкции", None),
+    (430, 360, "Кладка из полнотелого кирпича - 250 мм", None),
+]
+
+
+def test_brick_in_the_legend_keeps_diagonal_hatch_as_masonry(tmp_path: Path) -> None:
+    # Кирпич штрихуют той же диагональю, что железобетон: по штриховке их не различить (v1.22).
+    pdf = make_page(tmp_path / "legend.pdf", WITH_BRICK)
+    doc = synth.run(tmp_path, _doc(), pdf, 0)
+    assert all(kind == "masonry" for kind, _y in _kinds(doc))

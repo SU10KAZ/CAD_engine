@@ -111,6 +111,13 @@ class Legend:
     def is_empty(self) -> bool:
         return not self.masonry and not self.conflicts and self.monolith is None
 
+    def mentions_brick(self) -> bool:
+        """В легенде есть кирпичная кладка (в т. ч. без уточнения пустотелый/полнотелый)."""
+        entries = [*self.masonry.values(), *(e for es in self.conflicts.values() for e in es)]
+        return any(e.code.startswith("brick") for e in entries) or any(
+            _BRICK.search(_norm(line.text)) for line in self.unparsed
+        )
+
     def masonry_thicknesses(self) -> tuple[float, ...]:
         """Толщины кладки из легенды, мм (включая спорные по материалу); легенды нет — пусто."""
         return tuple(float(t) for t in sorted({*self.masonry, *self.conflicts}))

@@ -327,8 +327,9 @@ def build(args: Args) -> Built:
         params,
         mesh_issues,
         legend.masonry_thicknesses(),
-        # штриховку железобетона узнаём, только если легенда листа его называет (v1.21)
-        dxf.hatch_strokes if legend.monolith is not None else None,
+        # штриховку железобетона узнаём, только если легенда листа его называет (v1.21) и не
+        # называет кирпич: кирпич штрихуют той же диагональю (v1.22)
+        dxf.hatch_strokes if legend.monolith is not None and not legend.mentions_brick() else None,
     )
     cons, shapes = _with_shapes(cons, mesh_issues)
     openings = build_openings(cons, dxf.doors, params)
