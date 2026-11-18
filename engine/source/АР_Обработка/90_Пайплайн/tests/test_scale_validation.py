@@ -10,7 +10,7 @@ from scale_validation import dimension_candidates,validate_candidates,analyze,na
 from unittest.mock import patch
 
 
-def drawing(angle=0,mirror=1,factor=1,fragmented=False,text_shift=0,interval_counts=None):
+def drawing(angle=0,mirror=1,factor=1,fragmented=False,text_shift=0,interval_counts=None,missing_ticks=(),labels=None):
     theta=math.radians(angle)
     rotation=np.array([[math.cos(theta),-math.sin(theta)],[math.sin(theta),math.cos(theta)]])
     transform=lambda q:(rotation@np.array([q[0]*mirror,q[1]])*factor+np.array([900,800])).tolist()
@@ -24,17 +24,20 @@ def drawing(angle=0,mirror=1,factor=1,fragmented=False,text_shift=0,interval_cou
             def xy(x,y):return (x+100,y+offset)if axis==0 else(y+650+chain*65,x+100)
             values=(1050,900)if chain==0 else(4000+chain*100,6000+chain*100)
             if interval_counts:values=[1000+chain*100]*interval_counts[axis][chain]
+            # A label differing from its interval: (axis, chain, interval) -> printed value.
+            texts=[(labels or {}).get((axis,chain,k),value)for k,value in enumerate(values)]
             positions=[0]
             for value in values:positions.append(positions[-1]+value/scale)
             if fragmented:
                 mid=positions[-1]*.43
                 stroke(xy(-4.25,0),xy(mid,0),.24);stroke(xy(mid,0),xy(positions[-1]+4.25,0),.24)
             else:stroke(xy(-4.25,0),xy(positions[-1]+4.25,0),.24)
-            for x in positions:
+            for k,x in enumerate(positions):
+                if (axis,chain,k)in missing_ticks:continue
                 stroke(xy(x,0),xy(x-2.1,2.1),.51)
                 stroke(xy(x,0),xy(x+2.1,-2.1),.51)
                 stroke(xy(x,-4.25),xy(x,4.25),.24)
-            for lo,hi,value in zip(positions,positions[1:],values):
+            for lo,hi,value in zip(positions,positions[1:],texts):
                 center=(lo+hi)/2
                 quad=[transform(xy(center+x,y+text_shift))for x,y in ((-5,-7),(5,-7),(5,-3),(-5,-3))]
                 direction=np.array(transform(xy(1,0)))-transform(xy(0,0))
@@ -67,10 +70,12 @@ class ScaleValidationTests(unittest.TestCase):
             before=analyze(None,None,None,spans+[number])
             number['apartment_label_context']={'text':'Кв 6033','block_index':0,'line_index':0}
             after=analyze(None,None,None,spans+[number])
-        # The unexplained duplicate is a single gross outlier: tolerated, but kept as a documentation question.
+        # The number sits on an interval confirmed by its own label: an explained stray label, not a question.
         self.assertEqual(before['status'],'dimension_checks_passed')
-        self.assertEqual(before['outlier_tolerance']['rule'],'single_gross_outlier')
-        self.assertEqual([q['label_mm']for q in before['outlier_tolerance']['outliers']],[6033])
+        self.assertEqual(before['outlier_tolerance']['rule'],'explained_outliers_only')
+        self.assertEqual(before['outlier_tolerance']['documentation_questions'],[])
+        self.assertEqual([(q['reason'],q['labels_mm'])for q in before['outlier_tolerance']['explained_outliers']],
+            [('extra_label_on_a_confirmed_tick_interval',[6033])])
         self.assertEqual(after['status'],'dimension_checks_passed')
         self.assertNotIn('outlier_tolerance',after)
         self.assertEqual(before['controls'],after['controls'])
@@ -197,6 +202,36 @@ class ScaleValidationTests(unittest.TestCase):
         gross=tolerate_outliers(validate_candidates(self._perturbed([0],3)))
         self.assertEqual(gross['status'],'dimension_checks_passed')
         self.assertEqual(gross['outlier_tolerance']['rule'],'single_gross_outlier')
+
+    def test_labels_adding_up_to_an_interval_with_a_missing_tick_agree_with_the_sheet(self):
+        # Object 346: the middle tick of a chain is not found, «4200» and «6200» land on one 10400 mm interval.
+        segments,spans,expected=drawing(missing_ticks={(0,2,1)})
+        with patch('scale_validation.pdf_segments',return_value=segments):result=analyze(None,None,None,spans)
+        self.assertEqual(result['status'],'dimension_checks_passed')
+        self.assertAlmostEqual(result['mm_per_pdf_point_fitted'],expected,places=7)
+        tolerance=result['outlier_tolerance']
+        self.assertEqual(tolerance['rule'],'explained_outliers_only')
+        self.assertEqual(tolerance['documentation_questions'],[])
+        self.assertEqual([(q['reason'],q['labels_mm'])for q in tolerance['explained_outliers']],
+            [('labels_of_one_tick_interval_add_up_to_its_length',[4200,6200])])
+        self.assertAlmostEqual(tolerance['explained_outliers'][0]['interval_mm'],10400,places=3)
+
+    def test_labels_not_adding_up_to_their_interval_stay_outliers(self):
+        segments,spans,_=drawing(missing_ticks={(0,2,1)},labels={(0,2,1):6500})
+        with patch('scale_validation.pdf_segments',return_value=segments):result=analyze(None,None,None,spans)
+        self.assertEqual(result['status'],'needs_review')
+        self.assertNotIn('outlier_tolerance',result)
+
+    def test_extra_number_on_an_interval_confirmed_by_its_label_is_explained(self):
+        # Object 346: «14580» matches its interval, a stray «1000» sits on the same dimension line.
+        segments,spans,_=drawing()
+        row=next(q for q in spans if q['text']=='6200')
+        stray={**row,'text':'1000','quad':[(x+12,y)for x,y in row['quad']],'bbox':[row['bbox'][0]+12,row['bbox'][1],
+            row['bbox'][2]+12,row['bbox'][3]]}
+        with patch('scale_validation.pdf_segments',return_value=segments):result=analyze(None,None,None,spans+[stray])
+        self.assertEqual(result['status'],'dimension_checks_passed')
+        explained=result['outlier_tolerance']['explained_outliers']
+        self.assertEqual([(q['reason'],q['labels_mm'])for q in explained],[('extra_label_on_a_confirmed_tick_interval',[1000])])
 
     def test_outlier_tolerance_never_overrides_failed_geometry_or_printed_scale(self):
         segments,spans,_=drawing()

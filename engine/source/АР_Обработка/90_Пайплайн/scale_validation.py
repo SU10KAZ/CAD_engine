@@ -425,6 +425,61 @@ GROSS_OUTLIER_MIN_AGREEING=8
 GROSS_OUTLIER_MIN_CHAINS=3
 SECOND_SCALE_AGREEMENT=.002
 DUPLICATE_LABEL='multiple_numeric_labels_for_one_tick_interval'
+SPLIT_INTERVAL='labels_of_one_tick_interval_add_up_to_its_length'
+STRAY_LABEL='extra_label_on_a_confirmed_tick_interval'
+
+
+# Explained outliers (object 346): labels that sit on a tick interval without contradicting the fitted scale.
+#  - STRAY_LABEL: the interval is confirmed by one of its labels (a control, or a label within the absolute
+#    dimension tolerance at the fitted scale); its other labels have no interval of their own (a nested dimension
+#    whose ticks were not found, a mark next to the line);
+#  - SPLIT_INTERVAL: a chain point whose tick was not found merges two intervals and both labels land on the
+#    merged one; accepted when the labels stand in order along it, each text centre over its own part, and add up
+#    to its length within the absolute dimension tolerance.
+# Neither is a documentation error, so neither becomes a documentation question.
+def explained_outliers(outliers,controls,scale):
+    """Records of explained outliers and the outliers that remain."""
+    if not scale:return [],list(outliers)
+    def key(q):return tuple(round(v,4)for point in q['endpoints_pt']for v in point)
+    def fits(q):return abs(q['length_pt']*scale-q['label_mm'])<=max(8,.0015*q['label_mm'])
+    confirmed={key(q)for q in controls if q.get('endpoints_pt')and q.get('within_tolerance')}
+    groups=collections.defaultdict(list)
+    for q in outliers:
+        if q.get('endpoints_pt')and q.get('length_pt')and q.get('label_mm'):groups[key(q)].append(q)
+    resolved=set();records=[]
+    for interval,rows in groups.items():
+        measured=rows[0]['length_pt']*scale
+        if interval in confirmed or any(fits(q)for q in rows):
+            resolved.update(id(q)for q in rows)
+            stray=[q for q in rows if not fits(q)]
+            if stray:
+                labels=[q['label_mm']for q in stray]
+                records.append({'reason':STRAY_LABEL,'labels_mm':labels,'interval_mm':measured,
+                    'span_indices':[q.get('span_index')for q in stray],'endpoints_pt':rows[0]['endpoints_pt'],
+                    'note':'Подпись '+', '.join(f'{v:g}'for v in labels)+f' на интервале {measured:.0f} мм, '
+                        'подтверждённом своей подписью: своего интервала у неё нет'})
+            continue
+        if len(rows)<2 or len({q.get('span_index')for q in rows})<len(rows)or not all(q.get('label_bbox')for q in rows):
+            continue
+        a=np.array(rows[0]['endpoints_pt'][0],dtype=float);b=np.array(rows[0]['endpoints_pt'][1],dtype=float)
+        if not np.linalg.norm(b-a)>0:continue
+        u=(b-a)/np.linalg.norm(b-a)
+        def along(q):
+            box=q['label_bbox'];return float((np.array([(box[0]+box[2])/2,(box[1]+box[3])/2])-a)@u)
+        ordered=sorted(rows,key=along)
+        total=sum(q['label_mm']for q in ordered)
+        if abs(measured-total)>max(8,.0015*total):continue
+        start=0;placed=True
+        for q in ordered:
+            if not start/scale<=along(q)<=(start+q['label_mm'])/scale:placed=False;break
+            start+=q['label_mm']
+        if not placed:continue
+        resolved.update(id(q)for q in rows)
+        labels=[q['label_mm']for q in ordered]
+        records.append({'reason':SPLIT_INTERVAL,'labels_mm':labels,'interval_mm':measured,
+            'span_indices':[q.get('span_index')for q in ordered],'endpoints_pt':rows[0]['endpoints_pt'],
+            'note':' + '.join(f'{v:g}'for v in labels)+f' = {measured:.0f} мм: промежуточная засечка цепочки не распознана'})
+    return records,[q for q in outliers if id(q)not in resolved]
 
 
 def outlier_tolerance(chosen,outliers,scale):
@@ -458,9 +513,14 @@ def tolerate_outliers(result):
     """Accept a result that failed only because of a few outlying labels; None when the rule does not apply."""
     if result.get('status')=='dimension_checks_passed' or not result.get('geometry_checks_passed'):return None
     duplicates=[q for q in result.get('unassociated_numeric_labels',[])if q.get('reason')==DUPLICATE_LABEL]
-    tolerance=outlier_tolerance(result.get('controls',[]),list(result.get('anchored_conflicts',[]))+duplicates,
-        result.get('mm_per_pdf_point_fitted'))
+    controls=result.get('controls',[]);scale=result.get('mm_per_pdf_point_fitted')
+    explained,outliers=explained_outliers(list(result.get('anchored_conflicts',[]))+duplicates,controls,scale)
+    if explained and not outliers:
+        tolerance={'rule':'explained_outliers_only','agreeing_controls':len(controls),
+            'agreeing_chains':len({q['chain_id']for q in controls}),'outliers':[],'documentation_questions':[]}
+    else:tolerance=outlier_tolerance(controls,outliers,scale)
     if tolerance is None:return None
+    if explained:tolerance['explained_outliers']=explained
     existing=result.get('existing_cad_mm_per_pdf_point')
     return {**result,'status':'dimension_checks_passed','outlier_tolerance':tolerance,
         'existing_cad_scale_validated':bool(existing and all(q.get('existing_cad_within_tolerance')for q in result['controls']))}
