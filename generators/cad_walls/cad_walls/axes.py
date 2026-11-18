@@ -18,6 +18,14 @@
 помещений в кружках того же вида (лист 31 АР1 объекта 393) больше не перебивают оси, а группа
 другого диаметра без линий к осям с линиями не добавляется. Без линий на листе выбор прежний.
 
+Оси под углом к листу (секция, повёрнутая на плане; диагональные оси): кружок, линия через центр
+которого отклонена от горизонтали и вертикали не меньше чем на `axis_oblique_min_deg`, в ряды и
+колонки не идёт. Такие кружки собираются в семьи по углу линии (допуск
+`axis_oblique_family_tol_deg`); ось семьи — запись с `orient: "oblique"`, углом `angle_deg`
+(направление линии на отображаемой странице, x вправо, y вниз, 0…180), точкой на оси `point_pt` и
+положением `pos_pt` — смещением вдоль нормали (−sin, cos). Семья — от `axis_min_in_line` разных
+марок. У вертикальных и горизонтальных осей поля прежние.
+
 Марка — обычный текст PDF; если его в кружке нет, — аннотации «AutoCAD SHX Text»: AutoCAD рисует
 шрифты SHX линиями, а текст кладёт скрытыми аннотациями (комплект 228-24 АР2: марки только так).
 
@@ -61,8 +69,9 @@ class Bubble:
     cx: float
     cy: float
     d: float
-    # Через центр проходит прямая оси (см. `_line_through`).
+    # Через центр проходит прямая оси (см. `_line_through`) и её угол, градусы 0…180.
     proven: bool = False
+    angle: float | None = None
 
 
 def is_axis_label(text: str) -> bool:
@@ -161,9 +170,10 @@ def _segments(drawings: Sequence[dict[str, object]], min_len: float) -> list[tup
 
 def _line_through(
     segments: Sequence[tuple[float, ...]], cx: float, cy: float, d: float, p: Params
-) -> bool:
-    """Через центр кружка проходит прямая: отрезки, чья линия ближе `axis_line_tol_pt` к центру,
-    одного направления (до градуса) и вне кружка, вместе не короче `axis_line_min_len_ratio`·d.
+) -> float | None:
+    """Угол прямой через центр кружка (градусы 0…180) или None: отрезки, чья линия ближе
+    `axis_line_tol_pt` к центру, одного направления (до градуса) и вне кружка, вместе не короче
+    `axis_line_min_len_ratio`·d.
 
     Линии осей к кружкам не примыкают и рвутся штрихпунктиром, поэтому считается сумма кусков на
     одной прямой, а не один отрезок от кружка.
@@ -182,10 +192,13 @@ def _line_through(
         key = round(math.degrees(math.atan2(dy, dx))) % 180
         by_angle[key] = by_angle.get(key, 0.0) + length
     if not by_angle:
-        return False
-    # соседние градусы — одна прямая
-    best = max(by_angle.get(k, 0.0) + by_angle.get((k + 1) % 180, 0.0) for k in by_angle)
-    return best >= need
+        return None
+    # соседние градусы — одна прямая; угол - среднее двух соседних градусов по длине
+    best_k = max(by_angle, key=lambda k: by_angle[k] + by_angle.get((k + 1) % 180, 0.0))
+    low, high = by_angle[best_k], by_angle.get((best_k + 1) % 180, 0.0)
+    if low + high < need:
+        return None
+    return (best_k + high / (low + high)) % 180
 
 
 def _chains(values: Sequence[float], tol: float) -> list[list[int]]:
@@ -340,10 +353,16 @@ def _to_display(page: pymupdf.Page, bubbles: Sequence[Bubble]) -> list[Bubble]:
     """Центры кружков — в системе отображаемой страницы (с учётом /Rotate)."""
     if not page.rotation:
         return list(bubbles)
+    turn = pymupdf.Matrix(page.rotation_matrix)
+    turn.e = turn.f = 0
     out: list[Bubble] = []
     for b in bubbles:
         pt = pymupdf.Point(b.cx, b.cy) * page.rotation_matrix
-        out.append(Bubble(b.label, pt.x, pt.y, b.d, b.proven))
+        angle = b.angle
+        if angle is not None:
+            u = pymupdf.Point(math.cos(math.radians(angle)), math.sin(math.radians(angle))) * turn
+            angle = math.degrees(math.atan2(u.y, u.x)) % 180
+        out.append(Bubble(b.label, pt.x, pt.y, b.d, b.proven, angle))
     return out
 
 
@@ -368,17 +387,84 @@ def _find_bubbles(page: pymupdf.Page, p: Params) -> list[Bubble]:
     if not circles:
         return []
     segments = _segments(drawings, p.num("axis_line_min_seg_pt"))
-    return [
-        Bubble(label, cx, cy, d, _line_through(segments, cx, cy, d, p))
-        for cx, cy, d, label in circles
-    ]
+    out: list[Bubble] = []
+    for cx, cy, d, label in circles:
+        angle = _line_through(segments, cx, cy, d, p)
+        out.append(Bubble(label, cx, cy, d, angle is not None, angle))
+    return out
+
+
+def _off_grid(angle: float) -> float:
+    """Отклонение направления от горизонтали или вертикали листа, градусы 0…45."""
+    a = angle % 90
+    return min(a, 90 - a)
+
+
+def _oblique(
+    bubbles: Sequence[Bubble], p: Params
+) -> tuple[list[dict[str, object]], list[str], int]:
+    """Оси под углом: семьи кружков по углу линии; записи осей, конфликты, число взятых кружков."""
+    if not bubbles:
+        return [], [], 0
+    family_tol = p.num("axis_oblique_family_tol_deg")
+    need = p.count("axis_min_in_line")
+    order = sorted(bubbles, key=lambda b: cast(float, b.angle))
+    families: list[list[Bubble]] = []
+    for b in order:
+        if families and cast(float, b.angle) - cast(float, families[-1][-1].angle) <= family_tol:
+            families[-1].append(b)
+        else:
+            families.append([b])
+    items: list[dict[str, object]] = []
+    conflicts: set[str] = set()
+    used = 0
+    for family in families:
+        if len({b.label for b in family}) < need:
+            continue
+        # средний угол по длине семьи; все углы семьи далеко от 0 и 180 (см. `_off_grid`)
+        angle = sum(cast(float, b.angle) for b in family) / len(family)
+        a = math.radians(angle)
+        ux, uy = math.cos(a), math.sin(a)
+        nx, ny = -uy, ux
+        d = sum(b.d for b in family) / len(family)
+        tol = p.num("axis_align_tol_ratio") * d
+        by_label: dict[str, list[Bubble]] = {}
+        for b in family:
+            by_label.setdefault(b.label, []).append(b)
+        found: list[dict[str, object]] = []
+        for label, marks in by_label.items():
+            offsets = [b.cx * nx + b.cy * ny for b in marks]
+            if max(offsets) - min(offsets) > tol:
+                conflicts.add(label)
+                continue
+            pos = sum(offsets) / len(offsets)
+            first = marks[0]
+            shift = first.cx * nx + first.cy * ny - pos
+            found.append(
+                {
+                    "label": label,
+                    "orient": "oblique",
+                    "angle_deg": _r2(angle),
+                    "pos_pt": _r2(pos),
+                    "point_pt": [_r2(first.cx - shift * nx), _r2(first.cy - shift * ny)],
+                    "bubbles_pt": sorted([[_r2(b.cx), _r2(b.cy)] for b in marks]),
+                }
+            )
+        if len(found) >= need:
+            items.extend(sorted(found, key=lambda it: cast(float, it["pos_pt"])))
+            used += sum(len(by_label[str(it["label"])]) for it in found)
+    return items, sorted(conflicts), used
 
 
 def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
     """Блок `axes` по открытой странице (см. `read_axes`)."""
-    bubbles = _to_display(page, _find_bubbles(page, p))
-    if not bubbles:
+    found = _to_display(page, _find_bubbles(page, p))
+    if not found:
         return _missing("На листе не найдены марки осей (кружки с номером или буквой)")
+    min_off = p.num("axis_oblique_min_deg")
+    slanted = [b for b in found if b.angle is not None and _off_grid(b.angle) >= min_off]
+    o_items, o_conflicts, o_used = _oblique(slanted, p)
+    bubbles = [b for b in found if not (b.angle is not None and _off_grid(b.angle) >= min_off)]
     main: list[Aligned] = []
     best_d = 0.0
     groups: list[list[Aligned]] = []
@@ -392,10 +478,10 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
         score = (proven if proven >= p.count("axis_line_min_proven") else 0, len(aligned))
         if aligned and score > best_score:
             main, best_d, best_score = aligned, sum(b.d for b in group) / len(group), score
-    if not main:
+    if not main and not o_items:
         return _missing("Кружки с марками есть, но не выстроены в ряды или колонки: оси не найдены")
     by_lines = best_score[0] > 0
-    best = [*main, *_other_diameters(main, groups, by_lines)]
+    best = [*main, *_other_diameters(main, groups, by_lines)] if main else []
     tol = p.num("axis_align_tol_ratio") * best_d
     items, conflicts = _merge(best, tol)
     if items:
@@ -413,19 +499,27 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
         if extra:
             best = [*best, *extra]
             items, conflicts = _merge(best, tol)
-    rejected = len(bubbles) - len(best)
+    rejected = len(found) - len(best) - o_used
     n_v = sum(1 for it in items if it["orient"] == "vertical")
     n_h = len(items) - n_v
+    # направления: вертикаль, горизонталь и семьи осей под углом (по углу)
+    directions = int(n_v > 0) + int(n_h > 0) + len({it["angle_deg"] for it in o_items})
+    conflicts = sorted({*conflicts, *o_conflicts})
+    if o_items:
+        if not best_d:
+            best_d = sum(b.d for b in slanted) / len(slanted)
+        items = [*items, *o_items]
     message: str | None = None
     status = "found"
-    if n_v == 0 or n_h == 0:
+    if directions < 2:
         status = "partial" if items else "missing"
-        side = "горизонтальные" if n_v else "вертикальные"
-        message = (
-            f"Найдены только оси одного направления: не найдены {side}"
-            if items
-            else "Все найденные оси конфликтуют по положению"
-        )
+        if not items:
+            message = "Все найденные оси конфликтуют по положению"
+        elif o_items:
+            message = "Найдены только оси одного направления (под углом к листу)"
+        else:
+            side = "горизонтальные" if n_v else "вертикальные"
+            message = f"Найдены только оси одного направления: не найдены {side}"
     if conflicts:
         tail = f"Марки с конфликтом положения исключены: {', '.join(conflicts)}"
         message = f"{message}. {tail}" if message else tail

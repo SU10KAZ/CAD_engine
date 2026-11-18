@@ -389,3 +389,89 @@ def test_room_marks_of_other_diameter_not_added_when_axes_have_lines(tmp_path: P
     block = read_axes(make_axis_sheet(tmp_path / "r.pdf", [*_grid(), *rooms], _grid_lines()), 0, P)
     assert len(_items(block)) == 6
     assert ("21", "vertical") not in _items(block)
+
+
+def _oblique_sheet(
+    path: Path, angle: float, rotation: int = 0, with_straight: bool = False
+) -> Path:
+    """Сетка, повёрнутая на `angle`: оси вдоль u (марки 1-3) и поперёк (марки А-В), с линиями."""
+    a = math.radians(angle)
+    u, n = (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+    o = (400.0, 300.0)
+    circles: list[Circle] = []
+    lines: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for k, label in enumerate(("1", "2", "3")):
+        off = -80.0 + 80.0 * k
+        c = (o[0] + n[0] * off - u[0] * 180, o[1] + n[1] * off - u[1] * 180)
+        circles.append((c[0], c[1], D, label))
+        start = (c[0] + u[0] * 15, c[1] + u[1] * 15)
+        lines.append((start, (c[0] + u[0] * 360, c[1] + u[1] * 360)))
+    for k, label in enumerate(("A", "B", "C")):
+        off = -80.0 + 80.0 * k
+        c = (o[0] + u[0] * off - n[0] * 170, o[1] + u[1] * off - n[1] * 170)
+        circles.append((c[0], c[1], D, label))
+        start = (c[0] + n[0] * 15, c[1] + n[1] * 15)
+        lines.append((start, (c[0] + n[0] * 340, c[1] + n[1] * 340)))
+    if with_straight:
+        circles += [(60.0 + 40 * k, 30.0, 12.0, f"9.{k + 1}") for k in range(3)]
+        circles += [(20.0, 80.0 + 40 * k, 12.0, f"9.{'ABC'[k]}") for k in range(2)]
+        lines += [((60.0 + 40 * k, 40.0), (60.0 + 40 * k, 200.0)) for k in range(3)]
+        lines += [((30.0, 80.0 + 40 * k), (200.0, 80.0 + 40 * k)) for k in range(2)]
+    return make_axis_sheet(path, circles, lines, rotation=rotation)
+
+
+def _oblique_items(block: dict[str, object]) -> dict[str, dict[str, object]]:
+    items = cast(list[dict[str, object]], block["items"])
+    return {str(i["label"]): i for i in items if i["orient"] == "oblique"}
+
+
+def test_rotated_grid_gives_oblique_axes(tmp_path: Path) -> None:
+    # Секция, повёрнутая на плане на 31° (лист 74 АР1 объекта 393): ряды и колонки кружков не
+    # выстраиваются, оси находятся по линиям через центры.
+    block = read_axes(_oblique_sheet(tmp_path / "s.pdf", 31.0), 0, P)
+    assert block["status"] == "found"
+    got = _oblique_items(block)
+    assert set(got) == {"1", "2", "3", "A", "B", "C"}
+    assert cast(float, got["1"]["angle_deg"]) == pytest.approx(31.0, abs=0.6)
+    assert cast(float, got["A"]["angle_deg"]) == pytest.approx(121.0, abs=0.6)
+    pos = [cast(float, got[k]["pos_pt"]) for k in ("1", "2", "3")]
+    assert pos[1] - pos[0] == pytest.approx(80.0, abs=0.2)
+    assert pos[2] - pos[1] == pytest.approx(80.0, abs=0.2)
+    # точка оси лежит на её линии: смещение точки вдоль нормали равно pos_pt
+    a = math.radians(cast(float, got["2"]["angle_deg"]))
+    x, y = cast(list[float], got["2"]["point_pt"])
+    assert -math.sin(a) * x + math.cos(a) * y == pytest.approx(pos[1], abs=0.05)
+    assert not any(i["orient"] != "oblique" for i in cast(list[dict[str, object]], block["items"]))
+
+
+def test_oblique_axes_on_rotated_page(tmp_path: Path) -> None:
+    block = read_axes(_oblique_sheet(tmp_path / "t.pdf", 31.0, rotation=90), 0, P)
+    got = _oblique_items(block)
+    assert set(got) == {"1", "2", "3", "A", "B", "C"}
+    # поворот страницы на 90° поворачивает и направление линий
+    assert cast(float, got["1"]["angle_deg"]) == pytest.approx(121.0, abs=0.6)
+
+
+def test_oblique_and_straight_axes_together(tmp_path: Path) -> None:
+    # На одном листе секция под углом и секция по сетке листа (сводный план).
+    block = read_axes(_oblique_sheet(tmp_path / "u.pdf", 45.0, with_straight=True), 0, P)
+    assert block["status"] == "found"
+    items = cast(list[dict[str, object]], block["items"])
+    straight = {(str(i["label"]), str(i["orient"])) for i in items if i["orient"] != "oblique"}
+    assert straight == {
+        ("9.1", "vertical"),
+        ("9.2", "vertical"),
+        ("9.3", "vertical"),
+        ("9.A", "horizontal"),
+        ("9.B", "horizontal"),
+    }
+    assert set(_oblique_items(block)) == {"1", "2", "3", "A", "B", "C"}
+
+
+def test_single_oblique_mark_is_not_a_family(tmp_path: Path) -> None:
+    # Одна марка с наклонной линией (выноска) семьёй осей не становится.
+    lines = [*_grid_lines(), ((620.0, 420.0), (780.0, 580.0))]
+    circles = [*_grid(), (610.0, 410.0, D, "7")]
+    block = read_axes(make_axis_sheet(tmp_path / "v.pdf", circles, lines), 0, P)
+    assert _oblique_items(block) == {}
+    assert len(_items(block)) == 6
