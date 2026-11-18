@@ -53,7 +53,11 @@ LABEL = re.compile(
     # секция впереди: «3.1», «4/5.1», «12-14.Г», «0Е», «Б/2»
     r"(?:(?:\d{1,2}(?:[/\-]\d{1,2})?[.\-])?(?:\d{1,3}|0?[А-ЯЁA-Z]{1,2})(?:/\d{1,2})?"
     # секция после оси: «А.2», «11/3.2», «А/3.1», «1/4.1» (листы 393 и 20-1-2022)
-    r"|(?:\d{1,3}|[А-ЯЁA-Z]{1,2})(?:/\d{1,2})?\.\d{1,2})"
+    r"|(?:\d{1,3}|[А-ЯЁA-Z]{1,2})(?:/\d{1,2})?\.\d{1,2}"
+    # корпус и буквенная ось: «1/Ж», «2/Е» (объект 346)
+    r"|\d{1,2}/[А-ЯЁA-Z]{1,2}"
+    # ось с одной строчной буквой: подземная часть «2п», «21п», «Цх», «Юп» (объект 346)
+    r"|(?:\d{1,3}|[А-ЯЁA-Z]{1,2})[а-яё])"
     # штрих или звёздочка у дополнительной оси: «1*», «А'», «9′»
     r"[*'′’]?"
 )
@@ -77,6 +81,7 @@ class Bubble:
 def is_axis_label(text: str) -> bool:
     """Марка оси: необязательный номер секции («3.», «4/5.», «12-14.»), затем номер или буква(ы)
     (у паркинга — с нулём впереди: «0Е»), доля через «/»; или секция после оси («А.2», «11/3.2»);
+    корпус и буква («1/Ж»); ось со строчной буквой («2п», «Цх»);
     в конце — штрих или звёздочка дополнительной оси («1*», «А'»)."""
     return LABEL.fullmatch(text) is not None
 
@@ -401,11 +406,17 @@ def _off_grid(angle: float) -> float:
 
 
 def _oblique(
-    bubbles: Sequence[Bubble], p: Params
+    bubbles: Sequence[Bubble], p: Params, plan_d: float | None
 ) -> tuple[list[dict[str, object]], list[str], int]:
-    """Оси под углом: семьи кружков по углу линии; записи осей, конфликты, число взятых кружков."""
+    """Оси под углом: семьи кружков по углу линии; записи осей, конфликты, число взятых кружков.
+
+    `plan_d` - диаметр кружков осей плана по сетке листа: семья с кружками крупнее или мельче в
+    `axis_odd_diameter_ratio` раз - схема расположения корпусов в углу листа (объект 346: 13,4 пт
+    при 22,7 пт у осей корпуса), а не оси этого плана.
+    """
     if not bubbles:
         return [], [], 0
+    ratio = p.num("axis_odd_diameter_ratio")
     family_tol = p.num("axis_oblique_family_tol_deg")
     need = p.count("axis_min_in_line")
     order = sorted(bubbles, key=lambda b: cast(float, b.angle))
@@ -420,6 +431,9 @@ def _oblique(
     used = 0
     for family in families:
         if len({b.label for b in family}) < need:
+            continue
+        family_d = sum(b.d for b in family) / len(family)
+        if plan_d and not plan_d / ratio <= family_d <= plan_d * ratio:
             continue
         # средний угол по длине семьи; все углы семьи далеко от 0 и 180 (см. `_off_grid`)
         angle = sum(cast(float, b.angle) for b in family) / len(family)
@@ -463,7 +477,6 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
         return _missing("На листе не найдены марки осей (кружки с номером или буквой)")
     min_off = p.num("axis_oblique_min_deg")
     slanted = [b for b in found if b.angle is not None and _off_grid(b.angle) >= min_off]
-    o_items, o_conflicts, o_used = _oblique(slanted, p)
     bubbles = [b for b in found if not (b.angle is not None and _off_grid(b.angle) >= min_off)]
     main: list[Aligned] = []
     best_d = 0.0
@@ -478,6 +491,7 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
         score = (proven if proven >= p.count("axis_line_min_proven") else 0, len(aligned))
         if aligned and score > best_score:
             main, best_d, best_score = aligned, sum(b.d for b in group) / len(group), score
+    o_items, o_conflicts, o_used = _oblique(slanted, p, best_d if main else None)
     if not main and not o_items:
         return _missing("Кружки с марками есть, но не выстроены в ряды или колонки: оси не найдены")
     by_lines = best_score[0] > 0

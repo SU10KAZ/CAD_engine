@@ -193,6 +193,14 @@ def test_rotated_page_uses_display_coordinates(tmp_path: Path) -> None:
         ("1*", True),  # дополнительная ось
         ("А'", True),
         ("9′", True),
+        ("1/Ж", True),  # корпус 1, ось Ж (объект 346)
+        ("2/Е", True),
+        ("2п", True),  # подземная часть (объект 346)
+        ("21п", True),
+        ("Цх", True),
+        ("Юп", True),
+        ("2пп", False),
+        ("1/Жк", False),
         ("1**", False),
         ("А.", False),
         ("00Е", False),
@@ -473,5 +481,21 @@ def test_single_oblique_mark_is_not_a_family(tmp_path: Path) -> None:
     lines = [*_grid_lines(), ((620.0, 420.0), (780.0, 580.0))]
     circles = [*_grid(), (610.0, 410.0, D, "7")]
     block = read_axes(make_axis_sheet(tmp_path / "v.pdf", circles, lines), 0, P)
+    assert _oblique_items(block) == {}
+    assert len(_items(block)) == 6
+
+
+def test_oblique_axes_of_a_small_site_scheme_are_not_plan_axes(tmp_path: Path) -> None:
+    # Объект 346: на каждом листе корпуса - схема расположения корпусов в углу, её кружки (13,4 пт)
+    # мельче осей корпуса (22,7 пт) и стоят под углом. Это не оси плана.
+    a = math.radians(12.0)
+    u, n = (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+    circles: list[Circle] = list(_grid())
+    lines = list(_grid_lines())
+    for k, label in enumerate(("5/1", "5/2", "5/3")):
+        c = (560.0 + n[0] * 30 * k, 420.0 + n[1] * 30 * k)
+        circles.append((c[0], c[1], 8.5, label))
+        lines.append(((c[0] + u[0] * 8, c[1] + u[1] * 8), (c[0] + u[0] * 120, c[1] + u[1] * 120)))
+    block = read_axes(make_axis_sheet(tmp_path / "w.pdf", circles, lines), 0, P)
     assert _oblique_items(block) == {}
     assert len(_items(block)) == 6
