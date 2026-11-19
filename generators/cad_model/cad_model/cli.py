@@ -108,8 +108,10 @@ def run(ifc: list[str], params: Path, out: Path) -> int:
         raise RefusalError(
             EXIT_NOT_BUILT, "package_invalid", f"самопроверка пакета: {first.code} @ {first.where}"
         )
+    buildings = report.stats.get("buildings")
     _log(
-        f"готово: этажей {counts['storeys']}, элементов {counts['elements']}, "
+        f"готово: {f'зданий {buildings}, ' if buildings else ''}"
+        f"этажей {counts['storeys']}, элементов {counts['elements']}, "
         f"треугольников {counts['triangles']}, частей {counts['parts']}"
     )
     return EXIT_OK
