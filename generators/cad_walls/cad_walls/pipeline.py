@@ -358,7 +358,7 @@ def build(args: Args) -> Built:
         _lintel_polygons(openings),
         zone_set.stairs,
     )
-    axes = read_axes(args.pdf, args.page, params)
+    axes = read_axes(args.pdf, args.page, params, args.view_zone)
     level_issues: list[Issue] = []
     levels = _levels(
         args, params, heights, axes, slab, cons, _lintel_polygons(openings), level_issues

@@ -165,15 +165,8 @@ def _split_rings(drawings: Sequence[dict[str, object]], p: Params) -> list[dict[
     cells: dict[tuple[int, int], list[int]] = {}
     for k, pt in enumerate(ends):
         cells.setdefault((math.floor(pt.x / SNAP_PT), math.floor(pt.y / SNAP_PT)), []).append(k)
-    parent = list(range(len(segs)))
-
-    def root(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    partners = [0] * len(ends)
+    # Соседи каждого конца: концы других отрезков в допуске `SNAP_PT`.
+    near: list[list[int]] = [[] for _ in ends]
     for k, pt in enumerate(ends):
         gx, gy = math.floor(pt.x / SNAP_PT), math.floor(pt.y / SNAP_PT)
         for dx in (-1, 0, 1):
@@ -183,12 +176,43 @@ def _split_rings(drawings: Sequence[dict[str, object]], p: Params) -> list[dict[
                         continue
                     q = ends[j]
                     if abs(q.x - pt.x) <= SNAP_PT and abs(q.y - pt.y) <= SNAP_PT:
-                        partners[k] += 1
-                        ri, rj = root(k // 2), root(j // 2)
-                        if ri != rj:
-                            parent[ri] = rj
+                        near[k].append(j)
+    # Выносы оси (одиночный отрезок штрихпунктира, начинающийся в вершине кружка) - висячие
+    # отрезки: у них конец без соседей. Их снимают, пока такие есть, - иначе вершина кружка,
+    # где они примыкают, получает трёх соседей и кружок не склеивается (листы 346: выносы
+    # 12-17 пт короче хорды-предела, листы корпусов 1 и 5).
+    alive = set(range(len(segs)))
+
+    def dangling(i: int) -> bool:
+        return any(not any(j // 2 in alive for j in near[e]) for e in (2 * i, 2 * i + 1))
+
+    queue = [i for i in range(len(segs)) if dangling(i)]
+    while queue:
+        i = queue.pop()
+        if i not in alive or not dangling(i):
+            continue
+        alive.discard(i)
+        queue.extend(j // 2 for e in (2 * i, 2 * i + 1) for j in near[e] if j // 2 in alive)
+    parent = list(range(len(segs)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    partners = [0] * len(ends)
+    for k in range(len(ends)):
+        if k // 2 not in alive:
+            continue
+        for j in near[k]:
+            if j // 2 in alive:
+                partners[k] += 1
+                ri, rj = root(k // 2), root(j // 2)
+                if ri != rj:
+                    parent[ri] = rj
     rings: dict[int, list[int]] = {}
-    for i in range(len(segs)):
+    for i in sorted(alive):
         rings.setdefault(root(i), []).append(i)
     out: list[dict[str, object]] = []
     for members in rings.values():
@@ -414,14 +438,81 @@ def _other_diameters(
     return out
 
 
-def _merge(aligned: Sequence[Aligned], tol: float) -> tuple[list[dict[str, object]], list[str]]:
-    """Одна запись на (марка, ориентация); дубли дальше `tol` — конфликт, марка выпадает."""
+def _nearest_cluster(
+    found: Sequence[Aligned], tol: float, zone: tuple[float, float] | None
+) -> tuple[list[Aligned], float] | None:
+    """Кружки одной марки в расхождении: те, что у вида плана, если они однозначно ближе всех, и
+    смещение до ближайшего из остальных положений.
+
+    На листе два плана с одной сеткой (корпус 3 объекта 346: «План выхода на кровлю» над «Планом
+    кровли») - одна марка подписана дважды, на каждом плане. Положения дальше `tol` друг от друга
+    образуют кластеры; `zone` - отрезок вида плана вдоль оси марки (x для вертикальных, y для
+    горизонтальных). Берётся кластер, ближайший к виду, при условии что остальные дальше от него
+    не меньше чем на `tol`.
+    """
+    if zone is None:
+        return None
+    order = sorted(found, key=lambda a: a.pos)
+    clusters: list[list[Aligned]] = []
+    for a in order:
+        if clusters and a.pos - clusters[-1][-1].pos <= tol:
+            clusters[-1].append(a)
+        else:
+            clusters.append([a])
+    lo, hi = zone
+
+    def mean(cluster: Sequence[Aligned]) -> float:
+        return sum(a.pos for a in cluster) / len(cluster)
+
+    def gap(cluster: Sequence[Aligned]) -> float:
+        return max(lo - mean(cluster), mean(cluster) - hi, 0.0)
+
+    ranked = sorted(clusters, key=gap)
+    if len(ranked) < 2 or gap(ranked[1]) - gap(ranked[0]) < tol:
+        return None
+    return ranked[0], mean(ranked[1]) - mean(ranked[0])
+
+
+def _merge(
+    aligned: Sequence[Aligned],
+    tol: float,
+    zone: tuple[float, float, float, float] | None = None,
+) -> tuple[list[dict[str, object]], list[str]]:
+    """Одна запись на (марка, ориентация); дубли дальше `tol` - конфликт, марка выпадает.
+
+    Исключение - лист с двумя планами одной сетки: `zone` (прямоугольник вида, пт) выбирает план,
+    но только целиком - все расходящиеся марки выбраны однозначно, а второй план у всех смещён на
+    один и тот же вектор (копия плана). Иначе (вид захватывает оба плана, марки выбираются
+    вразнобой) - конфликты, как без `zone`.
+    """
     keyed: dict[tuple[str, str], list[Aligned]] = {}
     for a in aligned:
         keyed.setdefault((a.bubble.label, a.orient), []).append(a)
+    picks: dict[tuple[str, str], tuple[list[Aligned], float]] = {}
+    split = [
+        key
+        for key, found in keyed.items()
+        if max(a.pos for a in found) - min(a.pos for a in found) > tol
+    ]
+    if zone is not None and split:
+        for key in split:
+            span = (zone[0], zone[2]) if key[1] == "vertical" else (zone[1], zone[3])
+            chosen = _nearest_cluster(keyed[key], tol, span)
+            if chosen is not None:
+                picks[key] = chosen
+        shifts: dict[str, list[float]] = {"vertical": [], "horizontal": []}
+        for (_label, orient), (_found, shift) in picks.items():
+            shifts[orient].append(shift)
+        agreed = len(picks) == len(split) and all(
+            max(v) - min(v) <= tol for v in shifts.values() if v
+        )
+        if not agreed:
+            picks = {}
     items: list[dict[str, object]] = []
     conflicts: set[str] = set()
     for (label, orient), found in keyed.items():
+        if (label, orient) in picks:
+            found = picks[(label, orient)][0]
         positions = [a.pos for a in found]
         if max(positions) - min(positions) > tol:
             conflicts.add(label)
@@ -555,9 +646,40 @@ def _oblique(
     return items, sorted(conflicts), used
 
 
-def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
+_CORPS_PREFIX = re.compile(r"^(\d+)/")
+
+
+def _scheme_bubbles(found: Sequence[Bubble], page: pymupdf.Page, p: Params) -> set[int]:
+    """Кружки схемы расположения корпусов в углу листа (`id` кружков).
+
+    Схема - группа кружков одного диаметра, марки которой принадлежат не меньше чем
+    `axis_scheme_min_prefixes` разным корпусам («N/X»), а габарит центров не больше доли
+    `axis_scheme_max_extent_ratio` меньшей стороны листа. План несёт оси одного-двух корпусов
+    и занимает лист. Оси плана, повёрнутые к листу, в ряды и колонки не идут, и без этого отбора
+    схема (37 кружков в квадрате 274 на 253 пт) выигрывала у них по числу выстроенных кружков:
+    стилобат ЖД4 объекта 346, листы 9, 10, 17, 18, 25, 26, 31.
+    """
+    need = p.count("axis_scheme_min_prefixes")
+    limit = p.num("axis_scheme_max_extent_ratio") * min(page.rect.width, page.rect.height)
+    out: set[int] = set()
+    for group in _by_diameter(found, p.num("axis_diameter_tol")):
+        prefixes = {m.group(1) for b in group if (m := _CORPS_PREFIX.match(b.label))}
+        xs = [b.cx for b in group]
+        ys = [b.cy for b in group]
+        if len(prefixes) >= need and max(max(xs) - min(xs), max(ys) - min(ys)) <= limit:
+            out.update(id(b) for b in group)
+    return out
+
+
+def read_axes_page(
+    page: pymupdf.Page,
+    p: Params,
+    zone: tuple[float, float, float, float] | None = None,
+) -> dict[str, object]:
     """Блок `axes` по открытой странице (см. `read_axes`)."""
     found = _to_display(page, _find_bubbles(page, p))
+    scheme = _scheme_bubbles(found, page, p)
+    found = [b for b in found if id(b) not in scheme]
     if not found:
         return _missing("На листе не найдены марки осей (кружки с номером или буквой)")
     min_off = p.num("axis_oblique_min_deg")
@@ -583,7 +705,7 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
     ratio = p.num("axis_odd_diameter_ratio")
     best = [*main, *_other_diameters(main, groups, by_lines, best_d, ratio)] if main else []
     tol = p.num("axis_align_tol_ratio") * best_d
-    items, conflicts = _merge(best, tol)
+    items, conflicts = _merge(best, tol, zone)
     if items:
         # Присоединяются только к осям основной группы, прошедшим слияние: конфликтные марки линию
         # не задают; уже взятые кружки и марки повторно не берутся
@@ -598,7 +720,7 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
         ]
         if extra:
             best = [*best, *extra]
-            items, conflicts = _merge(best, tol)
+            items, conflicts = _merge(best, tol, zone)
     rejected = len(found) - len(best) - o_used
     n_v = sum(1 for it in items if it["orient"] == "vertical")
     n_h = len(items) - n_v
@@ -633,7 +755,12 @@ def read_axes_page(page: pymupdf.Page, p: Params) -> dict[str, object]:
     }
 
 
-def read_axes(pdf: Path | None, page: int | None, p: Params) -> dict[str, object]:
+def read_axes(
+    pdf: Path | None,
+    page: int | None,
+    p: Params,
+    zone: tuple[float, float, float, float] | None = None,
+) -> dict[str, object]:
     """Блок `axes`; без PDF — статус `missing` с текстом, нечитаемый PDF — ошибка входа."""
     if pdf is None or page is None:
         return _missing("PDF плана не передан: оси не определены")
@@ -644,6 +771,6 @@ def read_axes(pdf: Path | None, page: int | None, p: Params) -> dict[str, object
     try:
         if not 0 <= page < doc.page_count:
             raise WallsError("bad_page", f"в PDF нет страницы с индексом {page}")
-        return read_axes_page(doc[page], p)
+        return read_axes_page(doc[page], p, zone)
     finally:
         doc.close()
