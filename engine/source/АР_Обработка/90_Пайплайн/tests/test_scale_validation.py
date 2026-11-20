@@ -1,16 +1,19 @@
 import sys
 import math
+import statistics
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pipeline
 import numpy as np
-from scale_validation import dimension_candidates,validate_candidates,analyze,native_spans,tolerate_outliers
+from scale_validation import (dimension_candidates,validate_candidates,analyze,native_spans,tolerate_outliers,
+    baseline_band_spans,length_weighted_median)
 from unittest.mock import patch
 
 
-def drawing(angle=0,mirror=1,factor=1,fragmented=False,text_shift=0,interval_counts=None,missing_ticks=(),labels=None):
+def drawing(angle=0,mirror=1,factor=1,fragmented=False,text_shift=0,interval_counts=None,missing_ticks=(),labels=None,
+        slash_kink=0,tick_drift=0,baseline=None):
     theta=math.radians(angle)
     rotation=np.array([[math.cos(theta),-math.sin(theta)],[math.sin(theta),math.cos(theta)]])
     transform=lambda q:(rotation@np.array([q[0]*mirror,q[1]])*factor+np.array([900,800])).tolist()
@@ -34,13 +37,28 @@ def drawing(angle=0,mirror=1,factor=1,fragmented=False,text_shift=0,interval_cou
             else:stroke(xy(-4.25,0),xy(positions[-1]+4.25,0),.24)
             for k,x in enumerate(positions):
                 if (axis,chain,k)in missing_ticks:continue
-                stroke(xy(x,0),xy(x-2.1,2.1),.51)
-                stroke(xy(x,0),xy(x+2.1,-2.1),.51)
+                # slash_kink bends the second half of every slash (quantised coordinates); tick_drift moves the slash
+                # centre off the dimension line (a line that is not parallel to a page axis).
+                phi=math.radians(slash_kink)
+                stroke(xy(x,tick_drift),xy(x-2.1,2.1+tick_drift),.51)
+                stroke(xy(x,tick_drift),xy(x+2.1*math.cos(phi)+2.1*math.sin(phi),tick_drift+2.1*math.sin(phi)-2.1*math.cos(phi)),.51)
                 stroke(xy(x,-4.25),xy(x,4.25),.24)
             for lo,hi,value in zip(positions,positions[1:],texts):
                 center=(lo+hi)/2
-                quad=[transform(xy(center+x,y+text_shift))for x,y in ((-5,-7),(5,-7),(5,-3),(-5,-3))]
                 direction=np.array(transform(xy(1,0)))-transform(xy(0,0))
+                theta=math.atan2(-direction[1],direction[0])
+                if baseline:
+                    # Label above the line along the reading-up direction; the native quad is on the wrong side of the
+                    # baseline ('mirrored'), reaches under it by a descender ('descender'), or the baseline is on the line.
+                    up=np.array([-math.sin(theta),-math.cos(theta)]);reading=np.array([math.cos(theta),-math.sin(theta)])
+                    point=np.array(transform(xy(center,0)))
+                    above,low,high={'mirrored':(1.5,-4.2,.3),'descender':(1.67,-2.7,4.2),'on_line':(0,-1.2,4.2)}[baseline]
+                    quad=[(point+reading*a+up*(above+b)).tolist()for a,b in ((-5,low),(5,low),(5,high),(-5,high))]
+                    spans.append({'text':str(value),'size':6*factor,'quad':quad,'angle':math.degrees(theta),
+                        'bbox':[min(q[0]for q in quad),min(q[1]for q in quad),max(q[0]for q in quad),max(q[1]for q in quad)],
+                        'origin':(point+up*above).tolist(),'ascender':.7})
+                    continue
+                quad=[transform(xy(center+x,y+text_shift))for x,y in ((-5,-7),(5,-7),(5,-3),(-5,-3))]
                 spans.append({'text':str(value),'size':6*factor,'quad':quad,
                     'bbox':[min(q[0]for q in quad),min(q[1]for q in quad),max(q[0]for q in quad),max(q[1]for q in quad)],
                     'angle':math.degrees(math.atan2(-direction[1],direction[0]))})
@@ -255,6 +273,221 @@ class ScaleValidationTests(unittest.TestCase):
         self.assertIsNone(tolerate_outliers(wrong_print))
         one_axis=validate_candidates([q for q in controls if round(q['axis_angle_deg'])%180==round(controls[0]['axis_angle_deg'])%180])
         self.assertIsNone(tolerate_outliers(one_axis))
+
+
+class RelaxedDetectionTests(unittest.TestCase):
+    """Last-resort attempts (object 346, tech/roof sheets): quantised ticks and baseline-derived label boxes."""
+
+    @staticmethod
+    def _analyze(segments,spans,printed=()):
+        with patch('scale_validation.pdf_segments',return_value=segments):return analyze(None,None,None,spans,printed)
+
+    def test_bent_slash_halves_do_not_pair_by_default_but_the_last_resort_pairs_them(self):
+        segments,spans,expected=drawing(slash_kink=3.2)
+        self.assertEqual(dimension_candidates(segments,spans)[0],[])
+        result=self._analyze(segments,spans)
+        self.assertEqual(result['status'],'dimension_checks_passed')
+        self.assertEqual(result['association_variant'],'quantised_tick_geometry')
+        record=result['relaxed_detection']
+        self.assertEqual((record['search_area'],record['text_box']),('scale_crop','native_quad'))
+        self.assertEqual(record['slash_pairing_cosine'],-.99)
+        self.assertEqual(record['default_slash_pairing_cosine'],-.999)
+        self.assertEqual(record['default_attempt']['status'],'unknown')
+        # Controls are still real tick intervals and the fit is the sheet scale.
+        self.assertAlmostEqual(result['mm_per_pdf_point_fitted'],expected,places=3)
+        self.assertTrue(all(q['measured_between']=='source_dimension_ticks'for q in result['controls']))
+
+    def test_slash_halves_far_from_collinear_are_not_a_tick_even_in_the_last_resort(self):
+        segments,spans,_=drawing(slash_kink=20)
+        result=self._analyze(segments,spans)
+        self.assertEqual(result['status'],'unknown')
+        self.assertEqual(len(result['relaxed_detection_attempts']),2)
+
+    def test_slash_centre_off_the_dimension_line_is_found_only_by_the_last_resort(self):
+        segments,spans,expected=drawing(tick_drift=.08)
+        self.assertEqual(dimension_candidates(segments,spans)[0],[])
+        self.assertEqual(len(dimension_candidates(segments,spans,tick_offset=.15)[0]),16)
+        result=self._analyze(segments,spans)
+        self.assertEqual(result['status'],'dimension_checks_passed')
+        self.assertEqual(result['relaxed_detection']['tick_centre_offset_pt'],.15)
+        self.assertAlmostEqual(result['mm_per_pdf_point_fitted'],expected,places=3)
+        far,far_spans,_=drawing(tick_drift=.4)
+        self.assertEqual(self._analyze(far,far_spans)['status'],'unknown')
+
+    def test_native_quad_on_the_wrong_side_of_the_baseline_is_rebuilt_from_the_origin(self):
+        for angle,mirror in ((0,1),(90,1),(37,1),(173,1)):
+            segments,spans,expected=drawing(angle,mirror,baseline='mirrored')
+            self.assertEqual(dimension_candidates(segments,spans)[0],[],angle)
+            result=self._analyze(segments,spans)
+            self.assertEqual(result['status'],'dimension_checks_passed',angle)
+            self.assertEqual(result['association_variant'],'quantised_tick_geometry_with_baseline_text_box')
+            self.assertEqual(result['relaxed_detection']['text_box'],'baseline_origin_digit_band')
+            self.assertEqual(len(result['relaxed_detection']['earlier_relaxed_attempts']),1)
+            self.assertAlmostEqual(result['mm_per_pdf_point_fitted'],expected,places=3)
+            # Reported label boxes stay the native ones; the rebuilt band is kept beside them.
+            row=result['controls'][0]
+            self.assertEqual(row['label_bbox'],spans[row['span_index']]['bbox'])
+            self.assertNotEqual(row['label_band_bbox'],row['label_bbox'])
+
+    def test_descender_band_under_digits_does_not_block_a_clear_line(self):
+        segments,spans,expected=drawing(baseline='descender')
+        self.assertEqual(dimension_candidates(segments,spans)[0],[])
+        result=self._analyze(segments,spans)
+        self.assertEqual(result['status'],'dimension_checks_passed')
+        self.assertEqual(result['association_variant'],'quantised_tick_geometry_with_baseline_text_box')
+
+    def test_line_through_the_digit_band_is_rejected_in_the_last_resort_too(self):
+        segments,spans,_=drawing(baseline='on_line')
+        result=self._analyze(segments,spans)
+        self.assertEqual(result['status'],'unknown')
+        self.assertNotIn('relaxed_detection',result)
+        self.assertEqual(dimension_candidates(segments,baseline_band_spans(spans),slash_cosine=-.99,tick_offset=.15)[0],[])
+
+    def test_baseline_band_geometry_and_rows_without_a_baseline(self):
+        row={'text':'1234','size':10,'angle':90.0,'origin':[100.0,200.0],'ascender':.8,
+            'quad':[[90,190],[91,170],[110,190],[111,170]],'bbox':[90,170,111,190]}
+        plain={'text':'5678','size':10,'angle':0.0,'quad':[[0,0],[1,0],[1,1],[0,1]],'bbox':[0,0,1,1]}
+        rebuilt,untouched=baseline_band_spans([row,plain])
+        self.assertIs(untouched,plain)
+        # Reading upwards: up is -x. The band runs from .5 pt under the baseline to the ascent over the quad's extent.
+        x0,y0,x1,y1=rebuilt['bbox']
+        self.assertAlmostEqual(x0,100-8);self.assertAlmostEqual(x1,100+.5)
+        self.assertAlmostEqual(y0,170);self.assertAlmostEqual(y1,190)
+        self.assertEqual(rebuilt['native_bbox'],[90,170,111,190])
+
+    def test_native_spans_keep_baseline_origin_and_ascent(self):
+        fitz=pipeline.fitz
+        span={'text':'4200','bbox':(24,40,38,46),'origin':(24,45),'size':6,'ascender':.7}
+        blocks=[{'lines':[{'dir':(1,0),'bbox':span['bbox'],'spans':[span]}]}]
+        page=SimpleNamespace(get_text=lambda kind:{'blocks':blocks},rotation_matrix=fitz.Matrix(90))
+        with patch.object(fitz,'recover_quad',side_effect=lambda direction,s:fitz.Rect(s['bbox']).quad):
+            row=native_spans(page,fitz.Rect(-100,-100,100,100))[0]
+        expected=fitz.Point(24,45)*page.rotation_matrix
+        self.assertAlmostEqual(row['origin'][0],expected.x);self.assertAlmostEqual(row['origin'][1],expected.y)
+        self.assertEqual(row['ascender'],.7)
+
+    def test_last_resort_is_not_entered_when_an_earlier_path_confirms_the_scale(self):
+        guard=patch('scale_validation._relaxed_detection',side_effect=AssertionError('relaxed attempt entered'))
+        segments,spans,_=drawing()
+        with guard:self.assertEqual(self._analyze(segments,spans)['status'],'dimension_checks_passed')
+        padded,padded_spans,_=drawing(text_shift=3.1)
+        with guard:self.assertEqual(self._analyze(padded,padded_spans)['status'],'dimension_checks_passed')
+        # A sheet confirmed by the outlier tolerance is not sent through the relaxed attempts either.
+        gap,gap_spans,_=drawing(missing_ticks={(0,2,1)})
+        with guard:
+            result=self._analyze(gap,gap_spans)
+        self.assertEqual(result['outlier_tolerance']['rule'],'explained_outliers_only')
+        self.assertNotIn('relaxed_detection',result)
+
+    def test_single_axis_evidence_stays_on_review_even_with_a_printed_scale(self):
+        segments,spans,_=drawing(slash_kink=3.2,interval_counts=((6,6,6,6),()))
+        result=self._analyze(segments,spans,printed=(100,))
+        self.assertNotEqual(result['status'],'dimension_checks_passed')
+        self.assertNotIn('relaxed_detection',result)
+        self.assertTrue(all(not a['independent_axes']for a in result['relaxed_detection_attempts']))
+
+    def test_last_resort_cannot_confirm_a_scale_that_contradicts_the_printed_one(self):
+        segments,spans,_=drawing(slash_kink=3.2)
+        result=self._analyze(segments,spans,printed=(200,))
+        self.assertNotEqual(result['status'],'dimension_checks_passed')
+        self.assertNotIn('relaxed_detection',result)
+        self.assertEqual([a['status']for a in result['relaxed_detection_attempts']],['needs_review','needs_review'])
+
+    def test_last_resort_keeps_anchored_conflicts_blocking(self):
+        segments,spans,_=drawing(slash_kink=3.2,labels={(0,1,0):4400})
+        result=self._analyze(segments,spans)
+        self.assertNotEqual(result['status'],'dimension_checks_passed')
+        self.assertNotIn('relaxed_detection',result)
+        self.assertTrue(any(a['anchored_conflicts']for a in result['relaxed_detection_attempts']))
+
+    @staticmethod
+    def _sheet(view_crop,*,view=((),()),other_scale_view=False):
+        """A sheet whose chains lie outside the view crop. Returns (page, crop, area -> segments, spans of the sheet)."""
+        fitz=pipeline.fitz
+        segments,spans,expected=drawing()
+        page=SimpleNamespace(rect=fitz.Rect(0,0,3000,3000))
+        view_segments=view_spans=[]
+        if other_scale_view:
+            # The view itself is dimensioned at another scale (half): one control inside its crop (label 2000 on 1000).
+            small,small_spans,_=drawing(interval_counts=((1,),()),labels={(0,0,0):2000})
+            def moved(row,dy=1500):
+                if 'a'in row:return {**row,'a':[row['a'][0],row['a'][1]+dy],'b':[row['b'][0],row['b'][1]+dy]}
+                quad=[[x,y+dy]for x,y in row['quad']]
+                return {**row,'quad':quad,'bbox':[min(q[0]for q in quad),min(q[1]for q in quad),max(q[0]for q in quad),max(q[1]for q in quad)]}
+            view_segments=[moved(q)for q in small];view_spans=[moved(q)for q in small_spans]
+        crop=fitz.Rect(*view_crop)
+        def area_segments(_page,_drawings,area):
+            return segments+view_segments if tuple(area)==tuple(page.rect)else(view_segments if other_scale_view else[])
+        return page,crop,area_segments,spans+view_spans,view_spans,expected
+
+    def test_chains_outside_the_view_crop_are_found_on_the_full_sheet_and_recorded(self):
+        # Object 346: the plan crop of a roof sheet is narrower than the area of its dimension chains.
+        page,crop,area_segments,sheet_spans,_,expected=self._sheet((500,500,2500,2500))
+        with patch('scale_validation.pdf_segments',side_effect=area_segments),\
+                patch('scale_validation.native_spans',return_value=sheet_spans):
+            result=analyze(page,None,crop,[],full_sheet=True)
+            covered=analyze(page,None,page.rect,[],full_sheet=True)
+            panel=analyze(page,None,crop,[])
+        self.assertEqual(result['status'],'dimension_checks_passed')
+        record=result['relaxed_detection']
+        self.assertEqual(record['search_area'],'full_sheet')
+        self.assertEqual(record['search_area_pdf_display_pt'],[0,0,3000,3000])
+        self.assertEqual(record['view_crop_pdf_display_pt'],[500,500,2500,2500])
+        self.assertGreaterEqual(record['controls_inside_view_crop'],3)
+        self.assertEqual([(a['search_area'],a['status'])for a in record['earlier_relaxed_attempts']],
+            [('scale_crop','unknown'),('scale_crop','unknown')])
+        self.assertAlmostEqual(result['mm_per_pdf_point_fitted'],expected,places=3)
+        # A crop that already covers the sheet gets no second area; an explicit panel crop is never widened.
+        self.assertEqual(covered['status'],'unknown')
+        self.assertEqual({a['search_area']for a in covered['relaxed_detection_attempts']},{'scale_crop'})
+        self.assertEqual(panel['status'],'unknown')
+        self.assertEqual({a['search_area']for a in panel['relaxed_detection_attempts']},{'scale_crop'})
+
+    def test_view_without_controls_of_its_own_is_not_confirmed_by_chains_elsewhere_on_the_sheet(self):
+        page,crop,area_segments,sheet_spans,_,_=self._sheet((0,0,300,300))
+        with patch('scale_validation.pdf_segments',side_effect=area_segments),\
+                patch('scale_validation.native_spans',return_value=sheet_spans):
+            result=analyze(page,None,crop,[],full_sheet=True)
+        self.assertNotEqual(result['status'],'dimension_checks_passed')
+        self.assertNotIn('relaxed_detection',result)
+        sheet=[a for a in result['relaxed_detection_attempts']if a['search_area']=='full_sheet']
+        self.assertEqual({a['status']for a in sheet},{'rejected_too_few_controls_inside_the_view_crop'})
+        self.assertTrue(all(a['view_controls']==0 for a in sheet))
+
+    def test_plan_at_another_scale_is_not_confirmed_by_the_other_plan_of_the_sheet(self):
+        # The view (small crop, one dimension at half scale) must not take the scale of the plan beside it: the lone
+        # disagreeing control would be tolerated as a gross outlier, so only the own-controls requirement blocks it.
+        page,crop,area_segments,sheet_spans,view_spans,_=self._sheet((900,2300,1200,2500),other_scale_view=True)
+        def run():
+            with patch('scale_validation.pdf_segments',side_effect=area_segments),\
+                    patch('scale_validation.native_spans',return_value=sheet_spans):
+                return analyze(page,None,crop,view_spans,full_sheet=True)
+        blocked=run()
+        self.assertNotEqual(blocked['status'],'dimension_checks_passed')
+        self.assertNotIn('relaxed_detection',blocked)
+        self.assertIn('rejected_too_few_controls_inside_the_view_crop',[a['status']for a in blocked['relaxed_detection_attempts']])
+        with patch('scale_validation.FULL_SHEET_MIN_VIEW_CONTROLS',0):
+            unguarded=run()
+        self.assertEqual(unguarded['status'],'dimension_checks_passed')
+        self.assertEqual(unguarded['outlier_tolerance']['rule'],'single_gross_outlier')
+
+    def test_length_weighted_median_follows_long_intervals(self):
+        rows=[{'scale_mm_per_pt':35.0,'length_pt':30},{'scale_mm_per_pt':35.4,'length_pt':30},{'scale_mm_per_pt':35.3,'length_pt':30},
+            {'scale_mm_per_pt':35.2778,'length_pt':1500}]
+        self.assertAlmostEqual(statistics.median(q['scale_mm_per_pt']for q in rows),35.2889)
+        self.assertEqual(length_weighted_median(rows),35.2778)
+
+    def test_length_weighted_fit_keeps_whole_chain_holdout_and_tolerances(self):
+        segments,spans,expected=drawing()
+        controls,_=dimension_candidates(segments,spans)
+        for row in controls:
+            if row['label_mm']<1500:row['scale_mm_per_pt']*=1.004;row['length_pt']/=1.004
+        plain=validate_candidates(controls)
+        weighted=validate_candidates(controls,fit_estimator='length_weighted_median')
+        self.assertEqual(weighted['status'],'dimension_checks_passed')
+        self.assertLessEqual(abs(weighted['mm_per_pdf_point_fitted']/expected-1),abs(plain['mm_per_pdf_point_fitted']/expected-1))
+        self.assertTrue(weighted['fit_and_holdout_chains_disjoint'])
+        self.assertEqual(weighted['holdout_partition'],plain['holdout_partition'])
 
 
 if __name__=='__main__':unittest.main()

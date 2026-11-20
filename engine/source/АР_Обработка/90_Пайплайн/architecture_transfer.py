@@ -565,7 +565,7 @@ def run_view(page,drawings,record,region,view,run,root):
                 report=sv.analyze_approved_exclusion(page,drawings,scale_crop,scale_spans,record['scale_labels'],
                     scale_hint,exception,approval['receipt_sha256'])
             else:
-                report=sv.analyze(page,drawings,scale_crop,scale_spans,record['scale_labels'],scale_hint)
+                report=sv.analyze(page,drawings,scale_crop,scale_spans,record['scale_labels'],scale_hint,full_sheet='scale_crop' not in region)
             report['source_context_crop_pdf_display_pt']=list(scale_crop)
             report.update(source_sha256=run['source_sha256'],pdf_page=record['pdf_page'],view=view,
                           scale_rules_sha256=p.digest(CODE/'scale_validation.py'),

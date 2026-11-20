@@ -39,6 +39,10 @@ def native_spans(page,crop):
                 row={'text':span['text'],'bbox':list(rect),'size':span['size'],
                     'angle':math.degrees(math.atan2(-direction.y,direction.x)),
                     'quad':[list(q*page.rotation_matrix)for q in quad]}
+                # Baseline origin and font ascent: the glyph box of a digit label can be rebuilt from them
+                # (baseline_band_spans) when the native quad lies on the wrong side of the baseline.
+                if span.get('origin')is not None:row['origin']=list(p.fitz.Point(*span['origin'])*page.rotation_matrix)
+                if span.get('ascender'):row['ascender']=span['ascender']
                 for line_index,tag,text in apartment_labels.get(span['text'].strip(),()):
                     # The source may print both a full tag and an overlaid
                     # numeric span. Keep equal dimensions elsewhere eligible.
@@ -84,7 +88,23 @@ def _source_line_tick_pairs(ticks, segment_indices, segments, axis, font, tolera
             result[key]=(first,last,[segment['source_path'],segment['item']])
     return result
 
-def dimension_candidates(segments,spans,*,text_edge_fraction=0,include_source_totals=False,text_above_only=False):
+# The two halves of a dimension slash must be collinear. PDF coordinates of some sources are quantised (about 0.12 pt)
+# while a half is about 3 pt long, so the halves of one slash can be off by a few degrees (object 346: 3 degrees).
+# SLASH_COSINE is the default (2.6 degrees); BENT_SLASH_COSINE is the relaxed value of the last-resort attempt
+# (8 degrees), used only after every other path failed.
+SLASH_COSINE=-.999
+BENT_SLASH_COSINE=-.99
+# A slash centre must lie on its dimension line within the tolerance below. On a dimension line that is not parallel to
+# a page axis the quantised slash centre can miss the line by up to the grid step of the source (0.12 pt on object 346,
+# a grid rotated by 7 degrees); the last-resort attempt allows 0.15 pt.
+QUANTISED_TICK_OFFSET=.15
+# The native glyph box can lie on the wrong side of the baseline or reach below it for digits that have no descender.
+# A digit label occupies [baseline - BASELINE_BAND_BELOW_EM, baseline + font ascent] in the reading-up direction.
+BASELINE_BAND_BELOW_EM=.05
+
+
+def dimension_candidates(segments,spans,*,text_edge_fraction=0,include_source_totals=False,text_above_only=False,
+        slash_cosine=SLASH_COSINE,tick_offset=None):
     numeric=[];rejected=[];font_sizes=[]
     for index,row in enumerate(spans):
         label=re.sub(r'[\s\u00a0\u202f]','',row['text'])
@@ -114,7 +134,7 @@ def dimension_candidates(segments,spans,*,text_edge_fraction=0,include_source_to
             endpoints[tuple(round(float(q)/tolerance)for q in point)].append((i,point,(other-point)/lines[i].length))
     markers=[]
     for rows in endpoints.values():
-        pairs=[(a,b)for a in rows for b in rows if a[0]<b[0] and float(a[2]@b[2])<-.999]
+        pairs=[(a,b)for a in rows for b in rows if a[0]<b[0] and float(a[2]@b[2])<slash_cosine]
         if not pairs:continue
         a,b=pairs[0];markers.append({'point':a[1],'direction':a[2],
             'width':min(segments[a[0]]['width'],segments[b[0]]['width']),
@@ -127,6 +147,7 @@ def dimension_candidates(segments,spans,*,text_edge_fraction=0,include_source_to
         markers.append({'point':(a+b)/2,'direction':u,'width':row['width'],
             'source_parts':[[row['source_path'],row['item']]]})
     marker_tree=STRtree([Point(q['point'])for q in markers])
+    tick_tolerance=max(tolerance,tick_offset or 0)
     chains={}
     for sid,segment in enumerate(segments):
         if segment['width']<=0 or segment['width']>thin*1.4 or segment.get('dashes')not in (None,'[] 0','[ ] 0'):continue
@@ -139,13 +160,13 @@ def dimension_candidates(segments,spans,*,text_edge_fraction=0,include_source_to
         key=(round(angle,5),round(offset/tolerance))
         if key not in chains:chains[key]={'u':u,'n':n,'offset':offset,'segments':[],'ticks':{}}
         chain=chains[key];chain['segments'].append(sid)
-        for ti in marker_tree.query(lines[sid].buffer(tolerance)):
+        for ti in marker_tree.query(lines[sid].buffer(tick_tolerance)):
             tick=markers[int(ti)];v=tick['direction']
             if tick['width']<segment['width']*1.5:continue
             # Architectural slashes, not perpendicular extension lines.
             if not .5<=abs(float(v@u))<=.87:continue
             crossing=tick['point']
-            if abs(float(crossing@n)-offset)>tolerance:continue
+            if abs(float(crossing@n)-offset)>tick_tolerance:continue
             along=float((crossing-a)@(delta/length))
             if not -tolerance<=along<=length+tolerance:continue
             extensions=[]
@@ -264,7 +285,17 @@ def balanced_chain_holdout(rows,groups):
     return set(min(accepted)[1])if accepted else None
 
 
-def validate_candidates(candidates,printed_scales=(),existing_scale=None):
+def length_weighted_median(rows):
+    """Median of the controls' scales, each weighted by its tick-interval length: a source with quantised coordinates
+    measures a long interval to a much smaller relative error than a short one."""
+    ordered=sorted(rows,key=lambda q:q['scale_mm_per_pt'])
+    half=sum(q['length_pt']for q in ordered)/2;run=0
+    for q in ordered:
+        run+=q['length_pt']
+        if run>=half:return q['scale_mm_per_pt']
+
+
+def validate_candidates(candidates,printed_scales=(),existing_scale=None,*,fit_estimator='median'):
     if not candidates:return {'status':'unknown','controls':[],'release_allowed':False}
     # Consensus rejects geometric associations only with an explicit conflict
     # record. An anchored conflict keeps the global result open for review.
@@ -297,7 +328,8 @@ def validate_candidates(candidates,printed_scales=(),existing_scale=None):
             heldout=balanced;partition='whole_source_chains_balanced_by_label_counts_only'
             fit=[q for q in chosen if q['chain_id']not in heldout]
             controls=[q for q in chosen if q['chain_id']in heldout]
-    scale=statistics.median(q['scale_mm_per_pt']for q in fit)if fit else None
+    if fit_estimator=='length_weighted_median':scale=length_weighted_median(fit)if fit else None
+    else:scale=statistics.median(q['scale_mm_per_pt']for q in fit)if fit else None
     for row in chosen:
         row['role']='held_out'if row['chain_id']in heldout else'fit'
         row['fitted_measured_mm']=row['length_pt']*scale if scale else None
@@ -365,16 +397,113 @@ def _text_above_associated_line(candidate,span):
     return dx*math.sin(angle)+dy*math.cos(angle)<0
 
 
-def analyze(page,drawings,crop,spans,printed_scales=(),existing_scale=None):
+def _attempt(segments,spans,fraction,printed_scales,existing_scale,*,text_above_only=False,slash_cosine=SLASH_COSINE,
+        tick_offset=None,fit_estimator='median'):
+    candidates,rejected=dimension_candidates(segments,spans,text_edge_fraction=fraction,text_above_only=text_above_only,
+        slash_cosine=slash_cosine,tick_offset=tick_offset)
+    result=validate_candidates(candidates,printed_scales,existing_scale,fit_estimator=fit_estimator)
+    result['unassociated_numeric_labels']=rejected
+    result['text_edge_tolerance_fraction']=fraction
+    if any(q['reason']=='multiple_numeric_labels_for_one_tick_interval'for q in rejected):
+        result['status']='needs_review';result['existing_cad_scale_validated']=False
+    return result
+
+
+def baseline_band_spans(spans):
+    """The same rows with the glyph box rebuilt from the baseline origin, for rows that carry one.
+
+    The native quad of a digit label can sit on the wrong side of the baseline (rotated text of object 346: the quad
+    covers the dimension line, the digits are clear of it) or reach below it by a descender digits do not have. A digit
+    label is the band from just under the baseline up to the font ascent, along the reading-up direction, over the
+    reading-direction extent of the native quad. Rows without origin or ascent are returned unchanged.
+    """
+    rebuilt=[]
+    for row in spans:
+        origin,ascent,quad=row.get('origin'),row.get('ascender'),row.get('quad')
+        if origin is None or not ascent or ascent<=0 or not quad:
+            rebuilt.append(row);continue
+        theta=math.radians(row['angle']);size=row.get('size',6)
+        reading=np.array([math.cos(theta),-math.sin(theta)]);up=np.array([-math.sin(theta),-math.cos(theta)])
+        along=np.array(quad,dtype=float)@reading
+        base=float(np.array(origin,dtype=float)@up)
+        corners=np.array([reading*a+up*(base+b)for a,b in((along.min(),-BASELINE_BAND_BELOW_EM*size),
+            (along.max(),-BASELINE_BAND_BELOW_EM*size),(along.max(),ascent*size),(along.min(),ascent*size))])
+        rebuilt.append({**row,'quad':corners.tolist(),'bbox':[float(corners[:,0].min()),float(corners[:,1].min()),
+            float(corners[:,0].max()),float(corners[:,1].max())],'native_quad':quad,'native_bbox':row['bbox']})
+    return rebuilt
+
+
+# Last-resort detection (object 346, tech/roof sheets): attempts that relax how ticks and label boxes are read, never
+# how the scale is accepted. Each attempt feeds the same validation (whole-chain holdout, controls on two orthogonal
+# axes, every control inside its tolerance, printed scale, anchored conflicts) and the outlier tolerance. They run
+# only after every attempt above failed, so a sheet confirmed without them is unchanged. A confirmation records which
+# relaxation it needed (association_variant, relaxed_detection).
+RELAXED_RULES_REVISION='2026.11.20'
+# The full-sheet area looks past the view crop, because the dimension chains of a plan can lie outside the structural
+# region. A view is not confirmed by chains that belong to another plan of the sheet: at least this many agreeing
+# controls must lie inside the view crop (both tick ends), and an explicit panel crop (several plans on one sheet)
+# is never widened (analyze(..., full_sheet=False)).
+FULL_SHEET_MIN_VIEW_CONTROLS=3
+RELAXED_STAGES=(('quantised_tick_geometry',False),('quantised_tick_geometry_with_baseline_text_box',True))
+_SUMMARY_KEYS=('status','geometry_checks_passed','mm_per_pdf_point_fitted','fit_controls','heldout_controls','fit_chains',
+    'heldout_chains','independent_axes')
+
+
+def _inside(box,endpoints):
+    return all(box[0]<=x<=box[2]and box[1]<=y<=box[3]for x,y in endpoints)
+
+
+def _restore_native_boxes(result,spans):
+    for key in('controls','anchored_conflicts','unassociated_numeric_labels'):
+        for row in result.get(key,[]):
+            index=row.get('span_index')
+            if index is not None and 'native_bbox'in spans[index]and row.get('label_bbox')is not None:
+                row['label_band_bbox']=row['label_bbox'];row['label_bbox']=spans[index]['native_bbox']
+
+
+def _relaxed_detection(page,drawings,crop,segments,spans,printed_scales,existing_scale,default,full_sheet=False):
+    areas=[('scale_crop',crop,segments,spans)]
+    if full_sheet and page is not None and crop is not None and not p.fitz.Rect(crop).contains(page.rect):
+        areas.append(('full_sheet',page.rect,None,None))
+    attempts=[]
+    for area,box,area_segments,area_spans in areas:
+        if area_segments is None:
+            area_segments=pdf_segments(page,drawings,box);area_spans=native_spans(page,box)
+        for stage,baseline in RELAXED_STAGES:
+            used=baseline_band_spans(area_spans)if baseline else area_spans
+            result=_attempt(area_segments,used,0,printed_scales,existing_scale,slash_cosine=BENT_SLASH_COSINE,
+                tick_offset=QUANTISED_TICK_OFFSET,fit_estimator='length_weighted_median')
+            if result['status']!='dimension_checks_passed':result=tolerate_outliers(result)or result
+            attempts.append({'attempt':stage,'search_area':area,**{k:result.get(k)for k in _SUMMARY_KEYS},
+                'anchored_conflicts':len(result.get('anchored_conflicts',[]))})
+            view_controls=None
+            if result['status']=='dimension_checks_passed' and area=='full_sheet':
+                view_controls=sum(_inside(crop,q['endpoints_pt'])for q in result['controls'])
+                attempts[-1]['view_controls']=view_controls
+                if view_controls<FULL_SHEET_MIN_VIEW_CONTROLS:
+                    attempts[-1]['status']='rejected_too_few_controls_inside_the_view_crop'
+                    continue
+            if result['status']=='dimension_checks_passed':
+                _restore_native_boxes(result,used)
+                result.update(association_variant=stage,relaxed_detection={'rules_revision':RELAXED_RULES_REVISION,
+                    'search_area':area,'search_area_pdf_display_pt':list(box)if box is not None else None,
+                    'slash_pairing_cosine':BENT_SLASH_COSINE,'default_slash_pairing_cosine':SLASH_COSINE,
+                    'tick_centre_offset_pt':QUANTISED_TICK_OFFSET,'fit_estimator':'length_weighted_median',
+                    'text_box':'baseline_origin_digit_band'if baseline else'native_quad',
+                    'baseline_band_below_em':BASELINE_BAND_BELOW_EM if baseline else None,
+                    'view_crop_pdf_display_pt':list(crop)if crop is not None else None,
+                    'controls_inside_view_crop':view_controls,'controls_outside_view_crop':
+                        len(result['controls'])-view_controls if view_controls is not None else None,
+                    'default_attempt':{k:default.get(k)for k in _SUMMARY_KEYS},'earlier_relaxed_attempts':attempts[:-1]})
+                return result
+    default['relaxed_detection_attempts']=attempts
+    return None
+
+
+def analyze(page,drawings,crop,spans,printed_scales=(),existing_scale=None,*,full_sheet=False):
     segments=pdf_segments(page,drawings,crop)
     def attempt(fraction,*,text_above_only=False):
-        candidates,rejected=dimension_candidates(segments,spans,text_edge_fraction=fraction,text_above_only=text_above_only)
-        result=validate_candidates(candidates,printed_scales,existing_scale)
-        result['unassociated_numeric_labels']=rejected
-        result['text_edge_tolerance_fraction']=fraction
-        if any(q['reason']=='multiple_numeric_labels_for_one_tick_interval'for q in rejected):
-            result['status']='needs_review';result['existing_cad_scale_validated']=False
-        return result
+        return _attempt(segments,spans,fraction,printed_scales,existing_scale,text_above_only=text_above_only)
     strict=attempt(0)
     if strict['status']=='dimension_checks_passed':return strict
     padded=attempt(.03)
@@ -406,7 +535,9 @@ def analyze(page,drawings,crop,spans,printed_scales=(),existing_scale=None):
         strict['font_edge_attempt']={k:padded.get(k)for k in(
             'status','mm_per_pdf_point_fitted','fit_controls','heldout_controls')}
         final=strict
-    return tolerate_outliers(final) or final
+    accepted=tolerate_outliers(final)
+    if accepted:return accepted
+    return _relaxed_detection(page,drawings,crop,segments,spans,printed_scales,existing_scale,final,full_sheet)or final
 
 
 # Outlier tolerance (owner decision 2026-11-18, consumer ADR-0045): a few dimension labels that disagree
