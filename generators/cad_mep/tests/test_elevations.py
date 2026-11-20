@@ -225,3 +225,20 @@ def test_page_inherits_building_from_stamp(tmp_path: Path) -> None:
     )
     r = _resolve(pdf, 0, at=(60.0, 20.0))
     assert (r.elevation.value_mm, r.height.value_mm) == (47600, 3300)
+
+
+def test_plan_title_with_typo_plana_keeps_floors_and_corps() -> None:
+    """«Плана 4 этажа», «Плана 7, 11, 15 этажей» (опечатка в заголовках объекта 346) - план этажа."""
+    params = load_params(None)
+    lines = [
+        elevations.TextLine(0, "Корпус 5. Плана 7, 11, 15 этажей. М 1:100", 100.0, 450.0),
+        elevations.TextLine(1, "Корпус 5. Плана 4 этажа. М 1:100", 100.0, 450.0),
+        elevations.TextLine(2, "Корпус 5. Планы тех.пространства на отм.+110.700", 100.0, 450.0),
+    ]
+    titles = elevations.parse_titles(lines, params)
+    assert [(t.page, t.floors, t.corps) for t in titles] == [
+        (0, (7, 11, 15), "5"),
+        (1, (4,), "5"),
+        (2, (), "5"),
+    ]
+    assert titles[2].marks == (110700,)
