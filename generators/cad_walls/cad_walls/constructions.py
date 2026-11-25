@@ -379,6 +379,37 @@ def _stable_id(c: Construction) -> str:
     return hashlib.sha1(key.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
+KIND_SORT_ORDER = {"masonry": 0, "monolith_wall": 1, "monolith_pylon": 2, "monolith_column": 3}
+
+
+def construction_sort_key(c: Construction) -> tuple[int, float, float, float]:
+    """Порядок конструкций в выходе: вид, затем центр по y, x и площадь."""
+    return (
+        KIND_SORT_ORDER[c.kind],
+        round(c.polygon.centroid.y, 1),
+        round(c.polygon.centroid.x, 1),
+        round(c.polygon.area, 1),
+    )
+
+
+def assign_ids(cons: list[Construction], taken: frozenset[str] = frozenset()) -> None:
+    """Устойчивые id по виду, номиналу, центру и площади; повтор получает суффикс `-N`.
+
+    `taken` — id, которые уже заняты (конструкции, добавленные по подсказкам проверяющего:
+    прежние id не перенумеровываются).
+    """
+    used: dict[str, int] = {}
+    for c in cons:
+        base = _stable_id(c)
+        n = used.get(base, 0)
+        cand = base if n == 0 else f"{base}-{n + 1}"
+        while cand in taken:
+            n += 1
+            cand = f"{base}-{n + 1}"
+        used[base] = n + 1
+        c.id = cand
+
+
 def _layers_of(poly: Polygon, layers: dict[str, BaseGeometry]) -> list[str]:
     return sorted(name for name, geom in layers.items() if geom.intersection(poly).area > 1.0)
 
@@ -630,21 +661,8 @@ def build_constructions(
                     f"{moved} шт., {moved_area / 1e6:.2f} м² — проверить",
                 )
             )
-    order = {"masonry": 0, "monolith_wall": 1, "monolith_pylon": 2, "monolith_column": 3}
-    out.sort(
-        key=lambda c: (
-            order[c.kind],
-            round(c.polygon.centroid.y, 1),
-            round(c.polygon.centroid.x, 1),
-            round(c.polygon.area, 1),
-        )
-    )
-    used: dict[str, int] = {}
-    for c in out:
-        base = _stable_id(c)
-        n = used.get(base, 0)
-        used[base] = n + 1
-        c.id = base if n == 0 else f"{base}-{n + 1}"
+    out.sort(key=construction_sort_key)
+    assign_ids(out)
     if issues is not None:
         issues.extend(_too_large_issue(c, p) for c in too_large)
         if legend_masonry:

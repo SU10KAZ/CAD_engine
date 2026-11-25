@@ -24,6 +24,12 @@ from cad_walls.errors import Issue, WallsError
 from cad_walls.fill import build_fill
 from cad_walls.framed import extract_frame_partitions
 from cad_walls.heights import KIND_ROOF, KIND_ROOF_EXIT, resolve_heights
+from cad_walls.hints import (
+    apply_door_hints,
+    apply_wall_hints,
+    load_hints,
+    new_results,
+)
 from cad_walls.legend import Legend, MaterialHint, material_hints, read_legend
 from cad_walls.openings import (
     Opening,
@@ -66,6 +72,8 @@ class Args:
     control: Path | None = None
     # кадр вида (ox, oy, мм на пт): знаки отметок плана -> мм DXF для блока `levels` (v1.15)
     frame: tuple[float, float, float] | None = None
+    # замечания проверяющего к виду (quantor.cad_walls_hints.v1, v1.26); None — результат прежний
+    hints: Path | None = None
 
 
 def _r(x: float) -> float:
@@ -316,6 +324,8 @@ def _with_shapes(
 
 def build(args: Args) -> Built:
     params: Params = load_params(args.params)
+    hint_list = load_hints(args.hints) if args.hints is not None else None
+    hint_results = new_results(hint_list) if hint_list is not None else {}
     dxf = read_dxf(args.dxf, params)
     fill = build_fill(dxf, params)
     mesh_issues: list[Issue] = []
@@ -332,11 +342,6 @@ def build(args: Args) -> Built:
         dxf.hatch_strokes if legend.monolith is not None and not legend.mentions_brick() else None,
     )
     cons, shapes = _with_shapes(cons, mesh_issues)
-    openings = build_openings(cons, dxf.doors, params)
-    openings, window_issues = apply_windows(cons, openings, dxf.windows, params)
-    openings = drop_column_gaps(openings)
-    heights = resolve_heights(args.pdf, args.page, params, args.view_zone)
-    hints = material_hints(cons, legend, params.num("legend_tolerance_mm"))
     frames, frame_shapes = _with_shapes(
         extract_frame_partitions(
             args.dxf,
@@ -346,13 +351,32 @@ def build(args: Args) -> Built:
         ),
         mesh_issues,
     )
+    fill_polys = [p for polys in fill.polygons.values() for p in polys]
+    if hint_list:
+        # v1.26: false_wall и missing_wall; плита и площадь заливки — по тем же конструкциям
+        outcome = apply_wall_hints(
+            hint_list, hint_results, cons, frames, fill, dxf, params, legend.masonry_thicknesses()
+        )
+        if outcome.removed_ids or outcome.added:
+            _, added_shapes = _with_shapes(outcome.added, mesh_issues)
+            shapes.update(added_shapes)
+            cons = [c for c in outcome.cons if c.id in shapes]
+            frames = outcome.frames
+            fill_polys = [c.polygon for c in cons]
+    openings = build_openings(cons, dxf.doors, params)
+    if hint_list:
+        openings = apply_door_hints(hint_list, hint_results, cons, dxf.doors, openings, params)
+    openings, window_issues = apply_windows(cons, openings, dxf.windows, params)
+    openings = drop_column_gaps(openings)
+    heights = resolve_heights(args.pdf, args.page, params, args.view_zone)
+    hints = material_hints(cons, legend, params.num("legend_tolerance_mm"))
 
-    area_union = sum(p.area for polys in fill.polygons.values() for p in polys)
+    area_union = sum(p.area for p in fill_polys)
     area_cons = sum(c.polygon.area for c in cons)
     residue = abs(area_union - area_cons) / area_union if area_union > 0 else 0.0
     zone_set = read_zone_set(args.zones) if args.zones is not None else ZoneSet()
     slab = build_slab(
-        [p for polys in fill.polygons.values() for p in polys],
+        fill_polys,
         params,
         zone_set.rooms,
         _lintel_polygons(openings),
@@ -418,6 +442,8 @@ def build(args: Args) -> Built:
             "warnings": [{"code": i.code, "message": i.message} for i in issues],
         },
     }
+    if hint_list is not None:
+        document["hints_applied"] = [hint_results[h.id].to_json() for h in hint_list]
     return Built(document, len(cons), len(openings), round(residue, 6), len(issues))
 
 
