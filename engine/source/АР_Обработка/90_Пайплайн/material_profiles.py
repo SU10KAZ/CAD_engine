@@ -7,6 +7,7 @@ source evidence. Selection is conservative: a non-default profile is chosen only
 from __future__ import annotations
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 import pymupdf as fitz
@@ -23,12 +24,40 @@ EXTRA_FIELDS={'thin_faces':('min_face_width_pt','min_density_ratio','min_effecti
               'split_columns':('min_side_mm','max_side_mm','max_fill_ratio','min_masonry_share_of_rest','min_outline_support','min_masonry_left_mm2')}
 
 
+HATCH_SIGNATURE_KEYS={'color','pen','angle_deg','pitch_pt'}
+HATCH_SIGNATURES_MAX=8
+
+
+def _is_number(value):
+    return not isinstance(value,bool)and isinstance(value,(int,float))and math.isfinite(value)
+
+
+def check_hatch_signatures(profile,name):
+    """concrete_hatch_signatures: up to 8 objects {color:[r,g,b], pen, angle_deg, pitch_pt}; ValueError (Russian) names the profile."""
+    values=profile.get('concrete_hatch_signatures')
+    if not isinstance(values,list):raise ValueError(f'{name}: concrete_hatch_signatures — должен быть список')
+    if len(values)>HATCH_SIGNATURES_MAX:raise ValueError(f'{name}: concrete_hatch_signatures — не больше {HATCH_SIGNATURES_MAX} подписей')
+    for number,item in enumerate(values):
+        where=f'{name}: concrete_hatch_signatures[{number}]'
+        if not isinstance(item,dict):raise ValueError(f'{where} — должен быть объект')
+        if set(item)!=HATCH_SIGNATURE_KEYS:
+            raise ValueError(f'{where} — ровно поля color, pen, angle_deg, pitch_pt')
+        color=item['color']
+        if not isinstance(color,list)or len(color)!=3 or any(not _is_number(c)or not 0<=c<=1 for c in color):
+            raise ValueError(f'{where}: color — три числа [r, g, b] от 0 до 1')
+        if not _is_number(item['pen'])or item['pen']<=0:raise ValueError(f'{where}: pen — положительное число')
+        if not _is_number(item['angle_deg'])or not 0<=item['angle_deg']<180:
+            raise ValueError(f'{where}: angle_deg — число от 0 до 180 (не включая 180)')
+        if not _is_number(item['pitch_pt'])or item['pitch_pt']<=0:raise ValueError(f'{where}: pitch_pt — положительное число')
+
+
 def check_profile_fields(profile,name):
     """Shared field checks for built-in and operator profiles; ValueError names the profile and the field."""
     for field in GRAY_FIELDS:
         values=profile.get(field)
         if not isinstance(values,list)or any(isinstance(v,bool)or not isinstance(v,(int,float))or not 0<=v<=1 for v in values):
             raise ValueError(f'{name}: {field} must be a list of grays in [0, 1]')
+    check_hatch_signatures(profile,name)
     pen=profile.get('door_pen_max_width')
     if isinstance(pen,bool)or not isinstance(pen,(int,float))or pen<=0:raise ValueError(f'{name}: door_pen_max_width must be a positive number')
     for flag in('door_stitch_segments','door_grid_tolerance'):
@@ -59,7 +88,7 @@ def load_template(path=TEMPLATE):
 
 
 STYLE_SCHEMA='cad_engine.style_profile.v1'
-OPERATOR_FIELDS=GRAY_FIELDS+('door_pen_max_width','door_stitch_segments','door_grid_tolerance','masonry_acceptance','shaft_labels')
+OPERATOR_FIELDS=GRAY_FIELDS+('concrete_hatch_signatures','door_pen_max_width','door_stitch_segments','door_grid_tolerance','masonry_acceptance','shaft_labels')
 _OPERATOR_ID=re.compile(r'[A-Za-z0-9._-]{1,64}')
 _operator_active=None
 

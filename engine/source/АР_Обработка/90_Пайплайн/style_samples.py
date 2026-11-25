@@ -44,11 +44,28 @@ PARALLEL_TOLERANCE_DEG = 3.0
 DOOR_PEN_MARGIN_PT = .05
 # Above this pen the sheet is not drawn with fine door leaves: stitching flags are not derived, a warning is raised.
 DOOR_PEN_STITCH_LIMIT_PT = .4
-# Arc made of loose segments: short segments with total turning at least this many degrees.
+# Arc made of loose segments (may come from different paths): short segments joined end to end, the turn at a node
+# is at most ARC_NODE_TURN_MAX_DEG, the whole chain has at least ARC_MIN_POINTS points and turns by ARC_MIN_TURN_DEG.
 ARC_SEGMENT_MAX_PT = 15.0
-ARC_MIN_SEGMENTS = 5
-ARC_MIN_TURN_DEG = 30.0
+ARC_JOIN_TOLERANCE_PT = .15
+ARC_NODE_TURN_MAX_DEG = 40.0
+ARC_MIN_POINTS = 4
+ARC_MIN_TURN_DEG = 45.0
+# A click counts for a door when it is inside the opening sector: distance to the hinge (arc centre) <= r + radius
+# of the click, angle within the arc range widened by DOOR_SECTOR_MARGIN_DEG on both sides.
+DOOR_SECTOR_MARGIN_DEG = 10.0
 BEZIER_STEPS = 8
+# Hatch signature of monolith (colour, pen, angle, pitch): a click needs at least MASONRY_MIN_LINES distinct lines.
+HATCH_SAME_LINE_PT = .05
+HATCH_MAX_SIGNATURES = 8
+HATCH_COLOR_TOLERANCE = .018
+HATCH_PEN_TOLERANCE = .03
+HATCH_ANGLE_TOLERANCE_DEG = 3.0
+HATCH_PITCH_TOLERANCE = .2
+# Closed outline of a shaft drawn without fill: area limits, pt2.
+OUTLINE_AREA_MIN_PT2 = 100.0
+OUTLINE_AREA_MAX_PT2 = 40000.0
+OUTLINE_CLOSE_TOLERANCE_PT = .5
 # Background fill: bounding box over this share of the page is not counted in unclassified_fill_share.
 BACKGROUND_PAGE_SHARE = .5
 
@@ -56,13 +73,30 @@ METHOD = {
     'sample_radius_pt': SAMPLE_RADIUS_PT, 'gray_spread_max': GRAY_SPREAD_MAX, 'white_min': WHITE_MIN,
     'gray_tolerance': GRAY_TOLERANCE, 'masonry_max_segment_pt': MASONRY_MAX_SEGMENT_PT,
     'masonry_min_lines': MASONRY_MIN_LINES, 'parallel_tolerance_deg': PARALLEL_TOLERANCE_DEG,
-    'door_pen_margin_pt': DOOR_PEN_MARGIN_PT,
+    'door_pen_margin_pt': DOOR_PEN_MARGIN_PT, 'hatch_same_line_pt': HATCH_SAME_LINE_PT,
     'door_pen_rule': 'max(sample pens) + door_pen_margin_pt, rounded to 3 digits',
     'door_pen_stitch_limit_pt': DOOR_PEN_STITCH_LIMIT_PT, 'door_black_strokes_only': True,
     'fill_pick': 'topmost non-white fill containing the click (paint order, nonzero or even-odd as drawn)',
     'area_method': 'abs(signed shoelace sum of the path subpaths) per fill, Bezier flattened in 8 steps; no union of overlaps',
     'unclassified_fill_share': 'area share of gray fills (not white, not background) outside monolith and shaft grays',
     'door_preview': 'strokes with curves and pen <= door_pen_max_width: candidates, not doors',
+    'monolith_hatch': 'no fill at the click: segments <= masonry_max_segment_pt within sample_radius_pt, grouped by '
+                      '(colour 3 digits, pen 3 digits), parallel within parallel_tolerance_deg; the group with most '
+                      'distinct lines (perpendicular offset closer than hatch_same_line_pt is one line), at least '
+                      'masonry_min_lines; any colour including black; angle = circular mean of the group, '
+                      'pitch = median gap between neighbouring lines; otherwise no_fill_or_hatch_at_point',
+    'hatch_signature_dedupe': 'colour per channel <= 0.018, pen +-0.03, angle +-3 deg modulo 180, pitch +-20%; '
+                              'at most 8 signatures kept, extra ones are dropped with a warning',
+    'hatch_preview': 'monolith.hatch_segments: segments <= masonry_max_segment_pt with colour, pen and angle of any '
+                     'signature; the pitch of an individual segment is not checked',
+    'shaft_outline_only': 'no fill at the click: smallest closed stroke contour (re/qu or ends closer than 0.5 pt) of area '
+                          '100..40000 pt2 containing the click goes to outline_only_samples; the profile is not changed',
+    'door_arc_stitch': 'black segments <= 15 pt from any paths are joined end to end (join 0.15 pt, turn at a node '
+                       '<= 40 deg, >= 4 points, total turn >= 45 deg); node with a number of ends other than 2 stops the chain',
+    'door_hit': 'arc: click within sample_radius_pt of the arc; sector: click within r + sample_radius_pt of the hinge '
+                '(circle through start, middle and end of the arc) and inside the arc angle range widened by 10 deg '
+                '(sector only for arcs turning >= 45 deg); the nearest arc wins',
+    'door_stitch_segments': 'true when any accepted door arc is made of segments',
 }
 
 
@@ -144,29 +178,33 @@ def _flatten_curve(p1, p2, p3, p4):
     return points
 
 
-def _subpaths(items):
-    """Subpaths (lists of (x, y), source space) of a drawing's items."""
+def _subpaths_flagged(items):
+    """[(points, closed)] subpaths of a drawing's items (source space); closed = re/qu or ends closer than 0.5 pt."""
     result = []
     current = []
     last = None
+
+    def flush():
+        if current:
+            ends = math.hypot(current[0][0] - current[-1][0], current[0][1] - current[-1][1])
+            result.append((current, len(current) >= 3 and ends <= OUTLINE_CLOSE_TOLERANCE_PT))
+
     for item in items:
         kind = item[0]
         if kind in ('re', 'qu'):
-            if current:
-                result.append(current)
-                current = []
+            flush()
+            current = []
             last = None
             if kind == 're':
                 r = item[1]
-                result.append([(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)])
+                result.append(([(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)], True))
             else:
                 q = item[1]
-                result.append([(q.ul.x, q.ul.y), (q.ur.x, q.ur.y), (q.lr.x, q.lr.y), (q.ll.x, q.ll.y)])
+                result.append(([(q.ul.x, q.ul.y), (q.ur.x, q.ur.y), (q.lr.x, q.lr.y), (q.ll.x, q.ll.y)], True))
             continue
         start = item[1]
         if last is None or abs(last[0] - start.x) > 1e-6 or abs(last[1] - start.y) > 1e-6:
-            if current:
-                result.append(current)
+            flush()
             current = [(start.x, start.y)]
         if kind == 'l':
             current.append((item[2].x, item[2].y))
@@ -174,9 +212,13 @@ def _subpaths(items):
         elif kind == 'c':
             current.extend(_flatten_curve(item[1], item[2], item[3], item[4]))
             last = (item[4].x, item[4].y)
-    if current:
-        result.append(current)
+    flush()
     return result
+
+
+def _subpaths(items):
+    """Subpaths (lists of (x, y), source space) of a drawing's items."""
+    return [points for points, _ in _subpaths_flagged(items)]
 
 
 def _shoelace(points):
@@ -237,6 +279,7 @@ class Sheet:
             self.drawings.append({'id': number, 'type': d['type'], 'fill': d.get('fill'), 'color': d.get('color'),
                                   'width': d.get('width') or 0, 'items': d['items'], 'rect': d['rect'],
                                   'even_odd': bool(d.get('even_odd')), 'subpaths': None})
+        self._arcs = None
 
     def source_point(self, x, y):
         """Normalized displayed coordinates (top-left origin) to source (unrotated) PDF points; the only conversion."""
@@ -247,6 +290,12 @@ class Sheet:
         if drawing['subpaths'] is None:
             drawing['subpaths'] = _subpaths(drawing['items'])
         return drawing['subpaths']
+
+    def door_arcs(self):
+        """Door arc candidates of the sheet (black strokes only), built once: Bezier arcs and arcs stitched from segments."""
+        if self._arcs is None:
+            self._arcs = _build_arcs(self)
+        return self._arcs
 
     def fills(self):
         return [d for d in self.drawings if d['type'] in ('f', 'fs') and d['fill'] is not None]
@@ -301,6 +350,126 @@ def _sample_hatch(sheet, x, y):
     return {'gray': round(gray, 3), 'pen': width, 'lines': best[0]}
 
 
+def _rgb(color):
+    """Colour tuple of any PDF colour space as (r, g, b); CMYK is converted naively."""
+    if len(color) == 1:
+        return (color[0],) * 3
+    if len(color) == 4:
+        c, m, y, k = color
+        return ((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k))
+    return tuple(color)
+
+
+def _circular_mean_angle(angles):
+    """Mean of axis angles (modulo 180), degrees in [0, 180)."""
+    sin = sum(math.sin(math.radians(2 * a)) for a in angles)
+    cos = sum(math.cos(math.radians(2 * a)) for a in angles)
+    return (math.degrees(math.atan2(sin, cos)) / 2) % 180
+
+
+def _angle_distance(a, b):
+    diff = abs(a - b) % 180
+    return min(diff, 180 - diff)
+
+
+def _line_offsets(mids, angle):
+    """Sorted offsets of distinct lines: perpendicular offsets closer than HATCH_SAME_LINE_PT are one line."""
+    nx, ny = -math.sin(math.radians(angle)), math.cos(math.radians(angle))
+    offsets = sorted(nx * x + ny * y for x, y in mids)
+    lines = []
+    for value in offsets:
+        if lines and value - lines[-1][-1] <= HATCH_SAME_LINE_PT:
+            lines[-1].append(value)
+        else:
+            lines.append([value])
+    return [sum(group) / len(group) for group in lines]
+
+
+def _median(values):
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _hatch_signature(sheet, x, y):
+    """Hatch signature at the click: colour, pen, angle and pitch of the best group of parallel lines, or None."""
+    groups = {}
+    for d in sheet.strokes():
+        key = (tuple(round(c, 3) for c in _rgb(d['color'])), round(d['width'], 3))
+        for item in d['items']:
+            if item[0] != 'l':
+                continue
+            a, b = (item[1].x, item[1].y), (item[2].x, item[2].y)
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
+            if 0 < length <= MASONRY_MAX_SEGMENT_PT and _distance_to_segment(x, y, a, b) <= SAMPLE_RADIUS_PT:
+                groups.setdefault(key, []).append((_angle(a, b), ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)))
+    best = None
+    for key, segments in groups.items():
+        for angle, _ in segments:
+            parallel = [seg for seg in segments if _parallel(angle, seg[0])]
+            mean = _circular_mean_angle([seg[0] for seg in parallel])
+            lines = _line_offsets([seg[1] for seg in parallel], mean)
+            if len(lines) >= MASONRY_MIN_LINES and (best is None or len(lines) > len(best[2])):
+                best = (key, mean, lines)
+    if best is None:
+        return None
+    (color, pen), mean, lines = best
+    angle = round(mean, 1)
+    return {'color': [round(c, 3) for c in color], 'pen': pen, 'angle_deg': 0.0 if angle >= 180 else angle,
+            'pitch_pt': round(_median([b - a for a, b in zip(lines, lines[1:])]), 2), 'lines': len(lines)}
+
+
+def _sample_monolith(sheet, x, y):
+    try:
+        signature = _sample_fill(sheet, x, y)
+    except Reject as error:
+        if error.reason != 'no_fill_at_point':
+            raise
+        hatch = _hatch_signature(sheet, x, y)
+        if hatch is None or hatch['pen'] <= 0:
+            raise Reject('no_fill_or_hatch_at_point') from None
+        return {'kind': 'hatch', **hatch}
+    return {'kind': 'fill', **signature}
+
+
+def _same_hatch(a, b):
+    return (all(abs(p - q) <= HATCH_COLOR_TOLERANCE for p, q in zip(a['color'], b['color']))
+            and abs(a['pen'] - b['pen']) <= HATCH_PEN_TOLERANCE
+            and _angle_distance(a['angle_deg'], b['angle_deg']) <= HATCH_ANGLE_TOLERANCE_DEG
+            and abs(a['pitch_pt'] - b['pitch_pt']) <= HATCH_PITCH_TOLERANCE * b['pitch_pt'])
+
+
+def _dedupe_hatch(signatures):
+    result = []
+    for sig in signatures:
+        if not any(_same_hatch(sig, kept) for kept in result):
+            result.append({key: sig[key] for key in ('color', 'pen', 'angle_deg', 'pitch_pt')})
+    return result
+
+
+def _sample_shaft(sheet, x, y):
+    try:
+        return _sample_fill(sheet, x, y)
+    except Reject as error:
+        if error.reason != 'no_fill_at_point':
+            raise
+    smallest = None
+    for d in sheet.strokes():
+        r = d['rect']
+        if not (r.x0 - 1e-6 <= x <= r.x1 + 1e-6 and r.y0 - 1e-6 <= y <= r.y1 + 1e-6):
+            continue
+        for points, closed in _subpaths_flagged(d['items']):
+            if not closed:
+                continue
+            area = abs(_shoelace(points))
+            if OUTLINE_AREA_MIN_PT2 <= area <= OUTLINE_AREA_MAX_PT2 and _contains([points], x, y, True):
+                if smallest is None or area < smallest:
+                    smallest = area
+    if smallest is None:
+        raise Reject('no_fill_at_point')
+    return {'outline_only': True, 'area_pt2': round(smallest, 3)}
+
+
 def _turning(points):
     total = 0.0
     for i in range(1, len(points) - 1):
@@ -310,37 +479,181 @@ def _turning(points):
     return math.degrees(total)
 
 
-def _sample_door(sheet, x, y):
-    best = None
+def _circle(p1, p2, p3):
+    """Centre (x, y) and radius of the circle through three points, or None when they are collinear."""
+    (ax, ay), (bx, by), (cx, cy) = p1, p2, p3
+    d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if abs(d) < 1e-9:
+        return None
+    a2, b2, c2 = ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy
+    ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    return ux, uy, math.hypot(ax - ux, ay - uy)
+
+
+def _norm_angle(value):
+    """Radians to [-pi, pi)."""
+    return (value + math.pi) % (2 * math.pi) - math.pi
+
+
+def _arc_sector(points):
+    """(cx, cy, r, start angle, direction sign, sweep) of the arc through start, middle (by length) and end; or None."""
+    if len(points) < 3 or _turning(points) < ARC_MIN_TURN_DEG:
+        return None
+    lengths = [math.dist(points[i], points[i + 1]) for i in range(len(points) - 1)]
+    half = sum(lengths) / 2
+    walked = 0.0
+    middle = points[-1]
+    for i, length in enumerate(lengths):
+        if walked + length >= half and length > 0:
+            t = (half - walked) / length
+            middle = (points[i][0] + t * (points[i + 1][0] - points[i][0]),
+                      points[i][1] + t * (points[i + 1][1] - points[i][1]))
+            break
+        walked += length
+    circle = _circle(points[0], middle, points[-1])
+    if circle is None:
+        return None
+    cx, cy, r = circle
+    angles = [math.atan2(p[1] - cy, p[0] - cx) for p in (points[0], middle, points[-1])]
+    first = _norm_angle(angles[1] - angles[0])
+    second = _norm_angle(angles[2] - angles[1])
+    if first * second <= 0:
+        return None
+    return cx, cy, r, angles[0], 1 if first > 0 else -1, abs(first) + abs(second)
+
+
+def _stitch_segments(segments):
+    """Chains of segments joined end to end -> [(points, max pen, source drawing id)].
+
+    Local copy of the idea of door_detector.stitch_curves (that function works on engine elements and imports the whole
+    pipeline): ends closer than ARC_JOIN_TOLERANCE_PT form a node, a node with exactly two ends of different segments
+    joins them when the turn is at most ARC_NODE_TURN_MAX_DEG; a closed ring of segments is not an arc.
+    """
+    tolerance = ARC_JOIN_TOLERANCE_PT
+    ends = []
+    cells = {}
+    for i, (a, b, _, _) in enumerate(segments):
+        for end, point in enumerate((a, b)):
+            cells.setdefault((math.floor(point[0] / tolerance), math.floor(point[1] / tolerance)), []).append(len(ends))
+            ends.append((i, end, point))
+    parent = list(range(len(ends)))
+
+    def find(n):
+        while parent[n] != n:
+            parent[n] = parent[parent[n]]
+            n = parent[n]
+        return n
+
+    for n, (_, _, point) in enumerate(ends):
+        cx, cy = math.floor(point[0] / tolerance), math.floor(point[1] / tolerance)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for m in cells.get((cx + dx, cy + dy), ()):
+                    if m > n and math.dist(ends[m][2], point) <= tolerance:
+                        parent[find(m)] = find(n)
+    nodes = {}
+    for n in range(len(ends)):
+        nodes.setdefault(find(n), []).append(n)
+    link = {}
+    for members in nodes.values():
+        if len(members) != 2:
+            continue
+        (i, ea, pa), (j, eb, pb) = ends[members[0]], ends[members[1]]
+        if i == j:
+            continue
+        into = segments[i][1 - ea]
+        out = segments[j][1 - eb]
+        d1 = (pa[0] - into[0], pa[1] - into[1])
+        d2 = (out[0] - pb[0], out[1] - pb[1])
+        n1, n2 = math.hypot(*d1), math.hypot(*d2)
+        if n1 == 0 or n2 == 0:
+            continue
+        cosine = max(-1.0, min(1.0, (d1[0] * d2[0] + d1[1] * d2[1]) / (n1 * n2)))
+        if math.degrees(math.acos(cosine)) <= ARC_NODE_TURN_MAX_DEG:
+            link[(i, ea)] = (j, eb)
+            link[(j, eb)] = (i, ea)
+    consumed = set()
+    chains = []
+    for start in range(len(segments)):
+        if start in consumed:
+            continue
+        head, back, seen = start, 0, {start}
+        while (head, back) in link:
+            j, eb = link[(head, back)]
+            if j in seen:
+                break
+            seen.add(j)
+            head, back = j, 1 - eb
+        points = [segments[head][back]]
+        pens = [segments[head][2]]
+        first_id = segments[head][3]
+        current, entry = head, back
+        while True:
+            consumed.add(current)
+            exit_end = 1 - entry
+            points.append(segments[current][exit_end])
+            pens.append(segments[current][2])
+            nxt = link.get((current, exit_end))
+            if nxt is None or nxt[0] in consumed:
+                break
+            current, entry = nxt
+        if math.dist(points[0], points[-1]) > tolerance:
+            chains.append((points, max(pens), first_id))
+    return chains
+
+
+def _build_arcs(sheet):
+    arcs = []
+    segments = []
     for d in sheet.strokes():
         if not _is_black(d['color']):
             continue
-        curves = [item for item in d['items'] if item[0] == 'c']
-        if curves:
-            distance = math.inf
-            for item in curves:
-                chain = [(item[1].x, item[1].y)] + _flatten_curve(*item[1:5])
-                distance = min(distance, min(_distance_to_segment(x, y, chain[i], chain[i + 1])
-                                             for i in range(len(chain) - 1)))
-            kind = 'curve'
+        for item in d['items']:
+            if item[0] == 'c':
+                points = [(item[1].x, item[1].y)] + _flatten_curve(*item[1:5])
+                arcs.append({'arc': 'curve', 'points': points, 'pen': d['width'], 'source_path': d['id'],
+                             'sector': _arc_sector(points)})
+            elif item[0] == 'l':
+                a, b = (item[1].x, item[1].y), (item[2].x, item[2].y)
+                if 0 < math.dist(a, b) <= ARC_SEGMENT_MAX_PT:
+                    segments.append((a, b, d['width'], d['id']))
+    for points, pen, source in _stitch_segments(segments):
+        if len(points) >= ARC_MIN_POINTS and _turning(points) >= ARC_MIN_TURN_DEG:
+            arcs.append({'arc': 'segments', 'points': points, 'pen': pen, 'source_path': source,
+                         'sector': _arc_sector(points)})
+    return arcs
+
+
+def _in_sector(sector, x, y):
+    cx, cy, r, start, sign, sweep = sector
+    if math.hypot(x - cx, y - cy) > r + SAMPLE_RADIUS_PT:
+        return False
+    margin = math.radians(DOOR_SECTOR_MARGIN_DEG)
+    along = ((math.atan2(y - cy, x - cx) - start) * sign) % (2 * math.pi)
+    return along <= sweep + margin or along >= 2 * math.pi - margin
+
+
+def _sample_door(sheet, x, y):
+    best = None
+    for arc in sheet.door_arcs():
+        points = arc['points']
+        distance = min(_distance_to_segment(x, y, points[i], points[i + 1]) for i in range(len(points) - 1))
+        if distance <= SAMPLE_RADIUS_PT:
+            hit = 'arc'
+        elif arc['sector'] is not None and _in_sector(arc['sector'], x, y):
+            hit = 'sector'
         else:
-            lines = [item for item in d['items'] if item[0] == 'l']
-            short = [item for item in lines if math.hypot(item[2].x - item[1].x, item[2].y - item[1].y) <= ARC_SEGMENT_MAX_PT]
-            if len(short) < ARC_MIN_SEGMENTS or len(short) != len(lines):
-                continue
-            chain = [(short[0][1].x, short[0][1].y)] + [(item[2].x, item[2].y) for item in short]
-            if _turning(chain) < ARC_MIN_TURN_DEG:
-                continue
-            distance = min(_distance_to_segment(x, y, (i[1].x, i[1].y), (i[2].x, i[2].y)) for i in short)
-            kind = 'segments'
-        if distance <= SAMPLE_RADIUS_PT and (best is None or distance < best[0]):
-            best = (distance, kind, d)
+            continue
+        if best is None or distance < best[0]:
+            best = (distance, hit, arc)
     if best is None:
         raise Reject('no_arc_at_point')
-    return {'pen': round(best[2]['width'], 3), 'arc': best[1], 'source_path': best[2]['id']}
+    arc = best[2]
+    return {'pen': round(arc['pen'], 3), 'arc': arc['arc'], 'hit': best[1], 'source_path': arc['source_path']}
 
 
-EXTRACTORS = {'monolith': _sample_fill, 'shaft': _sample_fill, 'masonry': _sample_hatch, 'door': _sample_door}
+EXTRACTORS = {'monolith': _sample_monolith, 'shaft': _sample_shaft, 'masonry': _sample_hatch, 'door': _sample_door}
 
 
 def _warning(code, message, **extra):
@@ -380,13 +693,36 @@ def _unclassified_share(sheet, profile):
     return None if total == 0 else round(other / total, 4)
 
 
+def _preview_hatch_segments(sheet, signatures):
+    """Short segments of the sheet drawn with the colour, pen and angle of any signature (pitch is not checked)."""
+    if not signatures:
+        return 0
+    count = 0
+    for d in sheet.strokes():
+        color = _rgb(d['color'])
+        near = [sig for sig in signatures
+                if all(abs(p - q) <= HATCH_COLOR_TOLERANCE for p, q in zip(color, sig['color']))
+                and abs(d['width'] - sig['pen']) <= HATCH_PEN_TOLERANCE]
+        if not near:
+            continue
+        for item in d['items']:
+            if item[0] != 'l' or not 0 < math.dist((item[1].x, item[1].y), (item[2].x, item[2].y)) <= MASONRY_MAX_SEGMENT_PT:
+                continue
+            angle = _angle((item[1].x, item[1].y), (item[2].x, item[2].y))
+            if any(_angle_distance(angle, sig['angle_deg']) <= HATCH_ANGLE_TOLERANCE_DEG for sig in near):
+                count += 1
+    return count
+
+
 def _preview(sheet, profile, scale):
     monolith = profile['monolith_fill_gray']
     shaft = profile['shaft_fill_gray']
     hatch = profile['masonry_hatch_gray']
     pen = profile['door_pen_max_width']
+    signatures = profile['concrete_hatch_signatures']
     classes = {
-        'monolith': {'grays': monolith, **_preview_fills(sheet, monolith, None, scale)},
+        'monolith': {'grays': monolith, **_preview_fills(sheet, monolith, None, scale),
+                     'hatch_signatures': signatures, 'hatch_segments': _preview_hatch_segments(sheet, signatures)},
         'shaft': {'grays': shaft, **_preview_fills(sheet, shaft, monolith, scale)},
         'masonry': {'grays': hatch, 'hatch_segments': sum(
             1 for d in sheet.strokes() if mp.is_gray_in(d['color'], hatch, GRAY_TOLERANCE)
@@ -411,7 +747,7 @@ def analyze(page, samples, base_profile=None):
         base_label = f'base:{base_body["id"]}'
     accepted = {name: [] for name in EXTRACTORS}
     negatives = {name: [] for name in EXTRACTORS}
-    rejected, unsupported, warnings = [], [], []
+    rejected, unsupported, warnings, outline_only = [], [], [], []
     for number, sample in enumerate(samples['samples']):
         record = {'index': number, **sample}
         name = sample['class']
@@ -425,27 +761,59 @@ def analyze(page, samples, base_profile=None):
             rejected.append({'sample': record, 'reason': error.reason,
                              **({'detail': error.detail} if error.detail else {})})
             continue
+        if signature.get('outline_only'):
+            outline_only.append({'sample': record, 'reason': 'shaft_outline_only', 'area_pt2': signature['area_pt2']})
+            continue
         (negatives if sample.get('negative') else accepted)[name].append(signature)
 
     gray_fields = (('monolith', 'monolith_fill_gray'), ('shaft', 'shaft_fill_gray'), ('masonry', 'masonry_hatch_gray'))
     fields = {}
+    fills = {name: [sig for sig in accepted[name] if sig.get('kind', 'fill') == 'fill'] for name in accepted}
+    negative_fills = {name: [sig for sig in negatives[name] if sig.get('kind', 'fill') == 'fill'] for name in negatives}
     for name, field in gray_fields:
-        if accepted[name]:
-            fields[field] = _dedupe([s['gray'] for s in accepted[name]])
+        if fills[name]:
+            fields[field] = _dedupe([sig['gray'] for sig in fills[name]])
+    hatches = [sig for sig in accepted['monolith'] if sig.get('kind') == 'hatch']
+    if hatches:
+        signatures = _dedupe_hatch(hatches)
+        if len(signatures) > HATCH_MAX_SIGNATURES:
+            warnings.append(_warning(
+                'concrete_hatch_truncated',
+                f'Подписей штриховки монолита больше {HATCH_MAX_SIGNATURES}: в профиль взяты первые {HATCH_MAX_SIGNATURES}.',
+                dropped=len(signatures) - HATCH_MAX_SIGNATURES))
+            signatures = signatures[:HATCH_MAX_SIGNATURES]
+        fields['concrete_hatch_signatures'] = signatures
+        if any(_is_black(sig['color']) for sig in signatures):
+            warnings.append(_warning(
+                'concrete_hatch_black',
+                'Чёрная штриховка монолита: от другой чёрной штриховки отличается только углом и шагом — '
+                'проверьте результат на листе.'))
     if accepted['door']:
         pens = [s['pen'] for s in accepted['door']]
         fields['door_pen_max_width'] = round(max(pens) + DOOR_PEN_MARGIN_PT, 3)
-        if max(pens) > DOOR_PEN_STITCH_LIMIT_PT or any(s['arc'] == 'segments' for s in accepted['door']):
+        if any(s['arc'] == 'segments' for s in accepted['door']):
+            fields['door_stitch_segments'] = True
+        if max(pens) > DOOR_PEN_STITCH_LIMIT_PT:
             warnings.append(_warning(
                 'door_stitch_unknown',
-                'Перо больше 0,4 или дуга собрана из отрезков: door_stitch_segments и door_grid_tolerance '
-                'оставлены как в основе, проверьте двери на листе.'))
+                'Перо больше 0,4: door_stitch_segments и door_grid_tolerance оставлены как в основе, '
+                'проверьте двери на листе.'))
+    if outline_only:
+        warnings.append(_warning(
+            'shaft_outline_only',
+            'Шахты нарисованы только контуром, без заливки: профиль по ним не меняется, '
+            'конвертация берёт шахты только по серой заливке.', samples=len(outline_only)))
 
     for name, field in gray_fields:
-        for sig in negatives[name]:
+        for sig in negative_fills[name]:
             if mp.is_gray_in((sig['gray'],), fields.get(field, []), GRAY_TOLERANCE):
                 warnings.append(_warning('conflict', f'Отрицательный образец класса {name} совпал по серому с положительным.',
                                          klass=name, gray=sig['gray']))
+    for sig in negatives['monolith']:
+        if sig.get('kind') == 'hatch' and any(_same_hatch(sig, kept) for kept in fields.get('concrete_hatch_signatures', [])):
+            warnings.append(_warning('conflict', 'Отрицательный образец класса monolith совпал со штриховкой положительного.',
+                                     klass='monolith', color=sig['color'], pen=sig['pen'], angle_deg=sig['angle_deg'],
+                                     pitch_pt=sig['pitch_pt']))
     if 'door_pen_max_width' in fields:
         for sig in negatives['door']:
             if sig['pen'] <= fields['door_pen_max_width']:
@@ -459,7 +827,8 @@ def analyze(page, samples, base_profile=None):
     preview = {'schema': PREVIEW_SCHEMA, 'page_index': samples['page_index'], 'mm_per_pt': scale, 'method': METHOD,
                'samples': {'accepted': {k: len(v) for k, v in accepted.items()},
                            'negative': {k: len(v) for k, v in negatives.items()}},
-               'rejected_samples': rejected, 'unsupported_samples': unsupported, 'warnings': warnings,
+               'rejected_samples': rejected, 'unsupported_samples': unsupported, 'outline_only_samples': outline_only,
+               'warnings': warnings,
                'classes': None, 'field_sources': None, 'unclassified_fill_share': None}
     if not fields:
         return None, preview

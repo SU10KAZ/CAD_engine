@@ -18,6 +18,7 @@ def style(**changes):
         "title": "Образец",
         "monolith_fill_gray": [0.42], "shaft_fill_gray": [], "masonry_hatch_gray": [0.5],
         "concrete_hatch_gray": [], "alternate_boundary_gray": [0.668],
+        "concrete_hatch_signatures": [],
         "door_pen_max_width": 0.5, "door_stitch_segments": True, "door_grid_tolerance": False,
         "masonry_acceptance": {"min_area_mm2": 3000, "min_effective_width_mm": 35, "min_hatch_lines": 2,
                                "min_hatch_density": 0.002, "min_boundary_fraction": 0.45,
@@ -35,6 +36,13 @@ class OperatorProfileValidationTests(unittest.TestCase):
         self.assertEqual(profile["id"], "operator:tom-ar1.1@v2")
         self.assertEqual(profile["monolith_fill_gray"], [0.42])
         self.assertIsNone(profile["selection"])
+
+    def test_hatch_signatures_are_accepted(self):
+        data = style()
+        data["profile"]["concrete_hatch_signatures"] = [
+            {"color": [0.145, 0, 0.29], "pen": 0.28, "angle_deg": 135.0, "pitch_pt": 4.5}]
+        profile = mp.validate_operator_profile(data)
+        self.assertEqual(profile["concrete_hatch_signatures"][0]["pitch_pt"], 4.5)
 
     def test_title_is_optional(self):
         data = style()
@@ -59,6 +67,12 @@ class OperatorProfileValidationTests(unittest.TestCase):
             mutate(lambda d: d.update(extra=1)),
             mutate(lambda d: d["profile"].pop("monolith_fill_gray")),
             mutate(lambda d: d["profile"].pop("shaft_labels")),
+            mutate(lambda d: d["profile"].pop("concrete_hatch_signatures")),
+            mutate(lambda d: d["profile"].update(concrete_hatch_signatures=[{"color": [0, 0, 0]}])),
+            mutate(lambda d: d["profile"].update(concrete_hatch_signatures=[
+                {"color": [0, 0, 0], "pen": 0.3, "angle_deg": 45, "pitch_pt": 2, "x": 1}])),
+            mutate(lambda d: d["profile"].update(concrete_hatch_signatures=[
+                {"color": [0, 0, 0], "pen": 0.3, "angle_deg": 180, "pitch_pt": 2}])),
             mutate(lambda d: d["profile"].update(monolith_fill_gray=[1.5])),
             mutate(lambda d: d["profile"].update(monolith_fill_gray=[-0.1])),
             mutate(lambda d: d["profile"].update(monolith_fill_gray=[True])),

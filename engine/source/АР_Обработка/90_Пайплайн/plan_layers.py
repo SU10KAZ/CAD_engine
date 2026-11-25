@@ -418,6 +418,94 @@ def select_insulation(white_fills,opaque_candidates,hatch_index,scale):
     return result
 
 
+# --- Монолит по подписи штриховки (профиль: concrete_hatch_signatures) ---
+# Монолит нарисован белой заливкой со штриховкой определённого цвета, пера, угла и шага. Регион-кандидат
+# стены уходит в бетон, если по подписи совпала штриховка и она составляет основную часть штрихов региона.
+HATCH_SIGNATURE_MAX_SEGMENT_PT=60       # штрих — прямой отрезок не длиннее 60 pt (из двух точек)
+HATCH_SIGNATURE_COLOR_TOLERANCE=.018    # допуск цвета по каналу (как у pipeline.isgray)
+HATCH_SIGNATURE_PEN_TOLERANCE=.03       # допуск пера, pt
+HATCH_SIGNATURE_ANGLE_TOLERANCE_DEG=3   # допуск угла по модулю 180
+HATCH_SIGNATURE_PITCH_TOLERANCE=.2      # допуск медианного шага: ±20 % от pitch_pt
+HATCH_SIGNATURE_SAME_LINE_PT=.05        # линии с перпендикулярным смещением ближе этого — одна линия (разрезанные дырами куски)
+HATCH_SIGNATURE_MIN_SHARE=.5            # линии подписи — не менее половины всех штрихов региона (иначе регион смешанный)
+HATCH_SIGNATURE_BOUNDARY_PT=.1          # чёрный отрезок вдоль границы региона — граница, а не штрих
+CONCRETE_SIGNATURE_GEOMETRY_SOURCE='source_white_fill_with_concrete_hatch_signature'
+
+
+class HatchSignatureIndex:
+    """Прямые штрихи страницы (любого цвета) и их совпадения с подписями бетонной штриховки профиля."""
+    def __init__(self,signatures,derotate=None):
+        self.signatures=signatures;self.derotate=derotate
+        self.shapes=[];self.black=[];self.hits=[];self.tree=None
+
+    def matches(self,color,width,angle):
+        found=[]
+        for number,signature in enumerate(self.signatures):
+            if any(abs(c-s)>HATCH_SIGNATURE_COLOR_TOLERANCE for c,s in zip(color,signature['color'])):continue
+            if abs(width-signature['pen'])>HATCH_SIGNATURE_PEN_TOLERANCE:continue
+            difference=abs(angle-signature['angle_deg'])%180
+            if min(difference,180-difference)>HATCH_SIGNATURE_ANGLE_TOLERANCE_DEG:continue
+            found.append(number)
+        return found
+
+    def add(self,points,color,width):
+        """points — отображаемые координаты PDF (y вниз); угол считается в пространстве страницы без поворота."""
+        if color is None or len(points)!=2:return
+        a,b=points;length=math.dist(a,b)
+        if not 0<length<=HATCH_SIGNATURE_MAX_SEGMENT_PT:return
+        if self.derotate:a,b=self.derotate(a),self.derotate(b)
+        angle=math.degrees(math.atan2(b[1]-a[1],b[0]-a[0]))%180
+        self.shapes.append(LineString(points));self.black.append(max(color)<HATCH_SIGNATURE_COLOR_TOLERANCE)
+        self.hits.append(self.matches(color,width,angle));self.tree=None
+
+    def detect(self,region,scale,min_lines):
+        """Свидетельство подписи для региона или None. Первая сработавшая подпись по порядку профиля."""
+        if not any(self.hits):return None
+        if self.tree is None:self.tree=STRtree(self.shapes)
+        near=[int(i)for i in self.tree.query(region,predicate='intersects')]
+        # Дешёвый отсев: ни одной подписи с нужным числом отрезков рядом с регионом.
+        counts=collections.Counter(n for i in near for n in self.hits[i])
+        if not counts or max(counts.values())<min_lines:return None
+        import shapely
+        shapely.prepare(region)
+        boundary=region.boundary.buffer(HATCH_SIGNATURE_BOUNDARY_PT)
+        pieces=[]
+        for i in near:
+            cut=self.shapes[i].intersection(region)
+            for part in get_parts(cut):
+                if part.geom_type!='LineString'or part.length<1/scale:continue
+                if self.black[i]and boundary.covers(part):continue
+                (x0,y0),(x1,y1)=part.coords[0],part.coords[-1]
+                pieces.append((i,part.length,((x0+x1)/2,(y0+y1)/2),(x1-x0,y1-y0)))
+        if not pieces:return None
+        for number,signature in enumerate(self.signatures):
+            mine=[q for q in pieces if number in self.hits[q[0]]]
+            if len(mine)<min_lines or len(mine)/len(pieces)<HATCH_SIGNATURE_MIN_SHARE:continue
+            # Общая нормаль к штриховке: средний направляющий вектор, развёрнутый в одну полуплоскость.
+            ux=uy=0.0
+            for _,length,_,(dx,dy)in mine:
+                norm=math.hypot(dx,dy)
+                if norm==0:continue
+                sign=1 if(dx>0 or(dx==0 and dy>0))else-1
+                ux+=sign*dx/norm*length;uy+=sign*dy/norm*length
+            norm=math.hypot(ux,uy)
+            if norm==0:continue
+            nx,ny=-uy/norm,ux/norm
+            offsets=sorted(m[0]*nx+m[1]*ny for _,_,m,_ in mine)
+            lines=[[offsets[0]]]
+            for value in offsets[1:]:
+                if value-lines[-1][-1]<HATCH_SIGNATURE_SAME_LINE_PT:lines[-1].append(value)
+                else:lines.append([value])
+            if len(lines)<max(2,min_lines):continue
+            centers=[sum(group)/len(group)for group in lines]
+            gaps=sorted(b-a for a,b in zip(centers,centers[1:]))
+            median=gaps[len(gaps)//2]if len(gaps)%2 else(gaps[len(gaps)//2-1]+gaps[len(gaps)//2])/2
+            if abs(median/signature['pitch_pt']-1)>HATCH_SIGNATURE_PITCH_TOLERANCE:continue
+            return {'signature_index':number,'signature':signature,'distinct_lines':len(lines),
+                    'median_pitch_pt':median,'signature_share':len(mine)/len(pieces),'region_strokes':len(pieces)}
+        return None
+
+
 def analyze(include_finishes=True, *, view_context=None, window_bays=None, persist=True):
     """Analyze a source view; transfer calls must supply its own facade evidence.
 
@@ -445,6 +533,10 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     from pdf_graphics_state import fill_region as clipped_fill,clip_strokes
     fills=[];errors=[];hatches=[];concrete_hatches=[];wall_strokes=[];thin_wall_strokes=[];halftone_strokes=[];black_strokes=[];alternate_boundary_strokes=[];winding_resolved=[];fill_clip_corrections=[];degenerate_geometry=[]
     geometry={}
+    # Подписи бетонной штриховки профиля; без них ничего не собираем и результат прежний.
+    signatures=profile.get('concrete_hatch_signatures')or[]
+    signature_index=HatchSignatureIndex(signatures,
+        None if not page.rotation else lambda point:tuple(p.fitz.Point(*point)*page.derotation_matrix))if signatures else None
     def paths(sid):
         if sid not in geometry:
             geometry[sid]=[{'points':[(v.x,-v.y)for v in path.flattening(distance=.2/scale,segments=3)],
@@ -476,6 +568,8 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             except ValueError as error:errors.append({'source_path':sid,'error':str(error)})
         if d['type']not in('s','fs'):continue
         color=d.get('color');width=d.get('width')or 0
+        if signature_index is not None:
+            for part in clip_strokes(page,sid,paths(sid),mm_scale=scale):signature_index.add(part['points'],color,width)
         if not gray_in(color,(0,*hatch_grays,*concrete_hatch_grays,*alternate_grays)):
             # Half-tone wall faces are kept only to veto the thin-pen acceptance of a wall of another level.
             if thin_faces and halftone_face_stroke(color,width,d.get('dashes')):
@@ -579,6 +673,20 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         insulation=[item for item in insulation if item['source_path']not in stack_fill_ids]
         insulation_union,_=area_part(unary_union([shape(item['geometry'])for item in insulation]))
     ins_ids={item['source_path']for item in insulation};masonry=[];white_rejected=[];acceptance=profile['masonry_acceptance'];measured=[]
+    if signature_index is not None:
+        # Белая заливка со штриховкой подписи — монолит: решение до кладки, регион из кладки уходит (concrete_union).
+        signature_regions=[]
+        for item in white:
+            if item['source_path']in ins_ids or item['source_path']in stack_fill_ids:continue
+            region,_=area_part(shape(item['geometry']).difference(concrete_union))
+            if region.is_empty:continue
+            evidence=signature_index.detect(region,scale,acceptance['min_hatch_lines'])
+            if evidence is None:continue
+            signature_regions.append({**item,'geometry':mapping(region),'geometry_source':CONCRETE_SIGNATURE_GEOMETRY_SOURCE,
+                                      'concrete_hatch_signature':evidence})
+        concrete=concrete+signature_regions
+        concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))
+        excluded_material,_=area_part(unary_union([concrete_union,masonry_cut]))
     for white_index,item in enumerate(white,1):
         if white_index%100==0:report_progress('Перегородки и штриховки',white_index,len(white))
         if item['source_path']in ins_ids or item['source_path']in stack_fill_ids:continue
@@ -888,6 +996,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
              'new_finish_added':False,'independent_completeness_confirmed':False,'quantity_release_allowed':False,
              'calibration_status':view['calibration']['status'],'batch_enabled':False}
     summary['processing_mode']='finishes' if include_finishes else 'architecture'
+    if signature_index is not None:
+        summary['concrete_hatch_signatures']={'configured':len(signatures),'monolith_regions':len(signature_regions),
+            'min_share':HATCH_SIGNATURE_MIN_SHARE,'straight_strokes_indexed':len(signature_index.shapes)}
     summary['contour_wall_variant']=contour_variant
     summary['source_wall_cell_variant']=source_cells_variant
     summary['unhatched_source_wall_variant']=unhatched_variant

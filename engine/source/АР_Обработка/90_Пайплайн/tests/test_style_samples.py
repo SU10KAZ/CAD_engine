@@ -1,4 +1,5 @@
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -91,6 +92,9 @@ class StyleSamplesTests(unittest.TestCase):
         self.assertEqual(preview['schema'], ss.PREVIEW_SCHEMA)
         self.assertEqual(preview['rejected_samples'], [])
         self.assertEqual(preview['warnings'], [])
+        self.assertEqual(preview['outline_only_samples'], [])
+        self.assertEqual(body['concrete_hatch_signatures'], [])
+        self.assertFalse(body['door_stitch_segments'])
 
     def test_preview_numbers(self):
         door = bezier_mid(*DOOR)
@@ -128,7 +132,7 @@ class StyleSamplesTests(unittest.TestCase):
             sample('monolith', 100, 75), sample('monolith', 550, 350), sample('shaft', 325, 75),
             sample('masonry', 100, 350), sample('door', 500, 350)])
         reasons = {row['sample']['index']: row['reason'] for row in preview['rejected_samples']}
-        self.assertEqual(reasons, {1: 'no_fill_at_point', 2: 'color_fill_unsupported',
+        self.assertEqual(reasons, {1: 'no_fill_or_hatch_at_point', 2: 'color_fill_unsupported',
                                    3: 'no_hatch_at_point', 4: 'no_arc_at_point'})
         self.assertIn('monolith_fill_gray', style['profile'])
 
@@ -152,6 +156,7 @@ class StyleSamplesTests(unittest.TestCase):
     def test_field_sources_and_base_profile(self):
         base = {'schema': mp.STYLE_SCHEMA, 'id': 'osnova', 'version': 3, 'profile': {
             'monolith_fill_gray': [.1], 'shaft_fill_gray': [.2], 'masonry_hatch_gray': [.3], 'concrete_hatch_gray': [],
+            'concrete_hatch_signatures': [],
             'alternate_boundary_gray': [], 'door_pen_max_width': .5, 'door_stitch_segments': True,
             'door_grid_tolerance': True, 'masonry_acceptance': mp.default_profile()['masonry_acceptance'],
             'shaft_labels': ['ВК']}}
@@ -170,6 +175,7 @@ class StyleSamplesTests(unittest.TestCase):
         self.assertEqual([w['code'] for w in preview['warnings']], ['door_stitch_unknown'])
         base = mp.default_profile()
         self.assertEqual(style['profile']['door_stitch_segments'], base['door_stitch_segments'])
+        self.assertEqual(style['profile']['concrete_hatch_signatures'], [])
         self.assertEqual(style['profile']['door_grid_tolerance'], base['door_grid_tolerance'])
 
     def test_bad_samples_raise_value_error(self):
@@ -207,7 +213,7 @@ class StyleSamplesTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertFalse((out / 'style_profile.json').exists())
         preview = json.loads((out / 'preview.json').read_text(encoding='utf-8'))
-        self.assertEqual(preview['rejected_samples'][0]['reason'], 'no_fill_at_point')
+        self.assertEqual(preview['rejected_samples'][0]['reason'], 'no_fill_or_hatch_at_point')
 
     def test_cli_bad_input_exit_1(self):
         data = samples_doc([sample('monolith', 100, 75)])
@@ -215,6 +221,253 @@ class StyleSamplesTests(unittest.TestCase):
         code, out = self.cli(data)
         self.assertEqual(code, 1)
         self.assertFalse(out.exists())
+
+
+
+def hatch_page(page, x0, y0, x1, y1, color, pen, angle_deg, pitch, length=30.0):
+    """Short parallel lines (white underlay + hatch) in a box; angle in page space, pitch perpendicular."""
+    page.draw_rect(fitz.Rect(x0, y0, x1, y1), color=None, fill=(1, 1, 1))
+    ca, sa = math.cos(math.radians(angle_deg)), math.sin(math.radians(angle_deg))
+    nx, ny = -sa, ca
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    for k in range(-6, 7):
+        px, py = cx + nx * k * pitch, cy + ny * k * pitch
+        page.draw_line((px - ca * length / 2, py - sa * length / 2), (px + ca * length / 2, py + sa * length / 2),
+                       color=color, width=pen)
+
+
+class MonolithHatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        document = fitz.open()
+        page = document.new_page(width=W, height=H)
+        hatch_page(page, 40, 40, 140, 100, (.145, 0, .29), .28, 135, 3.0)      # violet, pitch 3
+        hatch_page(page, 40, 140, 140, 200, (0, 0, 0), .28, 45, 1.6)           # black
+        hatch_page(page, 240, 40, 340, 100, (.15, 0, .29), .28, 134, 3.2)      # near duplicate of the violet one
+        hatch_page(page, 240, 140, 340, 200, (.145, 0, .29), .28, 90, 3.0)     # same colour, other angle
+        page.draw_rect(fitz.Rect(440, 40, 500, 100), color=None, fill=(.42, .42, .42))
+        page.draw_line((400, 300), (420, 300), color=(0, 0, 0), width=.28)     # two lines only
+        page.draw_line((400, 303), (420, 303), color=(0, 0, 0), width=.28)
+        self.pdf = self.dir / 'hatch.pdf'
+        document.save(str(self.pdf))
+        document.close()
+
+    def run_samples(self, items, **extra):
+        return ss.run(str(self.pdf), samples_doc(items, **extra))
+
+    def test_violet_and_black_signatures(self):
+        style, preview = self.run_samples([sample('monolith', 90, 70), sample('monolith', 90, 170)])
+        signatures = style['profile']['concrete_hatch_signatures']
+        self.assertEqual(len(signatures), 2)
+        violet, black = signatures
+        self.assertEqual(violet, {'color': [.145, 0, .29], 'pen': .28, 'angle_deg': 135.0, 'pitch_pt': 3.0})
+        self.assertEqual(black['color'], [0, 0, 0])
+        self.assertAlmostEqual(black['angle_deg'], 45.0, places=1)
+        self.assertAlmostEqual(black['pitch_pt'], 1.6, places=2)
+        mp.validate_operator_profile(style)
+        self.assertEqual(style['profile']['monolith_fill_gray'], mp.default_profile()['monolith_fill_gray'])
+        self.assertEqual(preview['rejected_samples'], [])
+        self.assertEqual([w['code'] for w in preview['warnings']], ['concrete_hatch_black'])
+        self.assertEqual(preview['field_sources']['concrete_hatch_signatures'], 'samples')
+        monolith = preview['classes']['monolith']
+        self.assertEqual(monolith['hatch_signatures'], signatures)
+        # 13 lines per hatch page: violet 13 + near duplicate 13 (same signature by tolerance); black 13
+        self.assertEqual(monolith['hatch_segments'], 13 * 3)
+
+    def test_nearby_signatures_are_deduplicated(self):
+        style, _ = self.run_samples([sample('monolith', 90, 70), sample('monolith', 290, 70)])
+        self.assertEqual(len(style['profile']['concrete_hatch_signatures']), 1)
+
+    def test_other_angle_is_another_signature(self):
+        style, _ = self.run_samples([sample('monolith', 90, 70), sample('monolith', 290, 170)])
+        self.assertEqual(sorted(s['angle_deg'] for s in style['profile']['concrete_hatch_signatures']), [90.0, 135.0])
+
+    def test_fill_and_hatch_together(self):
+        style, preview = self.run_samples([sample('monolith', 90, 70), sample('monolith', 470, 70)])
+        self.assertEqual(style['profile']['monolith_fill_gray'], [.42])
+        self.assertEqual(len(style['profile']['concrete_hatch_signatures']), 1)
+        self.assertEqual(preview['warnings'], [])
+
+    def test_too_few_lines_is_rejected_with_new_reason(self):
+        style, preview = self.run_samples([sample('monolith', 410, 300), sample('monolith', 90, 70)])
+        self.assertEqual([r['reason'] for r in preview['rejected_samples']], ['no_fill_or_hatch_at_point'])
+        self.assertEqual(len(style['profile']['concrete_hatch_signatures']), 1)
+
+    def test_negative_with_same_signature_conflicts(self):
+        _, preview = self.run_samples([sample('monolith', 90, 70), sample('monolith', 290, 70, negative=True)])
+        self.assertEqual([w['code'] for w in preview['warnings']], ['conflict'])
+
+    def test_only_hatch_sample_builds_profile_and_exit_code(self):
+        samples = self.dir / 's.json'
+        samples.write_text(json.dumps(samples_doc([sample('monolith', 90, 70)])), encoding='utf-8')
+        self.assertEqual(ss.main(['--pdf', str(self.pdf), '--samples', str(samples), '--out', str(self.dir / 'o')]), 0)
+
+    def test_more_than_eight_signatures_are_truncated_with_warning(self):
+        document = fitz.open()
+        page = document.new_page(width=W, height=H)
+        items = []
+        for k in range(9):
+            hatch_page(page, 10 + k * 60, 20, 60 + k * 60, 80, (k / 10, 0, 0), .28, 20 * k, 1.5 + .35 * k, length=20)
+            items.append(sample('monolith', 35 + k * 60, 50))
+        path = self.dir / 'many.pdf'
+        document.save(str(path))
+        document.close()
+        style, preview = ss.run(str(path), samples_doc(items))
+        self.assertEqual(len(style['profile']['concrete_hatch_signatures']), 8)
+        self.assertIn('concrete_hatch_truncated', [w['code'] for w in preview['warnings']])
+
+
+class HatchSignatureFieldTests(unittest.TestCase):
+    @staticmethod
+    def check(value):
+        body = {'concrete_hatch_signatures': value}
+        mp.check_hatch_signatures(body, 'профиль')
+
+    def test_good_values(self):
+        self.check([])
+        self.check([{'color': [0, 0, 0], 'pen': .28, 'angle_deg': 0.0, 'pitch_pt': 1.6}])
+        self.check([{'color': [.1, .2, .3], 'pen': 1, 'angle_deg': 179.9, 'pitch_pt': 4}] * 8)
+
+    def test_bad_values(self):
+        good = {'color': [0, 0, 0], 'pen': .28, 'angle_deg': 45.0, 'pitch_pt': 1.6}
+        bad = [None, {}, [good] * 9, ['x'], [{**good, 'extra': 1}], [{k: v for k, v in good.items() if k != 'pen'}],
+               [{**good, 'color': [0, 0]}], [{**good, 'color': [0, 0, 1.2]}], [{**good, 'color': 'black'}],
+               [{**good, 'pen': 0}], [{**good, 'pen': True}], [{**good, 'angle_deg': 180}], [{**good, 'angle_deg': -1}],
+               [{**good, 'pitch_pt': 0}], [{**good, 'pitch_pt': float('nan')}]]
+        for value in bad:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.check(value)
+
+    def test_operator_profile_requires_field_and_templates_have_it(self):
+        template = mp.load_template()
+        for profile in template['profiles']:
+            self.assertEqual(profile['concrete_hatch_signatures'], [])
+        self.assertIn('concrete_hatch_signatures', mp.OPERATOR_FIELDS)
+
+
+class ShaftOutlineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        document = fitz.open()
+        page = document.new_page(width=W, height=H)
+        page.draw_rect(fitz.Rect(50, 50, 100, 100), color=(0, 0, 0), fill=None, width=.5)       # 2500 pt2 outline
+        page.draw_rect(fitz.Rect(300, 300, 301, 301), color=(0, 0, 0), fill=None, width=.5)     # too small
+        page.draw_polyline([(200, 50), (250, 50), (250, 100), (200, 100), (200.2, 50.1)], color=(0, 0, 0), width=.5)
+        page.draw_polyline([(400, 50), (450, 50), (450, 100)], color=(0, 0, 0), width=.5)       # open
+        page.draw_rect(fitz.Rect(50, 200, 100, 250), color=None, fill=(.754, .754, .754))
+        self.pdf = self.dir / 'shaft.pdf'
+        document.save(str(self.pdf))
+        document.close()
+
+    def test_outline_only_is_not_a_signature(self):
+        style, preview = ss.run(str(self.pdf), samples_doc([sample('shaft', 75, 75), sample('shaft', 225, 75),
+                                                             sample('shaft', 75, 225)]))
+        self.assertEqual([row['sample']['index'] for row in preview['outline_only_samples']], [0, 1])
+        self.assertEqual({row['reason'] for row in preview['outline_only_samples']}, {'shaft_outline_only'})
+        self.assertAlmostEqual(preview['outline_only_samples'][0]['area_pt2'], 2500)
+        self.assertEqual(preview['rejected_samples'], [])
+        self.assertEqual(style['profile']['shaft_fill_gray'], [.754])
+        self.assertEqual([w['code'] for w in preview['warnings']], ['shaft_outline_only'])
+
+    def test_only_outline_gives_no_profile(self):
+        samples = samples_doc([sample('shaft', 75, 75)])
+        style, preview = ss.run(str(self.pdf), samples)
+        self.assertIsNone(style)
+        self.assertEqual(len(preview['outline_only_samples']), 1)
+
+    def test_no_contour_keeps_no_fill_at_point(self):
+        for point in ((425, 80), (300.5, 300.5), (550, 350)):
+            _, preview = ss.run(str(self.pdf), samples_doc([sample('shaft', *point), sample('shaft', 75, 225)]))
+            self.assertEqual([r['reason'] for r in preview['rejected_samples']], ['no_fill_at_point'], point)
+            self.assertEqual(preview['outline_only_samples'], [])
+
+
+def arc_points(cx, cy, r, start_deg, end_deg, count):
+    return [(cx + r * math.cos(math.radians(start_deg + (end_deg - start_deg) * i / (count - 1))),
+             cy + r * math.sin(math.radians(start_deg + (end_deg - start_deg) * i / (count - 1)))) for i in range(count)]
+
+
+class DoorSegmentsTests(unittest.TestCase):
+    HINGE = (200.0, 300.0)
+    RADIUS = 40.0
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        document = fitz.open()
+        page = document.new_page(width=W, height=H)
+        # quarter arc, every segment is its own path, pen .25, not a single curve
+        points = arc_points(*self.HINGE, self.RADIUS, -90, 0, 12)
+        for a, b in zip(points, points[1:]):
+            page.draw_line(a, b, color=(0, 0, 0), width=.25)
+        page.draw_line(self.HINGE, (self.HINGE[0], self.HINGE[1] - self.RADIUS), color=(0, 0, 0), width=.25)  # leaf
+        # colinear short pieces: never an arc
+        for k in range(6):
+            page.draw_line((400 + k * 10, 100), (410 + k * 10, 100), color=(0, 0, 0), width=.25)
+        self.pdf = self.dir / 'door.pdf'
+        document.save(str(self.pdf))
+        document.close()
+
+    def run_samples(self, items):
+        return ss.run(str(self.pdf), samples_doc(items))
+
+    def test_arc_from_segments_of_different_paths(self):
+        mid = arc_points(*self.HINGE, self.RADIUS, -90, 0, 3)[1]
+        style, preview = self.run_samples([sample('door', *mid)])
+        self.assertEqual(preview['rejected_samples'], [])
+        self.assertTrue(style['profile']['door_stitch_segments'])
+        self.assertEqual(style['profile']['door_pen_max_width'], .3)
+        self.assertEqual(preview['warnings'], [])
+
+    def test_click_near_hinge_inside_sector(self):
+        click = (self.HINGE[0] + 8, self.HINGE[1] - 8)
+        style, preview = self.run_samples([sample('door', *click)])
+        self.assertEqual(preview['rejected_samples'], [])
+        self.assertTrue(style['profile']['door_stitch_segments'])
+
+    def test_hit_kinds(self):
+        with fitz.open(str(self.pdf)) as document:
+            sheet = ss.Sheet(document[0])
+        on_arc = arc_points(*self.HINGE, self.RADIUS, -90, 0, 3)[1]
+        self.assertEqual(ss._sample_door(sheet, *on_arc)['hit'], 'arc')
+        inside = ss._sample_door(sheet, self.HINGE[0] + 8, self.HINGE[1] - 8)
+        self.assertEqual((inside['hit'], inside['arc']), ('sector', 'segments'))
+
+    def test_click_outside_sector_is_rejected(self):
+        for point in ((self.HINGE[0] - 15, self.HINGE[1] + 15), (self.HINGE[0] + 70, self.HINGE[1] - 70),
+                      (self.HINGE[0] - 30, self.HINGE[1] - 8), (420, 100)):
+            _, preview = self.run_samples([sample('door', *point), sample('monolith', 10, 10)])
+            self.assertEqual([r['reason'] for r in preview['rejected_samples']][:1], ['no_arc_at_point'], point)
+
+    def test_sector_margin_is_ten_degrees(self):
+        angle = math.radians(5)       # 5 deg past the end of the arc (0 deg), inside the margin
+        inside = (self.HINGE[0] + 20 * math.cos(angle), self.HINGE[1] + 20 * math.sin(angle))
+        angle = math.radians(15)      # beyond the margin
+        outside = (self.HINGE[0] + 20 * math.cos(angle), self.HINGE[1] + 20 * math.sin(angle))
+        with fitz.open(str(self.pdf)) as document:
+            sheet = ss.Sheet(document[0])
+        self.assertEqual(ss._sample_door(sheet, *inside)['hit'], 'sector')
+        with self.assertRaises(ss.Reject):
+            ss._sample_door(sheet, *outside)
+
+    def test_thick_pen_still_warns(self):
+        document = fitz.open()
+        page = document.new_page(width=W, height=H)
+        points = arc_points(100, 100, 40, 0, 90, 12)
+        for a, b in zip(points, points[1:]):
+            page.draw_line(a, b, color=(0, 0, 0), width=.6)
+        path = self.dir / 'thick.pdf'
+        document.save(str(path))
+        document.close()
+        mid = arc_points(100, 100, 40, 0, 90, 3)[1]
+        style, preview = ss.run(str(path), samples_doc([sample('door', *mid)]))
+        self.assertTrue(style['profile']['door_stitch_segments'])
+        self.assertEqual([w['code'] for w in preview['warnings']], ['door_stitch_unknown'])
 
 
 if __name__ == '__main__':
