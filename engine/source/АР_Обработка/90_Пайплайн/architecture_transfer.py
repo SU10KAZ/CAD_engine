@@ -624,6 +624,9 @@ def run_view(page,drawings,record,region,view,run,root):
                     (fixed if fixed is not None else region).get('source_profile_connection_review',False)))
             bays,warnings=fresh_bays(page,drawings,region['core'],context_crop,scale);job['issues']+=warnings
             data=plan_layers.analyze(False,view_context=context,window_bays=bays,persist=False)
+        # Статистика оформления страницы (подписи штриховок и заливок) — отдельный файл, раньше сцены и DXF.
+        hatch_statistics=context.pop('hatch_signatures',None)
+        if hatch_statistics is not None:p.write_json(folder/'hatch_signatures.json',{**hatch_statistics,'view':view})
         with gzip.open(folder/'Промежуточная_геометрия.json.gz','wt',encoding='utf-8')as stream:json.dump(data,stream,ensure_ascii=False,separators=(',',':'))
         raster_check=None
         if data['summary'].get('source_fill_clip_corrections'):

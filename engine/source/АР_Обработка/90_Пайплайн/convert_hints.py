@@ -3,7 +3,11 @@
 Формат `quantor.cad_convert_hints.v1`::
 
     {"schema": "quantor.cad_convert_hints.v1", "page": 1,
-     "hints": [{"id": "ai-1", "type": "missing_wall|missing_door", "bbox_pt": [x0, y0, x1, y1], "comment": "..."}]}
+     "hints": [{"id": "ai-1", "type": "missing_wall|missing_door", "bbox_pt": [x0, y0, x1, y1], "comment": "..."}],
+     "hatch_classes": [{"signature_id": "a1b2c3", "color": [r, g, b], "pen_pt": 0.28, "angle_deg": 135, "pitch_pt": 4.5,
+                        "class": "monolith|masonry|ignore"}]}
+
+`hatch_classes` (необязательно, до 20) — классы подписей штриховки белой заливки; при них `hints` может быть пустым.
 
 `bbox_pt` лежит в пространстве отображаемой страницы PDF (пункты, начало слева сверху, с учётом поворота страницы):
 в том же, что `crop_pdf_display_pt` вида и рамки замечаний портала. Рамка задаёт только область поиска: в ней
@@ -20,6 +24,9 @@ SCHEMA='quantor.cad_convert_hints.v1'
 ERROR_PREFIX='Подсказки преобразования'
 HINT_TYPES=('missing_wall','missing_door')
 MAX_HINTS=200
+MAX_HATCH_CLASSES=20
+HATCH_CLASSES=('monolith','masonry','ignore')
+HATCH_CLASS_FIELDS={'signature_id','color','pen_pt','angle_deg','pitch_pt','class'}
 MAX_ID_LENGTH=100
 MAX_COMMENT_LENGTH=2000
 MARGIN_PT=5.0
@@ -60,15 +67,34 @@ def _number(value):
     return type(value) in (int,float) and math.isfinite(value)
 
 
+def _validate_hatch_classes(values):
+    """hatch_classes: до 20 объектов {signature_id?, color, pen_pt, angle_deg, pitch_pt, class}; без поля — пустой список."""
+    if values is None:return[]
+    if not isinstance(values,list) or not 1<=len(values)<=MAX_HATCH_CLASSES:_fail(f'hatch_classes — список из 1..{MAX_HATCH_CLASSES} классов.')
+    for item in values:
+        if not isinstance(item,dict) or set(item)-HATCH_CLASS_FIELDS:_fail('класс подписи — объект с полями signature_id, color, pen_pt, angle_deg, pitch_pt, class.')
+        color=item.get('color')
+        if not isinstance(color,list) or len(color)!=3 or not all(_number(v) and 0<=v<=1 for v in color):_fail('color — три числа 0..1.')
+        if not(_number(item.get('pen_pt')) and item['pen_pt']>0):_fail('pen_pt — число больше 0.')
+        if not(_number(item.get('angle_deg')) and 0<=item['angle_deg']<180):_fail('angle_deg — число 0..<180.')
+        if not(_number(item.get('pitch_pt')) and item['pitch_pt']>0):_fail('pitch_pt — число больше 0.')
+        if item.get('class') not in HATCH_CLASSES:_fail('class — monolith, masonry или ignore.')
+        ident=item.get('signature_id')
+        if ident is not None and(not isinstance(ident,str) or not 0<len(ident)<=MAX_ID_LENGTH):_fail('signature_id — строка до 100 символов.')
+    return values
+
+
 def validate(raw):
     """Проверяет файл подсказок; возвращает его как есть. Любое нарушение — ValueError с префиксом ERROR_PREFIX."""
     if not isinstance(raw,dict):_fail('ожидается объект.')
     if raw.get('schema')!=SCHEMA:_fail(f'schema должна быть {SCHEMA}.')
-    if set(raw)-{'schema','page','hints'}:_fail('лишние поля верхнего уровня.')
+    if set(raw)-{'schema','page','hints','hatch_classes'}:_fail('лишние поля верхнего уровня.')
     page=raw.get('page')
     if type(page) is not int or page<1:_fail('page — номер страницы PDF с 1.')
-    hints=raw.get('hints')
-    if not isinstance(hints,list) or not 1<=len(hints)<=MAX_HINTS:_fail(f'hints — список из 1..{MAX_HINTS} рамок.')
+    classes=_validate_hatch_classes(raw.get('hatch_classes'))
+    hints=raw.get('hints',[]if classes else None)
+    if not isinstance(hints,list) or not(0 if classes else 1)<=len(hints)<=MAX_HINTS:
+        _fail(f'hints — список из {0 if classes else 1}..{MAX_HINTS} рамок.')
     seen=set()
     for item in hints:
         if not isinstance(item,dict):_fail('рамка должна быть объектом.')
@@ -93,14 +119,18 @@ def hint_box(hint):
 def new_state(hints,crop):
     """Состояние применения подсказок к одному виду: строка отчёта на каждую рамку страницы."""
     view=box(*crop);rows=[]
-    for hint in hints['hints']:
+    for hint in hints.get('hints',[]):
         row={'id':hint['id'],'type':hint['type'],'status':'no_candidate','added':0,'reason':''}
         if hint['type'] not in HINT_TYPES:
             row.update(status='unsupported',reason=f'тип {hint["type"]} не поддерживается')
         elif not hint_box(hint).intersects(view):
             row['reason']='рамка вне области плана этого вида'
         rows.append(row)
-    return {'rows':rows,'walls':[],'doors':[]}
+    # Строка на каждый класс подписи: сколько регионов страницы и какая площадь взята (заполняет plan_layers).
+    classes=[{'id':f'hatch_class:{number}','type':'hatch_class','signature_id':item.get('signature_id'),'class':item['class'],
+              'status':'no_candidate','added':0,'area_mm2':0.0,'reason':''}
+             for number,item in enumerate(hints.get('hatch_classes')or[],1)]
+    return {'rows':rows,'walls':[],'doors':[],'classes':classes}
 
 
 def _report_row(state,hint):
@@ -108,7 +138,7 @@ def _report_row(state,hint):
 
 
 def _active(state,hints,kind):
-    for hint in hints['hints']:
+    for hint in hints.get('hints',[]):
         if hint['type']==kind and _report_row(state,hint)['status']=='no_candidate' and not _report_row(state,hint)['reason']:
             yield hint
 
@@ -252,4 +282,7 @@ def finalize(state,data,scene):
             row.pop('ids',None)
             row.update(status='no_candidate',
                        reason='найденное не вошло в итоговую геометрию (блок двери или слой кладки)')
-    return [{k:v for k,v in row.items()}for row in state['rows']]
+    for row in state['classes']:
+        if row['added']:row['status']='applied'
+        else:row['reason']='регион с такой штриховкой на этом виде не найден'
+    return [{k:v for k,v in row.items()}for row in state['rows']]+[dict(row)for row in state['classes']]

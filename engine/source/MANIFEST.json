@@ -16,7 +16,7 @@
     "АР_Обработка/90_Пайплайн/architecture_pass.py": "5b5911574bbf2c7e071232a7cc989f7cc727b06c0625a42a13fb9e9c6d4a047f",
     "АР_Обработка/90_Пайплайн/architecture_retry.py": "b9eead14fdfd45b0861674ac39a346cbc3a0f0c692f618729f5f45fd3e644c89",
     "АР_Обработка/90_Пайплайн/architecture_source_retry.py": "7586e32df375ec0fb4e8782dfe22967f05c047083b908b6196c85e74def0f317",
-    "АР_Обработка/90_Пайплайн/architecture_transfer.py": "92f384bdc58fdf6386af392175d29ac57d205c6f884cc87a9bde1cbda1a7963c",
+    "АР_Обработка/90_Пайплайн/architecture_transfer.py": "2d0b7f1954e19b41691c1bbd90c80654c516d7900e78c118099e65c322bbc936",
     "АР_Обработка/90_Пайплайн/area_geometry.py": "49c9c2fb8325b5986ddd0d37441c52b3ea07fe319a9843534bdf5d567cbce779",
     "АР_Обработка/90_Пайплайн/benchmark_models.py": "83277ab3d330fc272a7039ad1f64d4d1ef948ef3752153e4ce79fe5161b9d172",
     "АР_Обработка/90_Пайплайн/black_hatched_underlays.py": "09d9f8ff4efc2ed5a781b33701ed1dc9136cc6c81259d40729065b7e5c7bde9e",
@@ -31,7 +31,7 @@
     "АР_Обработка/90_Пайплайн/construction_sequence.py": "3fc9abc44dc87a02be795f9f9bb13a947cd8f169b2ea5d150773e437979cb8ab",
     "АР_Обработка/90_Пайплайн/contour_walls.py": "711dcc6fd601c99c3884d5d1dd3f06a0b9dfab1a65442ebc99672fd1df8be533",
     "АР_Обработка/90_Пайплайн/convert_dwg.py": "64aa0cb423bb9ad02a26065c3e786d72b4f71ff54ce9e97ea11f38cad545b509",
-    "АР_Обработка/90_Пайплайн/convert_hints.py": "78b8b5c5e803d6836381b5b9975f68102e93f78dd300dacfdda50c7600a38f99",
+    "АР_Обработка/90_Пайплайн/convert_hints.py": "846d6081935a3cf6ebb95dd1ce6a5f1cd3d4bfcae37c9a350ca94ddb5194d92b",
     "АР_Обработка/90_Пайплайн/corpus_audit.py": "1da6c46124843519cf5a467b963b971b718d5eb1009baadb57ee9b841014a3f5",
     "АР_Обработка/90_Пайплайн/door_assemblies.py": "3915eacf42c7f7542735522d6bfb368fe58517608e5590c4839fa4e39f754c2b",
     "АР_Обработка/90_Пайплайн/door_detector.py": "fe68e79fa9cdc423bddafc8fa60c4b4127b3323d760840d5c015ce063e234875",
@@ -85,7 +85,7 @@
     "АР_Обработка/90_Пайплайн/pdf_job_monitor/Запустить_монитор.cmd": "a8a1eed4c88f1029a92aef2f109d9fa258b3d17eadda8d1c6154c547d7fbf94b",
     "АР_Обработка/90_Пайплайн/pilot.py": "e9884f866b1d8467140b68bf13bc0c02d4582c0f04a30791c7d86afea644924d",
     "АР_Обработка/90_Пайплайн/pipeline.py": "675466c265114be17a5345e9b4ac4967f4d857cdf47a3623abb42ba019c339f9",
-    "АР_Обработка/90_Пайплайн/plan_layers.py": "53200edabd1eb5ce7ee259eb45f50cba693e04ab41706166e60f84c01c15d3b5",
+    "АР_Обработка/90_Пайплайн/plan_layers.py": "250efb10c5aea53d7657d81f179ed271acae2797d9406699bafe2177217bb421",
     "АР_Обработка/90_Пайплайн/plan_review_history.py": "5c82be7cca6e85ef2920a3297971514ce8847f4232b04a11838772583f789b27",
     "АР_Обработка/90_Пайплайн/plan_ui/Проверка_плана.css": "31fb6caded07a05852100b0e717d24aa07ae99df7d78e2fe772078e958acbe55",
     "АР_Обработка/90_Пайплайн/plan_ui/Проверка_плана.html": "370b2b6c8201f4122ba1a47e22e3eecf8246353dd7b872638f5adb03916d751d",
@@ -190,6 +190,7 @@
     "АР_Обработка/90_Пайплайн/tests/test_door_stitching.py": "55b55f628ae16bd869aeaaa2e5b717ed65028e6d8507668b51ec1c15b0d1048e",
     "АР_Обработка/90_Пайплайн/tests/test_glazing_review.py": "21e0ed3efe092eb23b5a75ceee090b38d355906d81cea2f376ec21f5824d40c8",
     "АР_Обработка/90_Пайплайн/tests/test_graphic_variants.py": "776c1ad02033045d3d035cbed84db5257be7a06b8c3dbe69f469d604d24619ea",
+    "АР_Обработка/90_Пайплайн/tests/test_hatch_classes.py": "984d3e9f22845b47fd887e7669965745040603e94a71e66718f5af3c0d675f25",
     "АР_Обработка/90_Пайплайн/tests/test_hatched_face_strips.py": "223f56b9a2c1eda36b658b2c3aee2368c9cd4bb66d1bec82d3cc42c5e23fb3d6",
     "АР_Обработка/90_Пайплайн/tests/test_masonry_thickness.py": "87223930db31b2e86593b4a5b8f4ecea9174f2be6cb5a782382e94dc16f6f2c4",
     "АР_Обработка/90_Пайплайн/tests/test_material_profiles.py": "efd4eb1fb070505b67de81a97c25a828ccccbc866a815982cfe846d7cb5d2d23",
@@ -380,7 +381,7 @@
       "reason": "Exclude runtime scratch"
     },
     "АР_Обработка/90_Пайплайн/plan_layers.py": {
-      "included_sha256": "53200edabd1eb5ce7ee259eb45f50cba693e04ab41706166e60f84c01c15d3b5",
+      "included_sha256": "250efb10c5aea53d7657d81f179ed271acae2797d9406699bafe2177217bb421",
       "reason": "Remove fixed pilot rectangle; retain explicit per-view crop and use full page as fallback"
     },
     "АР_Обработка/90_Пайплайн/templates/facade-glazing-profile-v1.json": {
