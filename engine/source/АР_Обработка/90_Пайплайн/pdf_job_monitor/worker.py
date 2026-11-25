@@ -135,6 +135,15 @@ def read_operator_style_profile(job):
     return raw
 
 
+def read_operator_convert_hints(job):
+    """Optional job.json field operator_convert_hints: a quantor.cad_convert_hints.v1 object; None when absent."""
+    raw = job.get('operator_convert_hints')
+    if raw is None:
+        return None
+    import convert_hints
+    return convert_hints.validate(raw)
+
+
 def page_records(inventory, pages, operator_pages):
     """Records for run_view. Operator-chosen pages may be any page of the PDF, not only plan sheets."""
     listed = {r['pdf_page']: r for r in inventory['pages']}
@@ -171,6 +180,9 @@ def run_attempt(upload, attempt, pages_text):
     eligible = page_records(inventory, pages, operator_pages is True)
     operator_scales = read_operator_scales(job)
     style_profile = read_operator_style_profile(job)
+    convert_hints = read_operator_convert_hints(job)
+    if convert_hints is not None and convert_hints['page'] not in pages:
+        raise ValueError('Подсказки преобразования: страница подсказок не входит в задание.')
     pipeline.write_json(attempt / 'Перечень_листов.json', inventory)
 
     protected_before = transfer.protected_checks(baseline)
@@ -189,6 +201,8 @@ def run_attempt(upload, attempt, pages_text):
     if style_profile is not None:
         import material_profiles
         run['operator_style_profile'] = material_profiles.operator_profile_info(style_profile)
+    if convert_hints is not None:
+        run['operator_convert_hints'] = convert_hints
     review_scopes = json.loads(Path(__file__).with_name('upload_review_scopes.json').read_bytes())
     run['upload_review_scopes'] = review_scopes.get(source_sha, {})
     scale_scope = run['upload_review_scopes'].get('scale_controls')
@@ -285,7 +299,7 @@ if __name__ == '__main__':
         views = json.loads(previous.read_bytes()).get('views', []) if previous.is_file() else []
         safe_error = str(error) if type(error) is ValueError and str(error).startswith(
             ('Для запуска', 'Запуск требует', 'Перечень листов', 'Задание содержит', 'Число страниц',
-             'Локальный допуск', 'Версия движка изменилась', 'Калибровка масштаба')) else 'Обработка прервана. Проверьте журнал задания.'
+             'Локальный допуск', 'Версия движка изменилась', 'Калибровка масштаба', 'Подсказки преобразования')) else 'Обработка прервана. Проверьте журнал задания.'
         write_events(output, {'status': 'error', 'stage': 'Задание остановлено', 'error': safe_error,
                               'views': views, 'artifacts': []})
         exit_code = 1

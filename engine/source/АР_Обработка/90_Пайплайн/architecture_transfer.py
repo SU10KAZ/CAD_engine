@@ -611,6 +611,11 @@ def run_view(page,drawings,record,region,view,run,root):
         crop=fixed['analysis_crop']if fixed else region.get('analysis_crop')or analysis_region(region['core'],region['crop'],scale)
         context={'pdf_page':record['pdf_page'],'printed_sheet':record.get('printed_sheet'),'crop_pdf_display_pt':crop,
                  'calibration':{'mm_per_pdf_point':scale,'status':status},'cladding_reference_color':REFERENCE_COLOR,'plan_title':record['title']}
+        hint_state=None
+        if run.get('operator_convert_hints',{}).get('page')==record['pdf_page']:
+            import convert_hints
+            hint_state=convert_hints.new_state(run['operator_convert_hints'],crop)
+            context.update(convert_hints=run['operator_convert_hints'],convert_hints_state=hint_state)
         with stage('geometry'),recognition_only(),report_to(subprogress):
             from source_profile_connections import prepare_from_pdf,review_enabled
             profile_connections=prepare_from_pdf(page,crop,scale=scale,scale_status=status,
@@ -736,6 +741,8 @@ def run_view(page,drawings,record,region,view,run,root):
             source.save(folder/'Исходник.png')
             Image.alpha_composite(source.convert('RGBA'),scene.overlays(render_crop,source.size,factor)).convert('RGB').save(folder/'Распознано.png')
             cad=cad_export(data,scene,folder,require_geometry=run.get('require_nonempty_dxf',False))
+            if hint_state is not None:
+                checks['hints_applied']=convert_hints.finalize(hint_state,data,scene);p.write_json(folder/'Контроль.json',checks)
             p.write_json(folder/'Контроль_CAD.json',cad)
             write_door_schedule(folder/'Дверные_блоки.csv',data['door_assemblies'])
             if data.get('gate_assemblies'):write_door_schedule(folder/'Ворота.csv',data['gate_assemblies'])
