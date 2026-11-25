@@ -107,6 +107,58 @@ class WallPairTests(unittest.TestCase):
         self.assertEqual([q['nominal_mm'] for q in found], [100])
 
 
+class BoxLimitTests(unittest.TestCase):
+    def pairs(self, count, step_pt=12):
+        rows = []
+        gap = 100 / K
+        for i in range(count):
+            y = 20 + i * step_pt
+            rows += [stroke((10, y), (110, y), 2 * i + 1), stroke((10, y + gap), (110, y + gap), 2 * i + 2)]
+        return rows
+
+    def run_walls(self, rows, bbox):
+        data = hints(hint('a', bbox=bbox))
+        state = ch.new_state(data, (0, 0, 2000, 2000))
+        return ch.apply_walls(state, data, rows, K, Polygon()), state['rows'][0]
+
+    def test_normal_box_with_one_wall_gets_a_candidate(self):
+        result, row = self.run_walls(self.pairs(1), (20, 10, 60, 50))
+        self.assertEqual(len(result), 1)
+        self.assertEqual((row['added'], row['pending']), (1, True))
+
+    def test_long_box_is_too_large(self):
+        result, row = self.run_walls(self.pairs(1), (0, 0, 400, 20))
+        self.assertEqual(result, [])
+        self.assertEqual((row['status'], row['added']), ('too_large', 0))
+        self.assertIn('мм', row['reason'])
+
+    def test_large_area_with_short_sides_is_too_large(self):
+        # 160 x 160 пт = 5.6 x 5.6 м: стороны допустимы, площадь 31 м2 нет
+        result, row = self.run_walls(self.pairs(1), (0, 0, 160, 160))
+        self.assertEqual(result, [])
+        self.assertEqual(row['status'], 'too_large')
+
+    def test_eight_candidates_are_ambiguous_and_nothing_is_added(self):
+        result, row = self.run_walls(self.pairs(8), (0, 0, 50, 110))
+        self.assertEqual(result, [])
+        self.assertEqual((row['status'], row['added']), ('ambiguous', 0))
+        self.assertIn('8', row['reason'])
+
+    def test_six_candidates_are_still_added(self):
+        result, row = self.run_walls(self.pairs(6), (0, 0, 50, 80))
+        self.assertEqual((len(result), row['added']), (6, 6))
+
+    def test_loose_thickness_tolerance_is_gone(self):
+        # 120 мм от номинала 100 - это ±20 мм: раньше проходило (±25), теперь нет (±12)
+        gap = 120 / K
+        rows = [stroke((10, 50), (110, 50), 1), stroke((10, 50 + gap), (110, 50 + gap), 2)]
+        self.assertEqual(ch.find_wall_pairs(rows, K, box(0, 0, 200, 200), Polygon()), [])
+
+    def test_pair_shorter_than_300_mm_is_rejected(self):
+        self.assertEqual(ch.find_wall_pairs(
+            [stroke((10, 50), (18, 50), 1), stroke((10, 52.8), (18, 52.8), 2)], K, box(0, 0, 200, 200), Polygon()), [])
+
+
 class StateTests(unittest.TestCase):
     def test_unsupported_and_out_of_view_rows(self):
         data = hints(hint('a'), hint('b', 'missing_window'), hint('c', bbox=(900, 900, 950, 950)))
@@ -166,7 +218,7 @@ class DoorTests(unittest.TestCase):
         self.assertEqual(ch.apply_doors(state, data, arcs_only, K, None, [], 1), [])
 
 
-def make_fixture(path, rotate=0):
+def make_fixture(path, rotate=0, thin=False):
     import smoke
     import pymupdf
     smoke.make_pdf(path, dimensions=True, linework=True)
@@ -175,6 +227,9 @@ def make_fixture(path, rotate=0):
         t = 200 / K
         page.draw_line((120, 460), (400, 460), color=(0, 0, 0), width=.5)
         page.draw_line((120, 460 + t), (400, 460 + t), color=(0, 0, 0), width=.5)
+        if thin:  # пара тонких линий (мебель, размеры): не стеновой класс пера
+            page.draw_line((120, 520), (400, 520), color=(0, 0, 0), width=.1)
+            page.draw_line((120, 520 + t), (400, 520 + t), color=(0, 0, 0), width=.1)
         r = 900 / K
         th = 40 / K
         hx, hy = 560, 370
@@ -191,11 +246,11 @@ def make_fixture(path, rotate=0):
     out.replace(path)
 
 
-def run_worker(root, name, hint_data=None, rotate=0, raw_hints=None):
+def run_worker(root, name, hint_data=None, rotate=0, raw_hints=None, thin=False):
     directory = root / 'jobs' / name
     attempt = directory / 'attempt-1'
     attempt.mkdir(parents=True)
-    make_fixture(directory / 'input.pdf', rotate)
+    make_fixture(directory / 'input.pdf', rotate, thin)
     job = {'id': name, 'status': 'running', 'attempt': 1, 'pages': [1],
            'operator_scales': {'1': {'mm_per_pt': K, 'calibration_id': 'cal'}}}
     if hint_data is not None:
@@ -253,6 +308,16 @@ class WorkerTests(unittest.TestCase):
         layers = dxf_layers(attempt)
         self.assertEqual(layers.get('01_КЛАДКА_200'), 1)
         self.assertEqual(layers.get('03_ДВЕРИ_БЛОКИ'), 1)
+
+    def test_thin_pen_lines_are_not_taken_and_big_box_is_too_large(self):
+        data = hints(hint('thin', 'missing_wall', (200, 510, 260, 535)),
+                     hint('big', 'missing_wall', (100, 300, 560, 560)),
+                     hint('w', 'missing_wall', (200, 450, 260, 475)))
+        process, attempt = run_worker(self.root, 'thin', data, thin=True)
+        self.assertEqual(process.returncode, 0, process.stderr[-1500:])
+        report = {q['id']: (q['status'], q['added']) for q in self.checks(attempt)['hints_applied']}
+        self.assertEqual(report, {'thin': ('no_candidate', 0), 'big': ('too_large', 0), 'w': ('applied', 1)})
+        self.assertEqual(dxf_layers(attempt).get('01_КЛАДКА_200'), 1)
 
     def test_rotated_page_uses_displayed_coordinates(self):
         data = hints(hint('w', 'missing_wall', (325, 200, 350, 260)),

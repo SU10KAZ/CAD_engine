@@ -726,7 +726,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     if hint_state is not None:
         # Подсказки проверяющего (convert_hints.py): без них эта ветка не выполняется.
         import convert_hints
-        masonry.extend(convert_hints.apply_walls(hint_state,context['convert_hints'],black_strokes,scale,
+        masonry.extend(convert_hints.apply_walls(hint_state,context['convert_hints'],wall_strokes+thin_wall_strokes,scale,
             unary_union([shape(row['geometry'])for row in(*masonry,*concrete,*insulation)])))
     restored_columns=restore_split_columns(concrete,masonry,wall_index,scale,extras.get('split_columns'),concrete_index)
     if restored_columns:concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))

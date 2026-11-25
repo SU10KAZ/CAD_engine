@@ -24,16 +24,20 @@ MAX_ID_LENGTH=100
 MAX_COMMENT_LENGTH=2000
 MARGIN_PT=5.0
 
-# Обычные пороги (для сравнения): contour_walls.py — длина от 350 мм, номиналы 80/100/200 ±12 мм, штриховка обязательна;
+# Обычные пороги (для сравнения): contour_walls.py — длина от 350 мм, номиналы 80/100/200 ±12 мм, штриховка обязательна
+# (подсказка: тот же допуск ±12 мм, длина от 300 мм, только линии «стенового» класса — см. apply_walls);
 # door-swing-v1 — дуга 84..96 градусов, радиус 330..1850 мм, остаточное отклонение 1.5 мм / 0.3 %.
 WALL_RULES={
     'nominal_thickness_mm':(80,100,200),
-    'thickness_tolerance_mm':25.0,
-    'minimum_length_mm':150.0,
+    'thickness_tolerance_mm':12.0,
+    'minimum_length_mm':300.0,
     'parallel_tolerance_deg':3.0,
     'minimum_area_mm2':3000.0,
     'claimed_overlap_limit':.3,
     'template_id':'convert-hint-wall-pair-v1',
+    'box_max_long_side_mm':6000.0,
+    'box_max_area_mm2':12_000_000.0,
+    'max_candidates_per_box':6,
 }
 DOOR_CIRCLE={
     'radius_min_mm':250,
@@ -112,7 +116,7 @@ def _active(state,hints,kind):
 def find_wall_pairs(strokes,scale,region,claimed,rules=WALL_RULES):
     """Пары параллельных исходных линий без штриховки: полоса между ними — кандидат в стену.
 
-    Номинал толщины — тот же набор, что у классов кладки; допуск шире обычного. Линии берутся целиком, рамка отбирает
+    Номинал толщины — тот же набор, что у классов кладки, допуск тот же, что у обычного прохода. Линии берутся целиком, рамка отбирает
     только те из них, что в неё попадают; полоса — общая часть двух линий по их оси.
     """
     segments=[]
@@ -152,13 +156,30 @@ def find_wall_pairs(strokes,scale,region,claimed,rules=WALL_RULES):
     return accepted
 
 
+def box_size_mm(hint,scale):
+    """Размер рамки подсказки (без запаса MARGIN_PT) в мм модели: (длинная сторона, площадь)."""
+    x0,y0,x1,y1=hint['bbox_pt'];width,height=(x1-x0)*scale,(y1-y0)*scale
+    return max(width,height),width*height
+
+
 def apply_walls(state,hints,strokes,scale,claimed):
-    """Строки кладки для рамок missing_wall. Возвращает список строк `masonry` (в порядке рамок и найденных полос)."""
+    """Строки кладки для рамок missing_wall. Возвращает список строк `masonry` (в порядке рамок и найденных полос).
+
+    `strokes` — только линии «стенового» класса вида (чёрные сплошные, как у границ стен: перо 0,27..1 пт плюс тонкие
+    грани профиля). Крупная рамка (длинная сторона больше 6 м или площадь больше 12 м2) — `too_large`; больше 6 найденных
+    полос в рамке — `ambiguous`; в обоих случаях ничего не добавляется.
+    """
     result=[]
     for hint in _active(state,hints,'missing_wall'):
         region=hint_box(hint)
+        report=_report_row(state,hint);long_side,area=box_size_mm(hint,scale)
+        if long_side>WALL_RULES['box_max_long_side_mm']or area>WALL_RULES['box_max_area_mm2']:
+            report.update(status='too_large',reason=f'рамка {long_side:.0f} мм по длинной стороне, {area/1e6:.1f} м2: допустимо не больше '
+                f'{WALL_RULES["box_max_long_side_mm"]:.0f} мм и {WALL_RULES["box_max_area_mm2"]/1e6:.0f} м2; сузьте рамку до одной стены');continue
         found=find_wall_pairs(strokes,scale,region,unary_union([claimed,*[shape(q['geometry'])for q in result]])if result else claimed)
-        report=_report_row(state,hint)
+        if len(found)>WALL_RULES['max_candidates_per_box']:
+            report.update(status='ambiguous',reason=f'в рамке {len(found)} кандидатов-полос (допустимо не больше '
+                f'{WALL_RULES["max_candidates_per_box"]}): рамка охватывает мебель, штриховку или несколько стен; сузьте рамку');continue
         if not found:
             report['reason']='парных параллельных линий нужной толщины в рамке нет';continue
         ids=[]
