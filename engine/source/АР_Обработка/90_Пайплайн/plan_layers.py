@@ -722,6 +722,12 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             masonry.append({**row,'geometry':mapping(missing),'retained_existing_source_wall_geometry':True})
             claimed=claimed.union(missing);strips_added+=1
     source_cells_variant['hatched_face_strips']={**face_strip_variant,'added_after_claimed_difference':strips_added}
+    hint_state=context.get('convert_hints_state')
+    if hint_state is not None:
+        # Подсказки проверяющего (convert_hints.py): без них эта ветка не выполняется.
+        import convert_hints
+        masonry.extend(convert_hints.apply_walls(hint_state,context['convert_hints'],black_strokes,scale,
+            unary_union([shape(row['geometry'])for row in(*masonry,*concrete,*insulation)])))
     restored_columns=restore_split_columns(concrete,masonry,wall_index,scale,extras.get('split_columns'),concrete_index)
     if restored_columns:concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))
     # Monolith drawn by its concrete hatch between thick contours where the grey fill is missing (curved walls).
@@ -767,6 +773,12 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         else:unmatched_door_arcs.append(door)
     assigned_arcs={tuple(door['arc_source'])for door in doors}
     unmatched_door_arcs=[door for door in unmatched_door_arcs if tuple(door['arc_source'])not in assigned_arcs]
+    if hint_state is not None:
+        reserved={tuple(component['source'])for door in doors for component in door['components']}
+        hinted=convert_hints.apply_doors(hint_state,context['convert_hints'],[e for e in elements if e.key not in reserved],scale,linear_hosts,doors,len(doors)+1)
+        doors+=hinted
+        assigned_arcs={tuple(door['arc_source'])for door in doors}
+        unmatched_door_arcs=[door for door in unmatched_door_arcs if tuple(door['arc_source'])not in assigned_arcs]
     if 'автостоян'in context.get('plan_title','').lower():
         from door_supported_partitions import detect as source_unhatched_partitions
         recovered,unhatched_variant=source_unhatched_partitions(black_strokes,scale,wall_region,doors,spans)
