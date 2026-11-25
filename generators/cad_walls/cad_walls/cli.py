@@ -89,6 +89,17 @@ def _parser() -> argparse.ArgumentParser:
             "раскладываются по участкам плиты (блок levels); без параметра - уровни по заголовку"
         ),
     )
+    p.add_argument(
+        "--hints",
+        type=Path,
+        default=None,
+        help=(
+            "замечания проверяющего к виду (quantor.cad_walls_hints.v1, JSON): рамки в мм DXF "
+            "(X вправо, Y вверх, как полигоны walls.json); false_wall убирает конструкции, "
+            "missing_wall и missing_door повторяют поиск с ослабленными порогами только внутри "
+            "рамки; без параметра результат прежний"
+        ),
+    )
     return p
 
 
@@ -112,6 +123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 view_zone=view_zone,
                 control=ns.control,
                 frame=frame,
+                hints=ns.hints,
             )
         )
     except WallsError as exc:

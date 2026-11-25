@@ -40,6 +40,11 @@ WINDOW_LENGTH_PREFIX = "length_mm="
 DOOR_ROLE_VOID = "opening_void_boundary_not_material"
 DOOR_ROLE_JAMB = "opening_jamb_face_partial_geometry"
 
+# Слой движка: заливки цвета монолита, признанные не стеной (замкнутые LWPOLYLINE: контур и
+# отверстия).
+# В обычный расчёт не идёт; кандидатом служит только по подсказке `missing_wall` (hints.py).
+QA_MONOLITH_LAYER = "QA_МОНОЛИТ_НЕ_СТЕНА_ПРОВЕРИТЬ"
+
 Seg = tuple[tuple[float, float], tuple[float, float]]
 
 
@@ -83,6 +88,8 @@ class DxfInput:
     windows: list[WindowBay] = field(default_factory=list)
     # Исходные штрихи штриховки кладки (слой движка AUX_КЛАДКА_ШТРИХОВКА): начало и конец штриха.
     hatch_strokes: list[Seg] = field(default_factory=list)
+    # заливки слоя QA_МОНОЛИТ_НЕ_СТЕНА_ПРОВЕРИТЬ: в расчёт не входят, только кандидаты подсказок
+    qa_monolith: BaseGeometry = field(default_factory=Polygon)
 
 
 def file_sha256(path: Path) -> str:
@@ -217,8 +224,15 @@ def read_dxf(path: Path, params: Params) -> DxfInput:
     arc_tol = params.num("arc_tolerance_mm")
     out = DxfInput(dxf_sha256=file_sha256(path))
     parts: dict[str, dict[str, list[BaseGeometry]]] = {"masonry": {}, "monolith": {}}
+    qa_rings: list[Polygon] = []
     for entity in doc.modelspace():
         layer = str(entity.dxf.layer)
+        if layer == QA_MONOLITH_LAYER:
+            if isinstance(entity, LWPolyline) and entity.closed:
+                ring = _ring([(float(x), float(y)) for x, y in entity.get_points("xy")])
+                if ring is not None:
+                    qa_rings.append(ring)
+            continue
         if isinstance(entity, Hatch) and (layer in masonry or layer in monolith):
             geom = _hatch_geometry(entity, arc_tol)
             if not geom.is_empty:
@@ -240,6 +254,8 @@ def read_dxf(path: Path, params: Params) -> DxfInput:
         out.masonry_layers[layer] = shapely.union_all(parts["masonry"][layer])
     for layer in sorted(parts["monolith"]):
         out.monolith_layers[layer] = shapely.union_all(parts["monolith"][layer])
+    if qa_rings:
+        out.qa_monolith = even_odd(qa_rings)
     out.doors.sort(key=lambda d: (d.handle, d.block_name))
     out.windows.sort(key=lambda w: (w.bay_id, w.handle))
     return out
