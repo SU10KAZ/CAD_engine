@@ -222,3 +222,122 @@ def test_slab_compact_building_keeps_default_radius(tmp_path: Path) -> None:
     out = synth.run(tmp_path, doc)
     assert _f(_slab(out)["close_radius_mm"]) == 1500
     assert "slab_close_radius_stepped" not in _warning_codes(out)
+
+
+def _box_walls(msp: Modelspace, x0: float, y0: float, x1: float, y1: float) -> None:
+    """Замкнутая коробка из четырёх стен кладки по габариту (x0, y0)-(x1, y1)."""
+    add, layer = synth.add_rect, synth.MASONRY
+    add(msp, layer, x0, y1 - T, x1, y1)
+    add(msp, layer, x0, y0, x1, y0 + T)
+    add(msp, layer, x0, y0, x0 + T, y1)
+    add(msp, layer, x1 - T, y0, x1, y1)
+
+
+def _parts(slab: Obj) -> list[Obj]:
+    return cast(list[Obj], slab["parts"])
+
+
+def test_slab_single_part_has_one_item_in_parts(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    _outer_walls(msp)
+    slab = _slab(synth.run(tmp_path, doc))
+    (part,) = _parts(slab)
+    assert part["shell"] == slab["shell"]
+    assert part["area_mm2"] == slab["area_mm2"]
+
+
+def test_slab_keeps_two_separate_buildings(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    _box_walls(msp, 0, 0, 10000, 8000)  # 80 м2
+    _box_walls(msp, 30000, 0, 38000, 6000)  # 48 м2, в 20 м от первого
+    # шахта в меньшей части: замкнутая, без двери
+    synth.add_poly(
+        msp,
+        synth.MONOLITH,
+        Polygon(
+            [(33000, 2000), (33800, 2000), (33800, 2800), (33000, 2800)],
+            [[(33200, 2200), (33600, 2200), (33600, 2600), (33200, 2600)]],
+        ),
+    )
+    out = synth.run(tmp_path, doc)
+    slab = _slab(out)
+    parts = _parts(slab)
+    assert len(parts) == 2
+    areas = [_f(p["area_mm2"]) for p in parts]
+    assert areas[0] == pytest.approx(80_000_000, rel=1e-3)
+    assert areas[1] == pytest.approx(48_000_000, rel=1e-3)
+    assert areas[0] >= areas[1]
+    assert _f(slab["area_mm2"]) == pytest.approx(sum(areas), abs=2.0)
+    # shell — самая большая часть, как раньше
+    assert slab["shell"] == parts[0]["shell"]
+    assert _poly(slab["shell"]).area == pytest.approx(80_000_000, rel=1e-3)
+    # отверстие меньшей части попало в slab_holes и лежит внутри второй части
+    (hole,) = _holes(out)
+    assert _poly(hole["shell"]).within(_poly(parts[1]["shell"]))
+    # многочастность — норма, предупреждений о плите нет
+    assert "slab_close_radius_stepped" not in _warning_codes(out)
+    assert [c for c in _warning_codes(out) if c.startswith("slab_")] == ["slab_without_zones"]
+
+
+def test_slab_radius_choice_matches_single_shell_metric(tmp_path: Path) -> None:
+    # Регрессия к e854aae: радиус замыкания выбирается по компактности самой большой части
+    # (площадь контура / выпуклая оболочка всех стен), многочастность — только после выбора радиуса.
+    doc, msp = synth.new_doc()
+    add, layer = synth.add_rect, synth.MASONRY
+    add(msp, layer, 0, 30000 - T, 40000, 30000)
+    add(msp, layer, 0, 0, T, 30000)
+    add(msp, layer, 40000 - T, 0, 40000, 30000)
+    add(msp, layer, 0, 0, 8000, T)
+    add(msp, layer, 13000, 0, 25000, T)
+    add(msp, layer, 30000, 0, 40000, T)
+    slab = _slab(synth.run(tmp_path, doc))
+    assert _f(slab["close_radius_mm"]) == 2500  # значение e854aae
+    assert _f(slab["area_mm2"]) == 1_200_000_000  # значение e854aae
+    assert len(_parts(slab)) == 1
+
+
+def test_slab_two_buildings_keep_default_radius_like_before(tmp_path: Path) -> None:
+    # Два корпуса в 20 м друг от друга: радиус остаётся 1500, как в e854aae (новая метрика его
+    # меняла); большая часть и её контур те же, меньшая добавлена в parts.
+    doc, msp = synth.new_doc()
+    _box_walls(msp, 0, 0, 10000, 8000)
+    _box_walls(msp, 30000, 0, 38000, 6000)
+    out = synth.run(tmp_path, doc)
+    slab = _slab(out)
+    assert _f(slab["close_radius_mm"]) == 1500
+    assert "slab_close_radius_stepped" not in _warning_codes(out)
+    assert _poly(slab["shell"]).area == pytest.approx(80_000_000, rel=1e-3)
+    assert len(_parts(slab)) == 2
+
+
+def test_slab_drops_small_debris_part(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    _box_walls(msp, 0, 0, 10000, 8000)
+    _box_walls(msp, 30000, 0, 32000, 1000)  # 2 м2 — мусор
+    slab = _slab(synth.run(tmp_path, doc))
+    assert len(_parts(slab)) == 1
+    assert _f(slab["area_mm2"]) == pytest.approx(80_000_000, rel=1e-3)
+
+
+def test_slab_drops_part_below_min_area_even_above_ratio(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    _box_walls(msp, 0, 0, 10000, 8000)  # 80 м2
+    _box_walls(msp, 30000, 0, 34000, 3000)  # 12 м2 = 15 % от большой, но меньше 20 м2
+    slab = _slab(synth.run(tmp_path, doc))
+    assert len(_parts(slab)) == 1
+    assert _f(slab["area_mm2"]) == pytest.approx(80_000_000, rel=1e-3)
+
+
+def test_closed_double_shaft_8_5_m2_is_slab_hole(tmp_path: Path) -> None:
+    doc, msp = synth.new_doc()
+    _outer_walls(msp)
+    # замкнутая шахта 2,9 x 2,93 м в свету (8,5 м2) без двери: раньше (предел 6 м2) не отверстие
+    layer = synth.MASONRY
+    synth.add_rect(msp, layer, 3000, 2000, 3000 + T, 5330)
+    synth.add_rect(msp, layer, 3000 + T + 2900, 2000, 3000 + 2 * T + 2900, 5330)
+    synth.add_rect(msp, layer, 3000, 2000, 6300 + T, 2000 + T)
+    synth.add_rect(msp, layer, 3000, 5130, 6300 + T, 5330)
+    out = synth.run(tmp_path, doc)
+    (hole,) = _holes(out)
+    assert _f(hole["area_mm2"]) == pytest.approx(2900 * 2930, rel=1e-3)
+    assert hole["reason"] == "enclosed_no_door"

@@ -40,6 +40,23 @@ class SlabData:
     basis: str = BASIS_WALLS_ONLY
     # отверстия по кольцам union(стены, перемычки) вне зон помещений; пусто без зон (v1.14)
     lintel_holes: list[Polygon] = field(default_factory=list)
+    # все принятые части плиты по убыванию площади, первая = `shell` (v1.27); пусто, если плиты нет
+    parts: list[Polygon] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # одна часть по умолчанию: `shell` без `parts` — плита из одного контура
+        if self.shell is not None and not self.parts:
+            object.__setattr__(self, "parts", [self.shell])
+
+    @property
+    def area_mm2(self) -> float:
+        """Площадь плиты: сумма площадей наружных контуров всех принятых частей."""
+        return float(sum(part.area for part in self.parts))
+
+    @property
+    def footprint(self) -> BaseGeometry:
+        """Объединение всех частей плиты (пустой полигон, если плиты нет)."""
+        return shapely.union_all(self.parts) if self.parts else Polygon()
 
 
 def _union(polygons: list[Polygon]) -> BaseGeometry:
@@ -78,7 +95,24 @@ def _slab_shell(union: BaseGeometry, radius: float) -> Polygon | None:
     return _outline(biggest)
 
 
-def _holes(union: BaseGeometry, shell: Polygon, p: Params) -> list[Polygon]:
+def _slab_shells(union: BaseGeometry, radius: float, p: Params) -> list[Polygon]:
+    """Контуры частей плиты по убыванию площади (v1.27).
+
+    Часть принимается, если её площадь не меньше `slab_part_min_area_mm2` и не меньше
+    `slab_part_min_ratio` от площади самой большой; остальное — мусор (обрезки, одиночные стены).
+    """
+    closed = _parts(_closed(union, radius))
+    if not closed:
+        return []
+    ranked = sorted(closed, key=lambda g: (-Polygon(g.exterior).area, g.bounds[0], g.bounds[1]))
+    biggest = Polygon(ranked[0].exterior).area
+    floor = max(p.num("slab_part_min_area_mm2"), p.num("slab_part_min_ratio") * biggest)
+    # самая большая часть принимается всегда: прежнее поведение для малых листов
+    kept = [g for i, g in enumerate(ranked) if i == 0 or Polygon(g.exterior).area >= floor]
+    return [_outline(g) for g in kept]
+
+
+def _holes(union: BaseGeometry, shell: BaseGeometry, p: Params) -> list[Polygon]:
     lo, hi = p.num("slab_hole_min_area_mm2"), p.num("slab_hole_max_area_mm2")
     joined = _closed(union, p.num("hole_join_radius_mm"))
     out: list[Polygon] = []
@@ -94,7 +128,7 @@ def _holes(union: BaseGeometry, shell: Polygon, p: Params) -> list[Polygon]:
 def _lintel_holes(
     union: BaseGeometry,
     lintels: Sequence[Polygon],
-    shell: Polygon,
+    shell: BaseGeometry,
     p: Params,
     rooms: Sequence[Polygon],
     stairs: Sequence[Polygon],
@@ -137,6 +171,9 @@ def build_slab(
 ) -> SlabData:
     """Контур плиты и отверстия-кандидаты по полигонам стен (кладка и монолит вместе).
 
+    Плита — все части контура, прошедшие порог площади (`SlabData.parts`, v1.27); `shell` — самая
+    большая из них. Отверстия ищутся внутри объединения всех частей.
+
     Зоны помещений расширяются на `slab_zone_buffer_mm` и входят в контур плиты. Отверстия-кандидаты
     ищутся по стенам; при заданных зонах — ещё и по кольцам union(стены, перемычки) вне зон
     помещений и лестниц (`SlabData.lintel_holes`, ссылки на них идут после отверстий по стенам).
@@ -155,6 +192,9 @@ def build_slab(
     shell, radius, issues = _contour(contour_src, radius, p)
     if shell is None:
         return SlabData(None, [], radius, [Issue("slab_missing", "контур плиты не построен")])
+    # многочастность — только после выбора радиуса: части берутся при выбранном радиусе (v1.27)
+    parts = _slab_shells(contour_src, radius, p) or [shell]
+    footprint = shapely.union_all(parts)
     if not grown:
         issues.append(
             Issue(
@@ -164,11 +204,13 @@ def build_slab(
             )
         )
     basis = BASIS_ZONES if grown else BASIS_WALLS_ONLY
-    holes = _holes(union, shell, p)
+    holes = _holes(union, footprint, p)
     lintel_holes = (
-        _lintel_holes(union, lintels, shell, p, zones, stairs, holes) if grown and lintels else []
+        _lintel_holes(union, lintels, footprint, p, zones, stairs, holes)
+        if grown and lintels
+        else []
     )
-    return SlabData(shell, holes, radius, issues, basis, lintel_holes)
+    return SlabData(shell, holes, radius, issues, basis, lintel_holes, parts)
 
 
 def _compactness(shell: Polygon | None, hull_area: float) -> float:

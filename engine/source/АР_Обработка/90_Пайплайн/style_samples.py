@@ -54,6 +54,8 @@ ARC_MIN_TURN_DEG = 45.0
 # A click counts for a door when it is inside the opening sector: distance to the hinge (arc centre) <= r + radius
 # of the click, angle within the arc range widened by DOOR_SECTOR_MARGIN_DEG on both sides.
 DOOR_SECTOR_MARGIN_DEG = 10.0
+# A leaf side of the sample door: a straight black stroke inside the opening sector, at least this share of the radius long.
+DOOR_LEAF_MIN_SHARE = .5
 BEZIER_STEPS = 8
 # Hatch signature of monolith (colour, pen, angle, pitch): a click needs at least MASONRY_MIN_LINES distinct lines.
 HATCH_SAME_LINE_PT = .05
@@ -650,7 +652,36 @@ def _sample_door(sheet, x, y):
     if best is None:
         raise Reject('no_arc_at_point')
     arc = best[2]
-    return {'pen': round(arc['pen'], 3), 'arc': arc['arc'], 'hit': best[1], 'source_path': arc['source_path']}
+    return {'pen': round(arc['pen'], 3), 'arc': arc['arc'], 'hit': best[1], 'source_path': arc['source_path'],
+            'leaf_pen': _door_leaf_pen(sheet, arc['sector'])}
+
+
+def _door_leaf_pen(sheet, sector):
+    """Largest pen of the leaf strokes in the opening sector of a sample door (None: no sector or no stroke).
+
+    A leaf stroke is a black straight line wholly inside the sector (radius + click radius, angle within the arc range
+    widened by DOOR_SECTOR_MARGIN_DEG), at least DOOR_LEAF_MIN_SHARE of the radius long; a wall line is longer or outside.
+    """
+    if sector is None:
+        return None
+    radius = sector[2]
+    pens = []
+    for d in sheet.strokes():
+        if not _is_black(d['color']):
+            continue
+        for item in d['items']:
+            if item[0] == 'l':
+                ends = [(item[1].x, item[1].y), (item[2].x, item[2].y)]
+            elif item[0] == 're':
+                r = item[1]
+                ends = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
+            else:
+                continue
+            if max(math.dist(a, b) for a in ends for b in ends) < DOOR_LEAF_MIN_SHARE * radius:
+                continue
+            if all(math.hypot(x - sector[0], y - sector[1]) <= SAMPLE_RADIUS_PT or _in_sector(sector, x, y) for x, y in ends):
+                pens.append(d['width'])
+    return round(max(pens), 3) if pens else None
 
 
 EXTRACTORS = {'monolith': _sample_monolith, 'shaft': _sample_shaft, 'masonry': _sample_hatch, 'door': _sample_door}
@@ -790,7 +821,9 @@ def analyze(page, samples, base_profile=None):
                 'проверьте результат на листе.'))
     if accepted['door']:
         pens = [s['pen'] for s in accepted['door']]
-        fields['door_pen_max_width'] = round(max(pens) + DOOR_PEN_MARGIN_PT, 3)
+        # The limit admits the whole door: the leaf may be drawn with a wider pen than the arc.
+        leaf_pens = [s['leaf_pen'] for s in accepted['door'] if s.get('leaf_pen') is not None]
+        fields['door_pen_max_width'] = round(max(pens + leaf_pens) + DOOR_PEN_MARGIN_PT, 3)
         if any(s['arc'] == 'segments' for s in accepted['door']):
             fields['door_stitch_segments'] = True
         if max(pens) > DOOR_PEN_STITCH_LIMIT_PT:

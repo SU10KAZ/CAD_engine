@@ -197,7 +197,11 @@ def _slab(data: SlabData) -> dict[str, object] | None:
         "id": "slab",
         "kind": "floor_slab",
         "shell": _ring(data.shell.exterior.coords),
-        "area_mm2": _r(data.shell.area),
+        "area_mm2": _r(data.area_mm2),
+        # все принятые части по убыванию площади, первая = shell (v1.27)
+        "parts": [
+            {"shell": _ring(part.exterior.coords), "area_mm2": _r(part.area)} for part in data.parts
+        ],
         "close_radius_mm": _r(data.close_radius),
         "basis": data.basis,
         "needs_review": data.basis != BASIS_ZONES,

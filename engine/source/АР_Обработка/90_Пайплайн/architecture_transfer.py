@@ -675,6 +675,7 @@ def run_view(page,drawings,record,region,view,run,root):
             checks['frame_aperture_contours_only']=sum(q['opening']['status']=='two_source_frame_faces_without_structural_jamb_confirmation'for q in data['door_assemblies'])
             checks['source_winding_reconstructed_fill_paths']=data['summary'].get('source_winding_reconstructed_fill_paths',[])
             checks['native_pdf_clipping_applied']=data['summary'].get('native_pdf_clipping_applied',False)
+            checks['unfilled_partition_strips']=data['summary'].get('source_wall_cell_variant',{}).get('unfilled_partition_strips')
             checks['source_fill_clip_corrections']=data['summary'].get('source_fill_clip_corrections',[])
             if checks['source_fill_clip_corrections']:
                 checks['source_render_material_mask']=raster_check

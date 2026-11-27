@@ -449,7 +449,8 @@ def build_levels(
     facet_union = _union_all(facets) if facets else Polygon()
     if slab.shell is not None:
         holes = [*slab.holes, *slab.lintel_holes]
-        slab_area = _diff(slab.shell, _union_all(holes)) if holes else slab.shell
+        footprint = slab.footprint
+        slab_area = _diff(footprint, _union_all(holes)) if holes else footprint
     else:
         slab_area = Polygon()
     area = _union(slab_area, facet_union)

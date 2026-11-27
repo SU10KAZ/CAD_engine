@@ -27,6 +27,9 @@ class Element:
     fragments: tuple=()
     # Vertex grid step of the source export in mm (None: no regular grid found).
     grid_quantum_mm: float|None=None
+    # Wider pen than the sheet profile allows, kept only inside the window of a found swing arc as a leaf candidate:
+    # never an arc of its own.
+    leaf_only: bool=False
 
     @property
     def key(self):
@@ -158,7 +161,7 @@ def assembled_leaf(elements,arc):
         x0,y0,x1,y1=element.bounds
         if x0>=center[0]-radius-100 and x1<=center[0]+radius+100 and y0>=center[1]-radius-100 and y1<=center[1]+radius+100:
             nearby.append(element)
-    proposals=[]
+    views=[]
     for endpoint in arc['endpoints_mm']:
         direction=(np.array(endpoint)-center)/radius
         normal=np.array([-direction[1],direction[0]])
@@ -170,44 +173,82 @@ def assembled_leaf(elements,arc):
             if along.min() < -85 or along.max()>radius+90 or np.max(abs(across))>100:
                 continue
             projected.append((element,along,across))
-        sides=[q for q in projected if np.ptp(q[1])>=radius*LEAF['minimum_side_fraction_of_radius'] and np.ptp(q[2])<LEAF['parallel_side_deviation_mm']+grid
+        sides=[([q[0]],q[1],q[2])for q in projected if np.ptp(q[1])>=radius*LEAF['minimum_side_fraction_of_radius'] and np.ptp(q[2])<LEAF['parallel_side_deviation_mm']+grid
                and LEAF['hinge_start_min_mm']<=q[1].min()<=LEAF['hinge_start_max_mm'] and abs(q[1].max()-radius)<LEAF['outer_end_tolerance_mm']]
-        for index,a in enumerate(sides):
-            for b in sides[index+1:]:
-                offset_a,offset_b=float(np.mean(a[2])),float(np.mean(b[2]))
-                thickness=abs(offset_a-offset_b)
-                if not LEAF['thickness_min_mm']<=thickness<=LEAF['thickness_max_mm']:
-                    continue
-                low,high=sorted((offset_a,offset_b))
-                start=max(float(a[1].min()),float(b[1].min()))
-                end=min(float(a[1].max()),float(b[1].max()))
-                if end-start<radius*LEAF['minimum_side_fraction_of_radius']:
-                    continue
-                caps=[q for q in projected if np.ptp(q[1])<LEAF['parallel_side_deviation_mm']+grid and np.ptp(q[2])>=thickness*.8
-                      and abs(float(q[2].min())-low)<LEAF['cap_coordinate_tolerance_mm']+grid and abs(float(q[2].max())-high)<LEAF['cap_coordinate_tolerance_mm']+grid
-                      and min(abs(float(np.mean(q[1]))-start),abs(float(np.mean(q[1]))-end))<LEAF['cap_end_tolerance_mm']]
-                if not caps:
-                    continue
-                components={a[0].key:a[0],b[0].key:b[0]}
-                for cap in caps:
-                    components[cap[0].key]=cap[0]
-                # Connected details at the outer end of a leaf can be included;
-                # connectivity through the hinge into the wall is forbidden.
-                endpoints=[np.array(point) for q in components.values() for point in (q.points[0],q.points[-1])]
-                changed=True
-                while changed:
-                    changed=False
-                    for element,along,across in projected:
-                        if element.key in components or along.min()<max(LEAF['connection_hinge_exclusion_mm'],radius*LEAF['connection_hinge_exclusion_radius_fraction']):
-                            continue
-                        if any(np.linalg.norm(np.array(point)-known)<LEAF['connection_tolerance_mm'] for point in (element.points[0],element.points[-1]) for known in endpoints):
-                            components[element.key]=element
-                            endpoints.extend([np.array(element.points[0]),np.array(element.points[-1])])
-                            changed=True
-                score=abs(end-radius)+abs(start)+abs((offset_a+offset_b)/2)
-                proposals.append((score,list(components.values()),{'length_mm':end-start,'thickness_mm':thickness,
-                                                                  'hinge_offset_mm':start,'score':score,'method':'parallel_sides_and_end_closure'}))
+        views.append((projected,sides))
+    proposals=[p for projected,sides in views for p in _leaf_proposals(sides,projected,radius,grid)]
+    if not proposals:
+        # Fallback only, so a leaf matched by single pieces keeps its sides: a side exported as collinear pieces.
+        for projected,sides in views:
+            merged=_merged_sides(projected,radius,grid)
+            if merged:proposals.extend(_leaf_proposals(sides+merged,projected,radius,grid))
     return min(proposals,key=lambda q:q[0]) if proposals else None
+
+
+def _merged_sides(projected,radius,grid):
+    """Leaf sides assembled from collinear pieces: (pieces, along, across) rows shaped like a single-piece side."""
+    tolerance=LEAF['side_merge_across_tolerance_mm']+grid;gap=LEAF['side_merge_gap_mm']+grid
+    pieces=sorted((q for q in projected if np.ptp(q[2])<LEAF['parallel_side_deviation_mm']+grid and np.ptp(q[1])>=gap),
+                  key=lambda q:float(np.mean(q[2])))
+    clusters=[]
+    for piece in pieces:
+        if clusters and float(np.mean(piece[2]))-float(np.mean(clusters[-1][0][2]))<=tolerance:clusters[-1].append(piece)
+        else:clusters.append([piece])
+    rows=[]
+    for cluster in clusters:
+        cluster.sort(key=lambda q:float(q[1].min()))
+        chain=[cluster[0]];reach=float(cluster[0][1].max())
+        for piece in cluster[1:]+[None]:
+            if piece is not None and float(piece[1].min())-reach<=gap:
+                chain.append(piece);reach=max(reach,float(piece[1].max()));continue
+            if len(chain)>1:
+                along=np.concatenate([q[1]for q in chain]);across=np.concatenate([q[2]for q in chain])
+                if (np.ptp(across)<LEAF['parallel_side_deviation_mm']+grid and np.ptp(along)>=radius*LEAF['minimum_side_fraction_of_radius']
+                        and LEAF['hinge_start_min_mm']<=along.min()<=LEAF['hinge_start_max_mm'] and abs(along.max()-radius)<LEAF['outer_end_tolerance_mm']):
+                    rows.append(([q[0]for q in chain],along,across))
+            if piece is not None:chain=[piece];reach=float(piece[1].max())
+    return rows
+
+
+def _leaf_proposals(sides,projected,radius,grid):
+    """(score, components, match) for every pair of sides (lists of source pieces) closed by an end cap."""
+    proposals=[]
+    for index,a in enumerate(sides):
+        for b in sides[index+1:]:
+            offset_a,offset_b=float(np.mean(a[2])),float(np.mean(b[2]))
+            thickness=abs(offset_a-offset_b)
+            if not LEAF['thickness_min_mm']<=thickness<=LEAF['thickness_max_mm']:
+                continue
+            low,high=sorted((offset_a,offset_b))
+            start=max(float(a[1].min()),float(b[1].min()))
+            end=min(float(a[1].max()),float(b[1].max()))
+            if end-start<radius*LEAF['minimum_side_fraction_of_radius']:
+                continue
+            caps=[q for q in projected if np.ptp(q[1])<LEAF['parallel_side_deviation_mm']+grid and np.ptp(q[2])>=thickness*.8
+                  and abs(float(q[2].min())-low)<LEAF['cap_coordinate_tolerance_mm']+grid and abs(float(q[2].max())-high)<LEAF['cap_coordinate_tolerance_mm']+grid
+                  and min(abs(float(np.mean(q[1]))-start),abs(float(np.mean(q[1]))-end))<LEAF['cap_end_tolerance_mm']]
+            if not caps:
+                continue
+            components={piece.key:piece for piece in a[0]+b[0]}
+            for cap in caps:
+                components[cap[0].key]=cap[0]
+            # Connected details at the outer end of a leaf can be included;
+            # connectivity through the hinge into the wall is forbidden.
+            endpoints=[np.array(point) for q in components.values() for point in (q.points[0],q.points[-1])]
+            changed=True
+            while changed:
+                changed=False
+                for element,along,across in projected:
+                    if element.key in components or along.min()<max(LEAF['connection_hinge_exclusion_mm'],radius*LEAF['connection_hinge_exclusion_radius_fraction']):
+                        continue
+                    if any(np.linalg.norm(np.array(point)-known)<LEAF['connection_tolerance_mm'] for point in (element.points[0],element.points[-1]) for known in endpoints):
+                        components[element.key]=element
+                        endpoints.extend([np.array(element.points[0]),np.array(element.points[-1])])
+                        changed=True
+            score=abs(end-radius)+abs(start)+abs((offset_a+offset_b)/2)
+            proposals.append((score,list(components.values()),{'length_mm':end-start,'thickness_mm':thickness,
+                                                              'hinge_offset_mm':start,'score':score,'method':'parallel_sides_and_end_closure'}))
+    return proposals
 
 
 def assembled_polyline_leaf(elements,arc,assigned=()):
@@ -328,17 +369,19 @@ def stitch_curves(elements,scale):
     return output
 
 
-def extract_elements(page,drawings,crop,scale,profile=None):
-    """Black stroke subpaths of the plan view. The pen limit and fragment stitching come from the sheet's material profile."""
+def _stroke_elements(page,drawings,crop,scale,pen_range,windows=None,leaf_only=False):
+    """Black stroke subpaths of the plan view with pen in (low, high]; with windows only those lying wholly inside one window."""
     from pdf_graphics_state import clip_strokes
-    from material_profiles import door_settings
-    pen_limit,stitch,grid_tolerance=door_settings(profile)
+    low,high=pen_range
     elements=[]
     for source_id,d in enumerate(drawings):
-        if d['type'] not in ('s','fs') or not isgray(d.get('color'),0) or (d.get('width') or 0)>pen_limit:
+        if d['type'] not in ('s','fs') or not isgray(d.get('color'),0) or not low<(d.get('width') or 0)<=high:
             continue
         if not overlaps(crop,fitz.Rect(d['rect'])*page.rotation_matrix):
             continue
+        if windows is not None:
+            box_=fitz.Rect(d['rect'])*page.rotation_matrix
+            if not windows.intersects(box_.x0*scale,-box_.y1*scale,box_.x1*scale,-box_.y0*scale):continue
         for index,path in enumerate(path_parts(page,d,scale,(0,0))):
             points=[(v.x,v.y) for v in path.flattening(distance=.2,segments=3)]
             if len(points)<2:
@@ -350,9 +393,46 @@ def extract_elements(page,drawings,crop,scale,profile=None):
             for row in rows:
                 if not all(crop.x0<=x<=crop.x1 and crop.y0<=y<=crop.y1 for x,y in row['points']):continue
                 output=points if row.get('source_clip_evidence')is None else[(x*scale,-y*scale)for x,y in row['points']]
-                elements.append(Element(source_id,row['part'],output,row['closed'],row.get('source_clip_evidence')))
+                element=Element(source_id,row['part'],output,row['closed'],row.get('source_clip_evidence'),leaf_only=leaf_only)
+                if windows is None or windows.contains(element.bounds):elements.append(element)
+    return elements
+
+
+class _ArcWindows:
+    """Neighbourhoods of swing arcs, in millimetres of the element coordinates (the area where a leaf can lie)."""
+    def __init__(self,arcs,padding):
+        self.boxes=[]
+        for arc in arcs:
+            x,y=arc['center_mm'];distance=arc['radius_mm']+padding
+            self.boxes.append(box(x-distance,y-distance,x+distance,y+distance))
+        self.tree=STRtree(self.boxes)if self.boxes else None
+
+    def intersects(self,x0,y0,x1,y1):
+        return self.tree is not None and len(self.tree.query(box(x0,y0,x1,y1)))>0
+
+    def contains(self,bounds):
+        if self.tree is None:return False
+        x0,y0,x1,y1=bounds
+        return any(self.boxes[int(i)].contains(box(x0,y0,x1,y1))for i in self.tree.query(box(x0,y0,x1,y1)))
+
+
+def extract_elements(page,drawings,crop,scale,profile=None):
+    """Black stroke subpaths of the plan view. The pen limit and fragment stitching come from the sheet's material profile.
+
+    Strokes wider than the profile limit, up to the template's leaf pen, are kept only wholly inside the neighbourhood of a
+    swing arc found among the regular strokes: a leaf may be drawn with the wall pen, the walls themselves are not candidates.
+    """
+    from material_profiles import door_settings
+    pen_limit,stitch,grid_tolerance=door_settings(profile)
+    elements=_stroke_elements(page,drawings,crop,scale,(-1,pen_limit))
     if stitch:elements=stitch_curves(elements,scale)
     if grid_tolerance:mark_grid(elements,scale)
+    leaf_pen=float(LEAF.get('leaf_pen_max_width_pt',0))
+    if leaf_pen>pen_limit:
+        arcs=[arc for arc in(circle_arc(e,CIRCLE)for e in elements)if arc]
+        if arcs:
+            windows=_ArcWindows(arcs,LEAF['leaf_pen_window_padding_mm'])
+            elements+=_stroke_elements(page,drawings,crop,scale,(pen_limit,leaf_pen),windows,leaf_only=True)
     return elements
 
 
@@ -389,6 +469,7 @@ def detect(elements, *, circle_template=None, id_start=1,linear_leaf_hosts=None)
     from recognition_progress import report as report_progress
     for element_index,element in enumerate(elements,1):
         if element_index%2000==0:report_progress('Поиск исходных дуг дверей',element_index,len(elements))
+        if element.leaf_only:continue
         arc=circle_arc(element,active['circle'])
         if arc:
             arcs.append((element,arc))

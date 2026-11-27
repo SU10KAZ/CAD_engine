@@ -639,7 +639,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     def gray_in(color,values):return any(p.isgray(color,value)for value in values)
     hatch_grays=profile['masonry_hatch_gray'];concrete_hatch_grays=profile['concrete_hatch_gray'];alternate_grays=profile['alternate_boundary_gray']
     from pdf_graphics_state import fill_region as clipped_fill,clip_strokes
-    fills=[];errors=[];hatches=[];concrete_hatches=[];wall_strokes=[];thin_wall_strokes=[];halftone_strokes=[];black_strokes=[];alternate_boundary_strokes=[];winding_resolved=[];fill_clip_corrections=[];degenerate_geometry=[]
+    fills=[];errors=[];hatches=[];concrete_hatches=[];wall_strokes=[];thin_wall_strokes=[];halftone_strokes=[];black_strokes=[];ink_strokes=[];alternate_boundary_strokes=[];winding_resolved=[];fill_clip_corrections=[];degenerate_geometry=[]
     geometry={}
     # Подписи бетонной штриховки профиля; без них ничего не собираем и результат прежний.
     signatures=profile.get('concrete_hatch_signatures')or[]
@@ -691,6 +691,8 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
                 stats_index.add(part['points'],color,width)
             # Штрихи только для статистики не держим в кэше контуров: он нужен лишь строкам стенового класса.
             if not cached and not gray and signature_index is None:geometry.pop(sid,None)
+        # Straight strokes of every colour: unfilled_partition_strips checks that the interior of a wall pair is empty against them.
+        if parts is not None:ink_strokes+=[{'points':part['points'],'color':color}for part in parts if len(part['points'])>=2]
         if not gray:
             # Half-tone wall faces are kept only to veto the thin-pen acceptance of a wall of another level.
             if thin_faces and halftone_face_stroke(color,width,d.get('dashes')):
@@ -977,6 +979,17 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             masonry.append({**row,'geometry':mapping(missing),'retained_existing_source_wall_geometry':True})
             claimed=claimed.union(missing);strips_added+=1
     source_cells_variant['hatched_face_strips']={**face_strip_variant,'added_after_claimed_difference':strips_added}
+    # Partitions printed as two bare black lines (no fill, no hatch) are invisible to every branch above. Adds only what the claimed
+    # material does not hold, and only strips that touch a structure and have an empty interior. Doors and windows are not found yet
+    # at this point: window profile faces are skipped by their source parts, a door leaf is thinner than the thinnest wall pair.
+    from unfilled_partition_strips import detect as detect_unfilled_partitions
+    unfilled,unfilled_variant=detect_unfilled_partitions(
+        [{**row,'color':drawings[row['source_path']].get('color'),'dashes':drawings[row['source_path']].get('dashes')}for row in black_strokes],
+        ink_strokes,[shape(item['geometry'])for item in fills if not p.isgray(item['fill'],1)],scale,
+        unary_union([shape(row['geometry'])for row in masonry]+[excluded_material]),
+        {tuple(q)for bay in window['bays']for part in bay.get('parts',[])for q in part.get('source_parts',[])})
+    masonry.extend(unfilled)
+    source_cells_variant['unfilled_partition_strips']=unfilled_variant
     hint_state=context.get('convert_hints_state')
     if hint_state is not None:
         # Подсказки проверяющего (convert_hints.py): без них эта ветка не выполняется.
@@ -1034,6 +1047,19 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         doors+=hinted
         assigned_arcs={tuple(door['arc_source'])for door in doors}
         unmatched_door_arcs=[door for door in unmatched_door_arcs if tuple(door['arc_source'])not in assigned_arcs]
+    # A closed door leaf drawn as a pair of faces looks like a partition; doors are known only now, so such strips leave here.
+    if unfilled:
+        from unfilled_partition_strips import drop_closed_door_leaves
+        unfilled_kept,leaves_dropped=drop_closed_door_leaves(unfilled,doors,scale,unfilled_variant)
+        if leaves_dropped:
+            gone={id(row)for row in unfilled}-{id(row)for row in unfilled_kept}
+            masonry=[row for row in masonry if id(row)not in gone]
+            masonry_union=unary_union([shape(row['geometry'])for row in masonry])
+            material_union=unary_union([masonry_union,insulation_union,concrete_union])
+            wall_region,dropped=area_part(unary_union([masonry_union,concrete_union]))
+            if dropped:degenerate_geometry.append({'stage':'wall_region_without_door_leaf_strips','source_path':None,'dropped_parts':dropped,
+                'kept_area_pdf_pt2':wall_region.area,'action':'zero_area_parts_dropped'})
+            wall_contours=wall_index.clips(wall_region.boundary.buffer(.005),.5/scale)
     if 'автостоян'in context.get('plan_title','').lower():
         from door_supported_partitions import detect as source_unhatched_partitions
         recovered,unhatched_variant=source_unhatched_partitions(black_strokes,scale,wall_region,doors,spans)
