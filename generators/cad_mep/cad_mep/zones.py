@@ -158,14 +158,30 @@ def _expl_marks(pm: PlanModel, params: Params, mop: bool) -> list[_Mark]:
 
 
 def _expl_marks_fallback(pm: PlanModel, mop: bool) -> list[_Mark]:
-    """Резервный режим: комнаты квартир — ключи «14/3», помещения МОП — ключи «2501»."""
+    """Резервный режим: комнаты квартир — ключи «14/3» или «1.1/3», МОП — «2501» или «02.1»."""
     marks: list[_Mark] = []
     for rid, row in pm.lab.expl.items():
         if mop and rid.isdigit():
             marks.append(_Mark(rid, "", int(rid), (0, int(rid), 0), row, True))
+        elif mop and re.fullmatch(r"\d{2}\.\d{1,2}", rid):
+            fl, num = rid.split(".")
+            marks.append(_Mark(rid, "", int(fl) * 100 + int(num), (int(fl), int(num), 0), row, True))
         elif not mop and re.fullmatch(r"\d+/\d+", rid):
             apt, room = rid.split("/")
             marks.append(_Mark(rid, "", int(apt), (0, int(apt), int(room)), row, False))
+        elif not mop and re.fullmatch(r"\d+\.\d+/\d+", rid):
+            apt_s, room = rid.split("/")
+            sec, num = apt_s.split(".")
+            marks.append(
+                _Mark(
+                    rid,
+                    "",
+                    int(sec) * 100 + int(num),
+                    (int(sec), int(num), int(room)),
+                    row,
+                    False,
+                )
+            )
     marks.sort(key=lambda mk: mk.order)
     return marks
 

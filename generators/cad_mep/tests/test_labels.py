@@ -312,3 +312,49 @@ def test_circles_move_rooms_into_their_apartment_by_explication(tmp_path: Path) 
     assert rooms_1 == {"1/1", "1/2", "1/3", "1/4"}
     assert all(a.entry_door is not None for a in m.apts.values() if a.number != "Кв 1")
     assert m.orphans == [] and any("перенесено в Кв 1" in n for n in m.notes)
+
+
+def test_dot_format_mop_and_apartments_with_dot_areas() -> None:
+    """Формат Капельского: МОП «02.1..02.3», квартиры «1.1»/«2.4», площади с точкой «17.97»."""
+    from cad_mep.labels import fallback_explication, parse_room_circles
+
+    expl_words = [
+        # Таблица МОП
+        _w("02.1", 10, 100, 26, 110),
+        _w("Коридор", 35, 100, 70, 110),
+        _w("17.97", 120, 100, 140, 110),
+        _w("02.2", 10, 115, 26, 125),
+        _w("Лифтовой", 35, 115, 70, 125),
+        _w("холл", 72, 115, 90, 125),
+        _w("8.64", 120, 115, 136, 125),
+        _w("02.3", 10, 130, 26, 140),
+        _w("Лестничная", 35, 130, 80, 140),
+        _w("клетка", 82, 130, 110, 140),
+        _w("15.20", 120, 130, 140, 140),
+        # Таблица квартиры 1.1
+        _w("1.1", 10, 200, 22, 210),
+        _w("1", 10, 215, 16, 225),
+        _w("Прихожая", 30, 215, 70, 225),
+        _w("8.00", 120, 215, 136, 225),
+        _w("2", 10, 230, 16, 240),
+        _w("Кухня-столовая", 30, 230, 90, 240),
+        _w("42.10", 120, 230, 140, 240),
+    ]
+    expl = fallback_explication(expl_words, PARAMS)
+    assert set(expl) == {"02.1", "02.2", "02.3", "1.1/1", "1.1/2"}
+    assert expl["02.1"].area_m2 == 17.97
+    assert expl["1.1/2"].area_m2 == 42.1
+
+    # На плане есть 02.1, 1.1 и случайные уклоны 4.2 и 1.5 (без таблицы — не должны попасть!)
+    plan_words = [
+        _w("02.1", 50, 50, 66, 60),
+        _w("1.1", 150, 50, 162, 60),
+        _w("4.2", 250, 50, 262, 60),
+        _w("1.5", 280, 50, 292, 60),
+        _w("2", 160, 80, 166, 90),
+        _w("42.1", 158, 92, 174, 102),
+    ]
+    got = fallback_room_labels(plan_words, expl_words, PARAMS)
+    assert [(r.room_id, r.mop) for r in got] == [("Кв 1.1", False), ("02.1", True)]
+    circles = parse_room_circles(plan_words, PARAMS)
+    assert [(c.n, c.area_m2) for c in circles] == [(2, 42.1)]

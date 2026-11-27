@@ -275,14 +275,35 @@ def parse_mop_explication(words: list[Word], params: Params) -> dict[str, str]:
     return {k: r.name for k, r in parse_mop_expl_rows(words, params).items()}
 
 
+def parse_apartment_dot_marks(words: list[Word], params: Params) -> list[RoomLabel]:
+    """Метки квартир вида «1.1», «2.4» (секция.квартира без ведущего нуля)."""
+    mark_re = re.compile(params.text("apartment_dot_mark_regex"))
+    out: list[RoomLabel] = []
+    for w in words:
+        if not mark_re.match(w.text):
+            continue
+        sec_s, num_s = w.text.split(".", 1)
+        out.append(RoomLabel(w, f"Кв {w.text}", "", int(sec_s) * 100 + int(num_s), False))
+    return out
+
+
 def fallback_room_labels(
     plan_words: list[Word], expl_words: list[Word], params: Params
 ) -> list[RoomLabel]:
-    """Метки квартир («Квартира №14») и МОП (номер на плане + строка экспликации с названием).
+    """Метки квартир («Квартира №14» или «1.1» с таблицей экспликации) и МОП.
 
-    Размерные числа без строки в экспликации МОП метками не становятся.
+    Размерные и уклонные числа без строки в экспликации метками не становятся.
     """
     out = parse_apartment_words(plan_words, params)
+    if not out:
+        apt_expl = parse_apartment_explication(expl_words, params)
+        known_apts = {rid.split("/", 1)[0] for rid in apt_expl}
+        if known_apts:
+            out = [
+                rl
+                for rl in parse_apartment_dot_marks(plan_words, params)
+                if rl.room_id.removeprefix("Кв ") in known_apts
+            ]
     num_re = re.compile(params.text("mop_number_regex"))
     rows = parse_mop_explication(expl_words, params)
     for w in plan_words:
@@ -327,6 +348,8 @@ def parse_apartment_explication(words: list[Word], params: Params) -> dict[str, 
     col_tol = params.num("expl_col_tol_pt")
     max_dx = params.num("apt_expl_row_max_dx_pt")
     heads = parse_apartment_words(words, params)
+    if not heads:
+        heads = parse_apartment_dot_marks(words, params)
     rows: dict[str, ExplRow] = {}
     for nw in words:
         if not num_re.match(nw.text):
