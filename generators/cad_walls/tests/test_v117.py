@@ -21,7 +21,7 @@ from shapely.errors import GEOSException
 from shapely.geometry import Polygon, box
 from shapely.geometry.base import BaseGeometry
 
-from cad_walls import cat, levels
+from cad_walls import cat, levels, openings
 from cad_walls.constructions import _jagged_side, build_constructions
 from cad_walls.errors import Issue
 from cad_walls.fill import Fill
@@ -440,6 +440,45 @@ def test_void_lintel_takes_wall_thickness_not_frame_depth(tmp_path: Path) -> Non
 
 def test_corner_door_without_void_outline_has_no_gap(tmp_path: Path) -> None:
     out = _build(tmp_path, _corner_door_doc(with_void=False))
+    (op,) = _ops(out, "door")
+    assert op["status"] == "no_data"
+
+
+def _pier_gap_door_doc(gap: float) -> Drawing:
+    """Дверь 830 мм: простенки у косяков не обведены, торцы стен в `gap` от контура."""
+    doc, msp = synth.new_doc()
+    synth.add_union(msp, synth.MASONRY, (0, 0, 80, 3000), (80, 0, 500 - gap, 80))
+    right = 1330 + gap
+    synth.add_union(
+        msp, synth.MASONRY, (right + 220, -3000, right + 300, 80), (right, 0, right + 220, 80)
+    )
+    void = [(500, 0), (1330, 0), (1330, 80), (500, 80)]
+    synth.add_engine_door(doc, msp, "AR_DOOR_BLOCK_001", (500, 0, 1330, 830), void=void)
+    return doc
+
+
+def test_void_outline_found_with_wide_contact_before_giving_up(tmp_path: Path) -> None:
+    """Торцы стен в 200 мм от контура проёма: широкое прижатие - последняя попытка."""
+    out = _build(tmp_path, _pier_gap_door_doc(200))
+    (op,) = _ops(out, "door")
+    assert (op["status"], op["width_source"]) == ("ok", "gap")
+    assert _f(op["width_mm"]) == pytest.approx(830, abs=1)
+    assert "door_without_gap" not in _codes(out)
+
+
+def test_wide_contact_is_the_last_attempt_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Без широкого прижатия та же дверь остаётся без разрыва."""
+    monkeypatch.setattr(openings, "VOID_RELAXED_CONTACT_MM", 0.0)
+    out = _build(tmp_path, _pier_gap_door_doc(200))
+    (op,) = _ops(out, "door")
+    assert op["status"] == "no_data"
+    assert _codes(out).count("door_without_gap") == 1
+
+
+def test_void_outline_further_than_wide_contact_gives_no_gap(tmp_path: Path) -> None:
+    out = _build(tmp_path, _pier_gap_door_doc(350))
     (op,) = _ops(out, "door")
     assert op["status"] == "no_data"
 

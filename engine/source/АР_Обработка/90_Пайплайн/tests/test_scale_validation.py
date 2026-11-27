@@ -416,7 +416,7 @@ class RelaxedDetectionTests(unittest.TestCase):
                 return {**row,'quad':quad,'bbox':[min(q[0]for q in quad),min(q[1]for q in quad),max(q[0]for q in quad),max(q[1]for q in quad)]}
             view_segments=[moved(q)for q in small];view_spans=[moved(q)for q in small_spans]
         crop=fitz.Rect(*view_crop)
-        def area_segments(_page,_drawings,area):
+        def area_segments(_page,_drawings,area,gray_max=None):
             return segments+view_segments if tuple(area)==tuple(page.rect)else(view_segments if other_scale_view else[])
         return page,crop,area_segments,spans+view_spans,view_spans,expected
 
@@ -488,6 +488,73 @@ class RelaxedDetectionTests(unittest.TestCase):
         self.assertLessEqual(abs(weighted['mm_per_pdf_point_fitted']/expected-1),abs(plain['mm_per_pdf_point_fitted']/expected-1))
         self.assertTrue(weighted['fit_and_holdout_chains_disjoint'])
         self.assertEqual(weighted['holdout_partition'],plain['holdout_partition'])
+
+
+class GrayStrokeTests(unittest.TestCase):
+    """Dimension graphics drawn neutral grey (object 341, АР2) are read by a fallback pass after the black paths failed."""
+
+    @staticmethod
+    def _analyze(segments,spans,tone,printed=()):
+        tagged=[{**q,'tone':tone(q)}for q in segments]
+        def fake(page,drawings,crop,gray_max=None):
+            return [q for q in tagged if q['tone']==0 or gray_max is not None and q['tone']<=gray_max]
+        with patch('scale_validation.pdf_segments',side_effect=fake):return analyze(None,None,None,spans,printed)
+
+    def test_black_strokes_confirm_by_the_default_path_without_the_grey_mark(self):
+        segments,spans,expected=drawing()
+        result=self._analyze(segments,spans,lambda q:0)
+        self.assertEqual(result['status'],'dimension_checks_passed')
+        self.assertNotIn('gray_dimension_strokes',result)
+        self.assertNotEqual(result.get('association_variant'),'gray_dimension_strokes')
+        self.assertAlmostEqual(result['mm_per_pdf_point_fitted'],expected,places=3)
+
+    def test_grey_strokes_are_confirmed_only_by_the_fallback_and_marked(self):
+        segments,spans,expected=drawing()
+        result=self._analyze(segments,spans,lambda q:.44)
+        self.assertEqual(result['status'],'dimension_checks_passed')
+        self.assertEqual(result['association_variant'],'gray_dimension_strokes')
+        record=result['gray_dimension_strokes']
+        self.assertEqual((record['gray_max'],record['black_segments']),(.7,0))
+        self.assertEqual(record['default_attempt']['status'],'unknown')
+        self.assertAlmostEqual(result['mm_per_pdf_point_fitted'],expected,places=3)
+        self.assertTrue(all(q['measured_between']=='source_dimension_ticks'for q in result['controls']))
+        self.assertTrue(result['independent_axes'])
+
+    def test_strokes_lighter_than_the_limit_are_not_read(self):
+        segments,spans,_=drawing()
+        self.assertNotEqual(self._analyze(segments,spans,lambda q:.85)['status'],'dimension_checks_passed')
+
+    def test_grey_lines_without_ticks_give_no_scale(self):
+        segments,spans,_=drawing()
+        lines=[q for q in segments if math.dist(q['a'],q['b'])>20]
+        self.assertLess(len(lines),len(segments))
+        result=self._analyze(lines,spans,lambda q:.44)
+        self.assertNotEqual(result['status'],'dimension_checks_passed')
+        self.assertNotIn('gray_dimension_strokes',result)
+
+    def test_grey_path_keeps_the_printed_scale_and_conflict_rules(self):
+        segments,spans,_=drawing()
+        self.assertNotEqual(self._analyze(segments,spans,lambda q:.44,printed=(200,))['status'],'dimension_checks_passed')
+
+    def test_grey_pass_is_skipped_when_the_page_has_no_extra_grey_strokes(self):
+        segments,spans,_=drawing(slash_kink=30)
+        import scale_validation
+        def count(patched):
+            with patch('scale_validation.pdf_segments',return_value=segments),patch(
+                    'scale_validation._attempt',wraps=scale_validation._attempt)as attempt:
+                if patched:
+                    with patch('scale_validation._gray_stroke_detection',return_value=None):analyze(None,None,None,spans)
+                else:analyze(None,None,None,spans)
+            return attempt.call_count
+        self.assertEqual(count(False),count(True))
+
+
+    def test_neutral_grey_colour_filter(self):
+        from scale_validation import _stroke_colour_accepted as ok
+        self.assertTrue(ok((0,0,0),None) and ok((.01,.01,.01),None))
+        self.assertFalse(ok((.5,.5,.5),None) or ok(None,.7))
+        self.assertTrue(ok((.435,.435,.435),.7) and ok((0,0,0),.7) and ok((.667,.667,.667),.7))
+        self.assertFalse(ok((.8,.8,.8),.7) or ok((.6,.3,.3),.7) or ok((.6,.6,.64),.7))
 
 
 if __name__=='__main__':unittest.main()

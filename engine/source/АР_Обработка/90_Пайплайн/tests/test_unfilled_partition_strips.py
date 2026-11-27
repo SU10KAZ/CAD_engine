@@ -265,4 +265,101 @@ class UnfilledPartitionStrips(unittest.TestCase):
         self.assertEqual(len(rows),1)
 
 
+def pier(x0,x1,sid,y=0,width=80,pen=.51,cap_pen=None,near_cap=True,far_cap=True):
+    """A rectangle drawn as separate lines: two faces and the caps at x0 and x1 (a pier beside a door jamb)."""
+    cap_pen=pen if cap_pen is None else cap_pen
+    rows=[stroke([(x0,y),(x1,y)],sid,pen=pen),stroke([(x0,y+width),(x1,y+width)],sid+1,pen=pen)]
+    if near_cap:rows.append(stroke([(x0,y),(x0,y+width)],sid+2,pen=cap_pen))
+    if far_cap:rows.append(stroke([(x1,y),(x1,y+width)],sid+3,pen=cap_pen))
+    return rows
+
+
+def short_rows(rows):
+    return [q for q in rows if q['geometry_source']=='source_black_closed_short_rectangle_without_fill_or_hatch']
+
+
+class ShortClosedStrips(unittest.TestCase):
+    def test_closed_pier_leaning_on_a_wall_is_masonry(self):
+        rows,variant=run(pier(0,115,1),claimed=WALL)
+        self.assertEqual(len(short_rows(rows)),1)
+        row=rows[0]
+        self.assertEqual(row['nominal_width_mm'],80)
+        self.assertAlmostEqual(row['strip_length_mm'],115,delta=.5)
+        self.assertAlmostEqual(shape(row['geometry']).area,115*80,delta=100)
+        self.assertEqual(sorted(q or ''for q in row['contact_ends']),['','material'])
+        self.assertEqual(row['quantity_release_allowed'],False)
+        self.assertEqual(variant['short_closed']['candidates'],1)
+        self.assertAlmostEqual(variant['length_mm'],115,delta=.5)
+        self.assertEqual(variant['face_pairs'],0)
+
+    def test_pier_in_the_air_is_not_a_wall(self):
+        rows,variant=run(pier(1000,1115,1))
+        self.assertEqual(rows,[])
+        self.assertEqual(variant['short_closed']['rejected'],{'no_contact':1})
+
+    def test_unclosed_pier_is_rejected(self):
+        """Three drawn sides: the far end has no cap and nothing to lean on."""
+        rows,variant=run(pier(0,115,1,far_cap=False),claimed=WALL)
+        self.assertEqual(rows,[])
+        self.assertEqual(variant['short_closed']['rejected'],{'no_contact':1})
+
+    def test_cap_of_another_pen_does_not_close_the_pier(self):
+        rows,_=run(pier(-300,-185,1,cap_pen=.28),claimed=WALL.union(box(0,-2000,300,2000)))
+        self.assertEqual(rows,[])
+
+    def test_hatched_pier_is_rejected(self):
+        hatch=[stroke([(20,5),(60,75)],20,color=GREY,pen=.28),stroke([(50,5),(90,75)],21,color=GREY,pen=.28)]
+        rows,variant=run(pier(0,115,1),extra_ink=hatch,claimed=WALL)
+        self.assertEqual(rows,[])
+        self.assertEqual(variant['short_closed']['rejected'],{'inner_ink':1})
+
+    def test_grid_axis_through_the_pier_is_allowed(self):
+        axis=[stroke([(60,-1000),(60,1000)],30,color=GREY,pen=.28)]
+        rows,_=run(pier(0,115,1),extra_ink=axis,claimed=WALL)
+        self.assertEqual(len(short_rows(rows)),1)
+
+    def test_filled_pier_is_rejected(self):
+        rows,variant=run(pier(0,115,1),fills=[box(0,0,115,80)],claimed=WALL)
+        self.assertEqual(rows,[])
+        self.assertEqual(variant['short_closed']['rejected'],{'filled':1})
+
+    def test_pier_over_claimed_material_is_rejected(self):
+        rows,variant=run(pier(0,115,1),claimed=WALL.union(box(0,0,115,80)))
+        self.assertEqual(rows,[])
+        self.assertEqual(variant['short_closed']['rejected'],{'overlaps_claimed':1})
+
+    def test_open_end_must_lean_on_a_structure(self):
+        """A pier closed at one end only leans on the wall with its open end: an elbow of the wall."""
+        rows,_=run(pier(0,115,1,near_cap=False),claimed=WALL)
+        self.assertEqual(len(short_rows(rows)),1)
+        self.assertEqual(sorted(q or ''for q in rows[0]['contact_ends']),['','material'])
+
+    def test_length_range(self):
+        for length,expected in((90,0),(100,1),(249,1),(250,0)):
+            with self.subTest(length=length):
+                rows,_=run(pier(0,length,1),claimed=WALL,)
+                self.assertEqual(len(short_rows(rows)),expected)
+
+    def test_thickness_range(self):
+        for width,expected in((55,0),(65,1),(95,1),(100,0)):
+            with self.subTest(width=width):
+                rows,_=run(pier(0,115,1,width=width),claimed=WALL)
+                self.assertEqual(len(short_rows(rows)),expected)
+
+    def test_switch_returns_the_old_result(self):
+        off={**RULES,'short_closed_enabled':False}
+        faces=pier(0,115,1)
+        rows,variant=detect(faces,[ink(q)for q in faces],[],SCALE,WALL,(),off)
+        self.assertEqual(rows,[])
+        self.assertNotIn('short_closed',variant)
+
+    def test_long_strip_is_not_doubled(self):
+        """A long partition with a seam in the middle stays one result of the main detector: pieces lie under it."""
+        faces=pair(0,2000,0,80,1);seam=[stroke([(115,0),(115,80)],9)]
+        rows,variant=run([*faces,*seam],claimed=WALL)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(short_rows(rows),[])
+        self.assertAlmostEqual(variant['length_mm'],2000,delta=1)
+
+
 if __name__=='__main__':unittest.main()

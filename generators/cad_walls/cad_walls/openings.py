@@ -44,6 +44,8 @@ SECTION_FULL_RATIO = 0.9
 SECTION_SYMMETRY_TOL_MM = 1.0
 # Запас зазора между торцами при проверке «разрыв свободен»
 CLEAR_SHRINK_MM = 2.0
+# Прижатие контура проёма к конструкциям в последней попытке перед `door_without_gap` (v1.28), мм.
+VOID_RELAXED_CONTACT_MM = 300.0
 CLAIM_TOL_MM = 50.0
 # Дубль INSERT двери: центр и размеры bbox совпадают в пределах допуска
 DOOR_DUP_TOL_MM = 50.0
@@ -748,11 +750,14 @@ def _edge_owner(
     return None if best is None else best[2]
 
 
-def void_span(door: Door, cons: list[Construction], tree: STRtree, p: Params) -> VoidSpan | None:
+def void_span(
+    door: Door, cons: list[Construction], tree: STRtree, p: Params, tol: float | None = None
+) -> VoidSpan | None:
     """Проём двери по контуру проёма из её блока (движок: прямоугольник между откосами).
 
     Годится, когда контур свободен от конструкций, а оба торцевых ребра одного направления
-    прижаты к конструкциям (зазор не больше `door_void_contact_tol_mm`): так находятся двери в
+    прижаты к конструкциям (зазор не больше `door_void_contact_tol_mm`, при `tol` — не больше него):
+    так находятся двери в
     углу поперёк осей соседних стен и двери между зубцами перпендикулярных стен, у которых нет
     пары соосных торцов. Подходят оба направления — берётся длинное.
     """
@@ -768,7 +773,7 @@ def void_span(door: Door, cons: list[Construction], tree: STRtree, p: Params) ->
     ):
         return None
     c = np.asarray(rect.exterior.coords, dtype=np.float64)[:4]
-    tol = p.num("door_void_contact_tol_mm")
+    tol = p.num("door_void_contact_tol_mm") if tol is None else tol
     best: VoidSpan | None = None
     for k in (0, 1):
         p0, p1, p2, p3 = (c[(k + i) % 4] for i in range(4))
@@ -1346,6 +1351,13 @@ def build_openings(cons: list[Construction], doors: list[Door], p: Params) -> li
             pending.remove(i)
             pending.remove(j)
     for k in pending:
+        # последняя попытка перед отказом: контур проёма с широким прижатием
+        # (простенок у косяка не обведён, торец стены дальше обычного допуска)
+        relaxed = void_span(doors[k], cons, tree, p, VOID_RELAXED_CONTACT_MM)
+        if relaxed is not None and not _taken(relaxed.a, relaxed.b, claimed):
+            ready[k] = _void_opening(doors[k], relaxed, cons, cos_split)
+            claimed.append(relaxed.seg)
+            continue
         ready[k] = _door_without_gap(doors[k], cons, tree, p)
     openings = [ready[k] for k in sorted(ready)]
     openings += _gap_openings(free, cons, doors, p, claimed, tree)

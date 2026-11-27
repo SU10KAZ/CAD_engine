@@ -57,10 +57,23 @@ def native_spans(page,crop):
     return rows
 
 
-def pdf_segments(page,drawings,crop):
+# Neutral-grey dimension graphics (object 341, АР2: strokes 0.435-0.667). A stroke is neutral grey when its channels
+# differ by less than GRAY_NEUTRAL_SPREAD; black is included. GRAY_DIMENSION_MAX is the lightest level the fallback pass reads.
+GRAY_NEUTRAL_SPREAD=.02
+GRAY_DIMENSION_MAX=.7
+GRAY_RULES_REVISION='2026.11.27'
+
+
+def _stroke_colour_accepted(color,gray_max):
+    if gray_max is None:return p.isgray(color,0)
+    return color is not None and max(color)-min(color)<GRAY_NEUTRAL_SPREAD and max(color)<=gray_max
+
+
+def pdf_segments(page,drawings,crop,gray_max=None):
+    """Line strokes of a page. None: black only (default). A number: neutral grey up to that level, black included."""
     result=[]
     for sid,d in enumerate(drawings):
-        if d['type']not in ('s','fs')or not p.isgray(d.get('color'),0):continue
+        if d['type']not in ('s','fs')or not _stroke_colour_accepted(d.get('color'),gray_max):continue
         if not p.overlaps(crop,p.displayed_rect(page,d['rect'])):continue
         for part,item in enumerate(d['items']):
             if item[0]!='l':continue
@@ -500,6 +513,28 @@ def _relaxed_detection(page,drawings,crop,segments,spans,printed_scales,existing
     return None
 
 
+def _gray_stroke_detection(page,drawings,crop,segments,spans,printed_scales,existing_scale,default):
+    """Fallback after the black-stroke paths failed: read neutral-grey strokes too (dimension graphics drawn grey).
+
+    Same acceptance as the default paths (strict and padded label box, outlier tolerance); nothing is relaxed. Runs only
+    when the page has grey strokes beyond the black ones, so a sheet without them costs nothing."""
+    grey=pdf_segments(page,drawings,crop,gray_max=GRAY_DIMENSION_MAX)
+    if len(grey)<=len(segments):return None
+    strict=_attempt(grey,spans,0,printed_scales,existing_scale)
+    result=strict if strict['status']=='dimension_checks_passed'else None
+    if result is None:
+        padded=_attempt(grey,spans,.03,printed_scales,existing_scale)
+        if padded['status']=='dimension_checks_passed':result=padded
+        else:result=tolerate_outliers(padded if len(padded.get('controls',[]))>len(strict.get('controls',[]))else strict)
+    if result is None:return None
+    inner=result.get('association_variant')
+    result.update(association_variant='gray_dimension_strokes',gray_dimension_strokes={
+        'rules_revision':GRAY_RULES_REVISION,'gray_max':GRAY_DIMENSION_MAX,'neutral_spread':GRAY_NEUTRAL_SPREAD,
+        'black_segments':len(segments),'neutral_segments':len(grey),'inner_association_variant':inner,
+        'default_attempt':{k:default.get(k)for k in _SUMMARY_KEYS}})
+    return result
+
+
 def analyze(page,drawings,crop,spans,printed_scales=(),existing_scale=None,*,full_sheet=False):
     segments=pdf_segments(page,drawings,crop)
     def attempt(fraction,*,text_above_only=False):
@@ -537,6 +572,8 @@ def analyze(page,drawings,crop,spans,printed_scales=(),existing_scale=None,*,ful
         final=strict
     accepted=tolerate_outliers(final)
     if accepted:return accepted
+    grey=_gray_stroke_detection(page,drawings,crop,segments,spans,printed_scales,existing_scale,final)
+    if grey:return grey
     return _relaxed_detection(page,drawings,crop,segments,spans,printed_scales,existing_scale,final,full_sheet)or final
 
 

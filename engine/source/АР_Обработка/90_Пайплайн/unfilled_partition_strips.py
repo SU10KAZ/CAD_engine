@@ -6,6 +6,10 @@ apart (axis to axis), over their overlap of at least 250 mm. It is accepted when
 is allowed), nothing of another class lies on it (claimed monolith, masonry, insulation, a filled object of the strip shape,
 window profile faces) and it touches a structure at one end: a free standing rectangle is
 furniture or equipment. All thresholds are in templates/unfilled-partition-strips-v1.json. Quantities are never released here.
+
+Short closed strips (a pier between a wall and a door jamb, 100-250 mm long) are drawn as a closed rectangle of four black lines
+of the wall pen and are too short for the pair test above. They are accepted by `_short_closed` only when all four sides are drawn,
+the interior is empty, and an end touches claimed material or an accepted long strip (gap up to short_closed_contact_mm).
 """
 from __future__ import annotations
 import collections
@@ -13,6 +17,7 @@ import json
 import math
 from pathlib import Path
 from shapely.geometry import LineString,Polygon,mapping,shape
+from shapely.ops import unary_union
 from shapely.prepared import prep
 from shapely.strtree import STRtree
 from shapely import get_parts
@@ -45,8 +50,11 @@ def sheet_wall_pens(strokes,claimed,scale,rules=None):
     return sorted(pen for pen,length in by_pen.items()if length>=R['sheet_pen_min_share']*total)
 
 
-def _lines(strokes,scale,rules,excluded_parts,sheet_pens=()):
-    """Black solid wall-pen segments merged into maximal collinear lines: dicts with the frame (u, n), offset c, span t0..t1."""
+def _lines(strokes,scale,rules,excluded_parts,sheet_pens=(),line_min_mm=None):
+    """Black solid wall-pen segments merged into maximal collinear lines: dicts with the frame (u, n), offset c, span t0..t1.
+
+    Lines shorter than line_min_mm (default: the template line_min_mm) are dropped."""
+    shortest=rules['line_min_mm']if line_min_mm is None else line_min_mm
     cut=math.radians(rules['axis_cut_angle_deg']);segments=[]
     for row in strokes:
         if row.get('dashes')not in SOLID or not _is_black(row.get('color'),rules):continue
@@ -82,7 +90,7 @@ def _lines(strokes,scale,rules,excluded_parts,sheet_pens=()):
                 else:spans.append([q])
             for span in spans:
                 t0=min(q[1]for q in span);t1=max(q[2]for q in span)
-                if(t1-t0)*scale<rules['line_min_mm']:continue
+                if(t1-t0)*scale<shortest:continue
                 weight=sum(q[5]for q in span)
                 c=sum(q[0]*q[5]for q in span)/weight;pen=sum(q[4]*q[5]for q in span)/weight
                 lines.append({'u':u,'n':n,'c':c,'t0':t0,'t1':t1,'pen':pen,'keys':{q[3]for q in span},
@@ -160,6 +168,124 @@ def _interior_reason(band_frame,band,lo,hi,c,d_lo,d_hi,ink,ink_tree,scale,rules)
     return None
 
 
+def _cap_positions(frame,band_c,lo,hi,d_lo,d_hi,pen,lines,line_tree,scale,rules):
+    """Positions t (in the frame of the pair) of the lines that close the band across its thickness, sorted and merged.
+
+    A cap is a black line of the wall pen perpendicular to the faces that covers the whole thickness at its position (it may run on
+    past the faces: the face of a crossing wall closes the strip as well)."""
+    u,n=frame;tolerance=rules['short_closed_tolerance_mm']/scale
+    band=Polygon([_point(frame,lo,band_c),_point(frame,hi,band_c),_point(frame,hi,band_c+d_hi),_point(frame,lo,band_c+d_lo)])
+    positions=[]
+    for index in sorted(int(q)for q in line_tree.query(band.buffer(tolerance))):
+        other=lines[index]
+        if abs(u[0]*other['u'][0]+u[1]*other['u'][1])>rules['short_closed_perpendicular_cos_max']:continue
+        if abs(pen-other['pen'])>rules['pen_max_difference_pt']:continue
+        p,q=other['geometry'].coords[0],other['geometry'].coords[-1]
+        t=(p[0]*u[0]+p[1]*u[1]+q[0]*u[0]+q[1]*u[1])/2
+        if not lo-tolerance<=t<=hi+tolerance:continue
+        t=min(max(t,lo),hi)
+        d=d_lo+(d_hi-d_lo)*(t-lo)/(hi-lo)
+        reach=sorted((p[0]*n[0]+p[1]*n[1],q[0]*n[0]+q[1]*n[1]))
+        side=sorted((band_c,band_c+d))
+        if reach[0]<=side[0]+tolerance and reach[1]>=side[1]-tolerance:positions.append((t,other))
+    positions.sort(key=lambda q:q[0]);merged=[]
+    for t,other in positions:
+        if merged and t-merged[-1][0]<=tolerance:merged[-1][1].append(other)
+        else:merged.append((t,[other]))
+    return merged
+
+
+def _short_closed(lines,ink_rows,ink_tree,fill_geometries,fill_tree,claimed,accepted_bands,scale,rules,trace=None):
+    """Closed black rectangles 100-250 mm long between two parallel faces of the wall pen: piers between a wall and a door jamb.
+
+    lines: black wall-pen lines down to short_closed_cap_min_mm (caps are as short as the thickness).
+    Returns (rows shaped like the long strips, diagnostics). Every rectangle needs four drawn sides, an empty interior, no fill,
+    no claimed material and no accepted strip under it, and an end within short_closed_contact_mm of claimed material or of an
+    accepted long strip. Free standing rectangles are furniture or equipment and are rejected."""
+    R=rules;rejected=collections.Counter();rows=[]
+    shortest=R['short_closed_min_length_mm']-.01  # a drawn length of exactly the minimum may come out a hair short after the float arithmetic
+    faces=[q for q in lines if(q['t1']-q['t0'])*scale>=shortest]
+    short_rules={**R,'overlap_min_mm':shortest,'thickness_min_mm':R['short_closed_thickness_min_mm'],
+                 'thickness_max_mm':R['short_closed_thickness_max_mm']}
+    pairs=_pairs(faces,scale,short_rules)
+    line_tree=STRtree([q['geometry']for q in lines])
+    claimed_prepared=prep(claimed)if claimed is not None and not claimed.is_empty else None
+    claimed_near=claimed.buffer(R['face_along_material_mm']/scale)if claimed_prepared is not None else None
+    claimed_near_prepared=prep(claimed_near)if claimed_near is not None else None
+    accepted_union=unary_union(accepted_bands)if accepted_bands else None
+    contact=R['short_closed_contact_mm']/scale;inset=R['short_closed_interior_inset_mm']/scale
+    pieces=[]
+    for i,j,lo,hi,d_lo,d_hi in pairs:
+        first=faces[i];frame=(first['u'],first['n']);c=first['c']
+        caps=_cap_positions(frame,c,lo,hi,d_lo,d_hi,first['pen'],lines,line_tree,scale,R)
+        # The overlap ends of the pair are ends too: one without a cap is an elbow (the wall turns away there), allowed only on a rectangle
+        # that is closed at the other end and leans on a structure there.
+        bounds=[(lo,None),*caps,(hi,None)]if caps else[]
+        for (a,cap_a),(b,cap_b) in zip(bounds,bounds[1:]):
+            length=(b-a)*scale
+            if length<shortest or length>=R['short_closed_max_length_mm']:continue
+            if cap_a is None and cap_b is None:continue
+            d=lambda t:d_lo+(d_hi-d_lo)*(t-lo)/(hi-lo)
+            band=Polygon([_point(frame,a,c),_point(frame,b,c),_point(frame,b,c+d(b)),_point(frame,a,c+d(a))])
+            if not band.is_valid or band.is_empty:continue
+            pieces.append({'i':i,'j':j,'a':a,'b':b,'da':d(a),'db':d(b),'band':band,'caps':(cap_a or[])+(cap_b or[]),'open_ends':[cap_a is None,cap_b is None],'length':length,'frame':frame,'c':c})
+    # The same rectangle reached through a doubled face is kept once.
+    pieces.sort(key=lambda q:(-q['length'],q['a']));kept=[];taken=None
+    for item in pieces:
+        if taken is not None and item['band'].intersection(taken).area>.5*item['band'].area:rejected['duplicate']+=1;continue
+        kept.append(item);taken=item['band']if taken is None else taken.union(item['band'])
+    nominals=R['nominal_thickness_mm'];length_by_thickness=collections.Counter();total=0
+    for item in kept:
+        band=item['band'];frame=item['frame'];c=item['c'];a,b=item['a'],item['b']
+        def reject(reason):
+            rejected[reason]+=1
+            if trace is not None:trace.append((band,'short_'+reason))
+        thickness=abs(item['da']+item['db'])/2*scale
+        if band.area*scale*scale<R['short_closed_min_area_mm2']:reject('too_small');continue
+        # Any ink inside is a third line or a hatch: the strip is another object. Only a line that runs through (a grid axis) is not its own.
+        inner=band.buffer(-inset,join_style=2)
+        if inner.is_empty:reject('too_small');continue
+        wide=band.buffer(R['passing_ink_margin_mm']/scale);inked=False
+        for index in sorted(int(q)for q in ink_tree.query(inner)):
+            geometry,_=ink_rows[index]
+            if not geometry.intersects(inner)or geometry.intersection(inner).length*scale<R['ink_min_length_mm']:continue
+            if geometry.difference(wide).length*scale>=R['passing_ink_min_mm']:continue
+            inked=True;break
+        if inked:reject('inner_ink');continue
+        if fill_tree is not None and any(g.area<=R['filled_area_ratio_max']*band.area and band.intersection(g).area>=R['filled_overlap_min']*band.area
+                                         for g in(fill_geometries[int(q)]for q in fill_tree.query(band))):
+            reject('filled');continue
+        if claimed_prepared is not None and claimed_prepared.intersects(band)and band.intersection(claimed).area>R['claimed_overlap_max']*band.area:
+            reject('overlaps_claimed');continue
+        if accepted_union is not None and band.intersection(accepted_union).area>.5*band.area:reject('overlaps_accepted_strip');continue
+        if claimed_near is not None:
+            sides=(LineString([_point(frame,a,c),_point(frame,b,c)]),LineString([_point(frame,a,c+item['da']),_point(frame,b,c+item['db'])]))
+            if any(claimed_near_prepared.intersects(side)and side.intersection(claimed_near).length>R['face_along_material_share_max']*side.length for side in sides):
+                reject('face_along_material');continue
+        region=band if claimed_prepared is None else band.difference(claimed)
+        if region.is_empty or region.area*scale*scale<R['short_closed_min_area_mm2']or region.buffer(-R['added_min_width_mm']/2/scale).is_empty:
+            reject('too_small');continue
+        ends=[LineString([_point(frame,t,c),_point(frame,t,c+d)])for t,d in((a,item['da']),(b,item['db']))]
+        supported=[None,None]
+        for end,segment in enumerate(ends):
+            if claimed_prepared is not None and claimed.distance(segment)<=contact:supported[end]='material'
+            elif accepted_union is not None and accepted_union.distance(segment)<=contact:supported[end]='strip'
+        if not any(supported)or any(end_open and not how for end_open,how in zip(item['open_ends'],supported)):reject('no_contact');continue
+        if trace is not None:trace.append((band,'short_accepted'))
+        sources=sorted(faces[item['i']]['keys']|faces[item['j']]['keys']|{key for cap in item['caps']for key in cap['keys']})
+        nearest=min(nominals,key=lambda q:abs(q-thickness))
+        nominal=nearest if abs(nearest-thickness)<=R['nominal_tolerance_mm']else None
+        rows.append({'source_path':sources[0][0],'source_boundary_parts':[list(q)for q in sources],
+            'geometry':mapping(region),'fill':None,'hatch_lines':[],'boundary_support_fraction':1,
+            'nominal_width_mm':nominal,'measured_short_side_mm':thickness,'strip_length_mm':item['length'],
+            'strip_angle_deg':math.degrees(math.atan2(frame[0][1],frame[0][0]))%180,'contact_ends':supported,
+            'geometry_source':'source_black_closed_short_rectangle_without_fill_or_hatch','template_id':R['id'],
+            'material':R['material'],'quantity_release_allowed':False})
+        length_by_thickness[str(nominal if nominal is not None else round(thickness))]+=item['length'];total+=item['length']
+    return rows,{'status':'source_black_closed_short_rectangles','candidates':len(rows),'face_lines':len(faces),'face_pairs':len(pairs),
+                 'rectangles_between_caps':len(pieces),'rejected':dict(rejected),'length_mm':total,'length_mm_by_thickness':dict(length_by_thickness)}
+
+
 def detect(strokes,ink,fills,scale,claimed,window_parts=(),rules=None,trace=None):
     """Strips of unfilled double-line partitions.
 
@@ -173,7 +299,9 @@ def detect(strokes,ink,fills,scale,claimed,window_parts=(),rules=None,trace=None
     R=rules or RULES
     rejected=collections.Counter()
     sheet_pens=sheet_wall_pens(strokes,claimed,scale,R)if R['sheet_pen_statistics']else[]
-    lines=_lines(strokes,scale,R,set(window_parts),sheet_pens)
+    short_enabled=R.get('short_closed_enabled',False)
+    all_lines=_lines(strokes,scale,R,set(window_parts),sheet_pens,min(R['line_min_mm'],R['short_closed_cap_min_mm'])if short_enabled else None)
+    lines=[q for q in all_lines if(q['t1']-q['t0'])*scale>=R['line_min_mm']]if short_enabled else all_lines
     pairs=_pairs(lines,scale,R)
     ink_rows=[(LineString(row['points']),row.get('color'))for row in ink if len(row['points'])>=2]
     ink_rows=[(g,c)for g,c in ink_rows if g.length>0 and not(c is not None and min(c)>.95)]
@@ -270,10 +398,18 @@ def detect(strokes,ink,fills,scale,claimed,window_parts=(),rules=None,trace=None
             'material':R['material'],'quantity_release_allowed':False})
         length_by_thickness[str(nominal if nominal is not None else round(item['thickness']))]+=item['length']
         total+=item['length']
-    return rows,{'status':'source_black_unfilled_face_pair_strips','candidates':len(rows),'face_lines':len(lines),'face_pairs':len(pairs),
+    short_variant=None
+    if short_enabled:
+        short_rows,short_variant=_short_closed(all_lines,ink_rows,ink_tree,fill_geometries,fill_tree,claimed,
+            [item['band']for item in kept if accepted(item)],scale,R,trace)
+        rows.extend(short_rows);total+=short_variant['length_mm']
+        for key,length in short_variant['length_mm_by_thickness'].items():length_by_thickness[key]+=length
+    diagnostics={'status':'source_black_unfilled_face_pair_strips','candidates':len(rows),'face_lines':len(lines),'face_pairs':len(pairs),
                  'strips_with_empty_interior':len(kept)+rejected['duplicate'],'rejected':dict(rejected),'contact_ends':dict(support),
                  'length_mm':total,'length_mm_by_thickness':dict(length_by_thickness),'window_part_faces_skipped':len(set(window_parts)),'sheet_wall_pens_pt':sheet_pens,
                  'material_assignment_verified':False}
+    if short_variant is not None:diagnostics['short_closed']=short_variant
+    return rows,diagnostics
 
 
 def drop_closed_door_leaves(rows,doors,scale,variant,rules=None):
