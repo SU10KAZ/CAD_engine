@@ -37,6 +37,10 @@ CLASS_STYLES = {
                      '01_КЛАДКА_ТОЛЩИНА_НЕ_ОПРЕДЕЛЕНА', 8),
 }
 HATCH_STROKES_STYLE = ('Кладка: исходные штрихи', (35, 150, 65), 'AUX_КЛАДКА_ШТРИХОВКА', 3)
+# Masonry that the operator's hatch class alone let in (the ordinary thresholds refused it): its part outside the other masonry.
+AI_CLASS_STYLE = ('Кладка по классу подписи штриховки (подсказка): кандидат', (190, 60, 170), '01_КЛАДКА_ПО_КЛАССУ_ИИ', 6)
+AI_CLASS_MIN_AREA_MM2 = 100.0     # smaller leftovers of the difference are not written
+AI_CLASS_JOIN_PT = .01            # the other masonry is grown by this much before the difference: a seam is not an own part
 
 # Material layers of the DXF stay as they are; helper geometry gets the AUX_ prefix.
 AUX_LAYER_RENAMES = {

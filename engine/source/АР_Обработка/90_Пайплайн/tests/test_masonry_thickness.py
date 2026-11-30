@@ -124,6 +124,45 @@ class MasonryThicknessTests(unittest.TestCase):
         self.assertEqual(block['classes']['200']['polygons'],1)
         self.assertEqual(block['classes']['80']['polygons'],1)
 
+    def export(self,rows):
+        # 10 mm per pt; rows are PDF-pt masonry fills of the scene
+        scene=SimpleNamespace(layers={k:{'polygons':[],'lines':[]}for k in fp.STYLES})
+        scene.layers['masonry']['polygons']=list(fp.polygon_parts(unary_union([row['geometry']for row in rows])))
+        data={'summary':{'pdf_page':1,'mm_per_pdf_point':10,'crop_pdf_display_pt':[0,0,200,100],
+                         'source_sha256':'synthetic','dataset_id':'synthetic'},'door_assemblies':[],
+              'masonry':[{**row,'geometry':__import__('shapely').geometry.mapping(row['geometry'])}for row in rows]}
+        with tempfile.TemporaryDirectory(dir=p.PROJECT/'_work')as temporary:
+            folder=Path(temporary);result=cad_export(data,scene,folder)
+            doc=p.ezdxf.readfile(folder/result['file'])
+            by_layer={}
+            for entity in doc.modelspace():
+                if entity.dxftype()=='HATCH':by_layer.setdefault(entity.dxf.layer,[]).append(entity)
+        return result,by_layer
+
+    def test_class_only_masonry_goes_to_its_own_layer(self):
+        wall=box(0,0,40,20)                                    # 400 x 200 mm
+        touching=box(30,0,60,20)                               # class-only, overlaps the wall: its overlap stays with the wall
+        free=box(100,0,124,2)                                  # class-only, 240 x 20 mm, nothing near
+        rows=[{'geometry':wall},{'geometry':touching,'hint_class_only':True},{'geometry':free,'hint_class_only':True}]
+        result,layers=self.export(rows)
+        self.assertEqual(result['audit_errors'],0)
+        self.assertEqual(result['layers']['masonry_ai_class'],2)
+        self.assertEqual(len(layers['01_КЛАДКА_ПО_КЛАССУ_ИИ']),2)
+        xdata=layers['01_КЛАДКА_ПО_КЛАССУ_ИИ'][0].get_xdata('AR_PLAN_PASS')
+        self.assertEqual(xdata[0].value,'masonry_ai_class')
+        block=result['masonry_by_thickness']
+        self.assertEqual(block['area_check']['status'],'passed')
+        total=sum(row['area_m2']for row in block['classes'].values())
+        self.assertAlmostEqual(total,(40*20*100)/1e6,places=3)   # only the wall: class-only parts are not in the thickness classes
+
+    def test_without_class_only_rows_no_layer_and_same_thickness_layers(self):
+        rows=[{'geometry':box(0,0,40,20)},{'geometry':box(100,0,124,2)}]
+        result,layers=self.export(rows)
+        self.assertNotIn('masonry_ai_class',result['layers'])
+        self.assertNotIn('01_КЛАДКА_ПО_КЛАССУ_ИИ',layers)
+        block=result['masonry_by_thickness']
+        self.assertAlmostEqual(sum(row['area_m2']for row in block['classes'].values()),(400*200+240*20)/1e6,places=4)
+
     def test_helper_layers_have_aux_prefix_and_materials_do_not(self):
         for key in('walls','boards','frame_zone','screens','cladding'):
             self.assertTrue(mt.cad_layer_name(fp.STYLES[key][2]).startswith('AUX_'),key)

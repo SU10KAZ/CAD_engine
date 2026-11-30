@@ -355,6 +355,33 @@ def add_window_layer(doc,data,model,pdf_page):
     return len(rows)
 
 
+def class_only_masonry(data,scale):
+    """Part of the masonry that only the operator's hatch class let in, minus everything else (PDF pt); None when there is none.
+
+    Rows are marked `hint_class_only` by plan_layers. The part touching or overlapping other masonry stays in the ordinary
+    layers: a region merged into one white fill with a real wall cannot be told apart from it."""
+    marked=[shape(row['geometry'])for row in data.get('masonry',[])if row.get('hint_class_only')]
+    if not marked:return None
+    plain=[shape(row['geometry'])for row in data.get('masonry',[])if not row.get('hint_class_only')]
+    rest=unary_union(marked)
+    if plain:rest=rest.difference(unary_union(plain).buffer(mt.AI_CLASS_JOIN_PT))
+    parts=[part for part in fp.polygon_parts(rest)if part.area*scale*scale>=mt.AI_CLASS_MIN_AREA_MM2]
+    return unary_union(parts)if parts else None
+
+
+def write_class_only_masonry(doc,geometry,model,pdf_page):
+    """HATCH per polygon on the layer of class-only masonry (created only when there is one); returns the number written."""
+    _,color,layer,aci=mt.AI_CLASS_STYLE
+    doc.layers.new(layer,dxfattribs={'color':aci,'true_color':(color[0]<<16)|(color[1]<<8)|color[2]})
+    count=0
+    for part in fp.polygon_parts(geometry):
+        hatch=doc.modelspace().add_hatch(dxfattribs={'layer':layer})
+        hatch.paths.add_polyline_path(fp.clean_cad_ring(model(part.exterior.coords)),is_closed=True,flags=1)
+        for ring in part.interiors:hatch.paths.add_polyline_path(fp.clean_cad_ring(model(ring.coords)),is_closed=True,flags=0)
+        hatch.set_xdata('AR_PLAN_PASS',[(1000,'masonry_ai_class'),(1071,pdf_page)]);count+=1
+    return count
+
+
 def cad_export(data,scene,folder,*,require_geometry=False):
     """A fresh semantic DXF; no native-CAD underlay is read."""
     doc=p.ezdxf.new('R2018');doc.units=4;doc.appids.new('AR_PLAN_PASS')
@@ -375,6 +402,9 @@ def cad_export(data,scene,folder,*,require_geometry=False):
         polygons=scene.layers[key]['polygons']
         if key=='masonry':
             # Masonry polygons are merged: thickness is taken locally, classes go to their own layers.
+            class_only=class_only_masonry(data,scale)
+            if class_only is not None:
+                polygons=[part for geometry in polygons for part in fp.polygon_parts(geometry.difference(class_only))]
             parts=[Polygon(model(part.exterior.coords),[model(ring.coords)for ring in part.interiors])
                    for geometry in polygons for part in fp.polygon_parts(geometry)]
             by_class,source_area=mt.split_masonry(parts)
@@ -386,6 +416,7 @@ def cad_export(data,scene,folder,*,require_geometry=False):
                     hatch.paths.add_polyline_path(fp.clean_cad_ring(list(polygon.exterior.coords)),is_closed=True,flags=1)
                     for ring in polygon.interiors:hatch.paths.add_polyline_path(fp.clean_cad_ring(list(ring.coords)),is_closed=True,flags=0)
                     hatch.set_xdata('AR_PLAN_PASS',[(1000,key),(1071,summary['pdf_page'])]);count+=1
+            if class_only is not None:counts['masonry_ai_class']=write_class_only_masonry(doc,class_only,model,summary['pdf_page'])
             polygons=[]
         for geometry in polygons:
             for polygon in fp.polygon_parts(geometry):

@@ -94,6 +94,35 @@ class HatchClassesTests(unittest.TestCase):
         self.assertIn('hint_hatch_signature',mine[0]);self.assertIn('nominal_width_mm',mine[0])
         self.assertEqual(state['classes'][0]['added'],1)
 
+    def test_masonry_class_marks_regions_taken_only_by_the_class(self):
+        with tempfile.TemporaryDirectory()as folder:
+            path=self.build_pdf(folder)
+            plain,_,_=self.analyze(path)
+            hinted,_,_=self.analyze(path,[purple_class('masonry')])
+        by_source={row['source_path']:row for row in hinted['masonry']if'hint_hatch_signature'in row}
+        self.assertEqual(len(by_source),1)
+        row=next(iter(by_source.values()))
+        self.assertIs(row['hint_class_only'],True,'ordinary thresholds refuse the sparse purple hatch')
+        self.assertFalse([q for q in plain['masonry']if q['source_path']==row['source_path']])
+        self.assertFalse([q for q in plain['masonry']if'hint_class_only'in q],'without a class nothing is marked')
+
+    def test_insulation_class_goes_to_insulation_layer_not_masonry(self):
+        with tempfile.TemporaryDirectory()as folder:
+            data,_,state=self.analyze(self.build_pdf(folder),[purple_class('insulation')])
+        self.assertEqual(data['monolith'],[])
+        self.assertEqual(len(data['insulation']),1)
+        row=data['insulation'][0]
+        self.assertEqual(row['classification_evidence'],'operator_hint_hatch_signature')
+        self.assertIsInstance(row['hatch_lines'],list);self.assertTrue(all('points'in line for line in row['hatch_lines']))
+        self.assertIs(row['quantity_release_allowed'],False)
+        self.assertFalse([q for q in data['masonry']if q['source_path']==row['source_path']])
+        self.assertEqual(state['classes'][0]['added'],1)
+        self.assertEqual(data['summary']['insulation_underlays'],1)
+
+    def test_insulation_class_is_accepted_by_validation(self):
+        hints={'schema':ch.SCHEMA,'page':1,'hints':[],'hatch_classes':[purple_class('insulation')]}
+        self.assertEqual(ch.validate(hints),hints)
+
     def test_ignore_class_takes_region_nowhere(self):
         with tempfile.TemporaryDirectory()as folder:
             data,_,state=self.analyze(self.build_pdf(folder),[purple_class('ignore')])

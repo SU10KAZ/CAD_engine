@@ -3,10 +3,14 @@
 Подсказка — только область поиска и вердикт «стена ложная»; геометрию и числа строит и считает
 движок. Рамка `bbox_mm` — в системе координат DXF вида (мм, X вправо, Y вверх, как полигоны
 walls.json); рамкой геометрия не режется: конструкция, заливка или блок двери берутся целиком, по
-доле площади внутри рамки (центру блока).
+доле площади внутри рамки (центру блока). Единственное исключение - частичный `false_wall` (v1.30).
 
 - `false_wall`: конструкции, у которых не меньше `FALSE_WALL_SHARE` площади внутри рамки или id в
   `construction_ids`, исключаются из результата (в том числе каркасные перегородки).
+  Частичный режим (v1.30): рамка без `construction_ids`, в которой нет конструкций с долей
+  `FALSE_WALL_SHARE`, но есть кладка, занимающая рамку (радиатор или шкаф, слитый торцом с
+  длинной стеной в одной заливке): из кладки вырезается рамка, остаток собирается обычными
+  правилами; если остаток - не один кусок, подсказка `no_candidate`, стена не трогается.
 - `missing_wall`: внутри рамки (+ `BOX_MARGIN_MM`) повторный проход тех же правил классов и
   номиналов с ослабленными порогами `WALL_RELAXED` над заливками рамки и над заливками слоя
   `QA_МОНОЛИТ_НЕ_СТЕНА_ПРОВЕРИТЬ`. Берутся только конструкции, не перекрывающие уже найденные.
@@ -54,6 +58,12 @@ STATUS_UNSUPPORTED = "unsupported"
 BOX_MARGIN_MM = 200.0
 # Доля площади конструкции в рамке, с которой false_wall её исключает
 FALSE_WALL_SHARE = 0.6
+# Частичный false_wall (v1.30): вырезаемая часть не меньше этой площади, мм², и занимает не меньше
+# этой доли рамки; рамка узкая - не больше этой площади, мм², и этой длинной стороны, мм
+PART_MIN_AREA_MM2 = 20000.0
+PART_BOX_FILL_MIN = 0.4
+PART_BOX_MAX_AREA_MM2 = 2.5e6
+PART_BOX_MAX_SIDE_MM = 3500.0
 # Доля площади заливки в рамке с запасом, с которой она участвует в повторном поиске стен
 FILL_IN_BOX_SHARE = 0.5
 # Кандидат, перекрывающий уже найденное больше этой доли своей площади, — не новая стена
@@ -207,6 +217,7 @@ class WallOutcome:
     frames: list[Construction]
     added: list[Construction]
     removed_ids: set[str]
+    issues: list[Issue] = field(default_factory=list)
 
 
 def apply_wall_hints(
@@ -223,30 +234,8 @@ def apply_wall_hints(
     original = list(cons)
     keep_cons, keep_frames = list(cons), list(frames)
     removed: set[str] = set()
-    for hint in hints:
-        if hint.type != TYPE_FALSE_WALL:
-            continue
-        res = results[hint.id]
-        names = set(hint.construction_ids)
-        hit = [
-            c.id
-            for c in (*keep_cons, *keep_frames)
-            if c.id in names or _share(c.polygon, hint.bbox) >= FALSE_WALL_SHARE
-        ]
-        if not hit:
-            res.reason = (
-                f"в рамке нет конструкций с долей площади не меньше {FALSE_WALL_SHARE:.0%} "
-                "и id из construction_ids"
-            )
-            continue
-        removed.update(hit)
-        keep_cons = [c for c in keep_cons if c.id not in removed]
-        keep_frames = [c for c in keep_frames if c.id not in removed]
-        res.status, res.removed_ids = STATUS_APPLIED, sorted(hit)
     added: list[Construction] = []
-    base_union = shapely.union_all([c.polygon for c in original]) if original else Polygon()
-    all_fill = [p for polys in fill.polygons.values() for p in polys]
-    fill_union = shapely.union_all(all_fill) if all_fill else Polygon()
+    issues: list[Issue] = []
     layers = {
         "masonry": dxf.masonry_layers,
         "monolith": (
@@ -255,6 +244,46 @@ def apply_wall_hints(
             else dxf.monolith_layers
         ),
     }
+    for hint in hints:
+        if hint.type != TYPE_FALSE_WALL:
+            continue
+        res = results[hint.id]
+        names = set(hint.construction_ids)
+        hit = [
+            c.id
+            for c in (*keep_cons, *added, *keep_frames)
+            if c.id in names or _share(c.polygon, hint.bbox) >= FALSE_WALL_SHARE
+        ]
+        if not hit:
+            if not names and _partial_false_wall(
+                hint,
+                res,
+                [*keep_cons, *added],
+                layers,
+                params,
+                legend_masonry,
+                frozenset({c.id for c in original} | {c.id for c in added} | removed),
+                added,
+                removed,
+                issues,
+            ):
+                keep_cons = [c for c in keep_cons if c.id not in removed]
+                added[:] = [c for c in added if c.id not in removed]
+                continue
+            if not res.reason:
+                res.reason = (
+                    f"в рамке нет конструкций с долей площади не меньше {FALSE_WALL_SHARE:.0%} "
+                    "и id из construction_ids"
+                )
+            continue
+        removed.update(hit)
+        keep_cons = [c for c in keep_cons if c.id not in removed]
+        added[:] = [c for c in added if c.id not in removed]
+        keep_frames = [c for c in keep_frames if c.id not in removed]
+        res.status, res.removed_ids = STATUS_APPLIED, sorted(hit)
+    base_union = shapely.union_all([c.polygon for c in original]) if original else Polygon()
+    all_fill = [p for polys in fill.polygons.values() for p in polys]
+    fill_union = shapely.union_all(all_fill) if all_fill else Polygon()
     relaxed = RelaxedParams(params, WALL_RELAXED)
     for hint in hints:
         if hint.type != TYPE_MISSING_WALL:
@@ -273,7 +302,74 @@ def apply_wall_hints(
         added.extend(found)
         res.status, res.added_ids = STATUS_APPLIED, [c.id for c in found]
     final = sorted([*keep_cons, *added], key=construction_sort_key)
-    return WallOutcome(final, keep_frames, added, removed)
+    return WallOutcome(final, keep_frames, added, removed, issues)
+
+
+def _partial_false_wall(
+    hint: Hint,
+    res: HintResult,
+    keep_cons: list[Construction],
+    layers: dict[str, dict[str, BaseGeometry]],
+    params: Params,
+    legend_masonry: tuple[float, ...],
+    taken: frozenset[str],
+    added: list[Construction],
+    removed: set[str],
+    issues: list[Issue],
+) -> bool:
+    """Частичный `false_wall` (v1.30): вырезает рамку из кладки, занимающей её не целиком.
+
+    Только кладка (монолит и каркасные перегородки не режутся), только узкая рамка, остаток - ровно
+    один кусок, собранный обычными порогами. Иначе ничего не меняется: причина в `res.reason`
+    (если кандидатов нет, причина пуста - сработает общая). Возвращает True, если вырез сделан.
+    """
+    rect = box(*hint.bbox)
+    candidates = [
+        c
+        for c in keep_cons
+        if c.family == "masonry"
+        and (inside := c.polygon.intersection(rect).area) >= PART_MIN_AREA_MM2
+        and inside / rect.area >= PART_BOX_FILL_MIN
+    ]
+    if not candidates:
+        return False
+    width, height = hint.bbox[2] - hint.bbox[0], hint.bbox[3] - hint.bbox[1]
+    if rect.area > PART_BOX_MAX_AREA_MM2 or max(width, height) > PART_BOX_MAX_SIDE_MM:
+        res.reason = "рамка слишком большая для частичного удаления: сузьте рамку вокруг предмета"
+        return False
+    plan: list[tuple[Construction, list[Construction]]] = []
+    for c in candidates:
+        parts = [g for g in shapely.get_parts(c.polygon.difference(rect)) if isinstance(g, Polygon)]
+        built = build_constructions(
+            Fill({"masonry": parts, "monolith": []}), layers, params, [], legend_masonry
+        )
+        if len(built) != 1:
+            res.reason = (
+                "рамка пересекает стену посередине или вырез не оставляет стены: "
+                f"из конструкции {c.id} получается кусков: {len(built)}; сузьте рамку"
+            )
+            return False
+        plan.append((c, built))
+    new_taken = set(taken)
+    for c, built in plan:
+        assign_ids(built, frozenset(new_taken))
+        new_taken.update(b.id for b in built)
+        removed.add(c.id)
+        added.extend(built)
+        res.removed_ids.append(c.id)
+        res.added_ids.extend(b.id for b in built)
+        cut = c.polygon.intersection(rect).area
+        issues.append(
+            Issue(
+                "partial_false_wall",
+                f"подсказка {hint.id}: из конструкции {c.id} вырезано {cut / 1e6:.3f} м² "
+                f"({', '.join(b.id for b in built)} - остаток)",
+            )
+        )
+    res.status = STATUS_APPLIED
+    cut_total = sum(c.polygon.intersection(rect).area for c, _ in plan)
+    res.reason = f"вырезано {cut_total / 1e6:.3f} м² из конструкции"
+    return True
 
 
 def _find_missing_walls(

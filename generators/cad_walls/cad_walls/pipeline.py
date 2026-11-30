@@ -17,7 +17,12 @@ from shapely.geometry.polygon import orient
 
 from cad_walls import levels as levels_mod
 from cad_walls.axes import read_axes
-from cad_walls.constructions import Construction, build_constructions
+from cad_walls.constructions import (
+    Construction,
+    build_constructions,
+    rect_thickness,
+    split_ai_rejected,
+)
 from cad_walls.control import class_area_issues
 from cad_walls.dxfin import read_dxf
 from cad_walls.errors import Issue, WallsError
@@ -326,6 +331,49 @@ def _with_shapes(
     return kept, shapes
 
 
+def _ai_rejected_items(
+    rejected: list[tuple[Construction, str]], shapes: dict[str, Polygon]
+) -> list[dict[str, object]]:
+    """Отбракованная кладка по классу ИИ (v1.30): те же поля, что у конструкции, и причина."""
+    return [{**_construction(c, shapes[c.id]), "reason": reason} for c, reason in rejected]
+
+
+def _insulation(geom: BaseGeometry, p: Params) -> list[dict[str, object]]:
+    """Утеплитель со слоя движка (v1.30): контур, площадь, толщина и длина по оси.
+
+    Не конструкция кладки или монолита: в `constructions`, итоги, плиту и площади не входит.
+    Толщина - по площади и периметру контура, длина - площадь на толщину (как у кладки).
+    """
+    if geom.is_empty:
+        return []
+    min_area = p.num("min_construction_area_mm2")
+    parts = sorted(
+        (g for g in _polygons(geom) if g.area >= min_area),
+        key=lambda g: (round(g.bounds[0], 1), round(g.bounds[1], 1), round(g.area, 1)),
+    )
+    out: list[dict[str, object]] = []
+    for n, part in enumerate(parts, start=1):
+        shape = _out_shape(part)
+        if shape is None:
+            continue
+        t = rect_thickness(part.area, part.length)
+        x0, y0, x1, y1 = part.bounds
+        out.append(
+            {
+                "id": f"ins{n}",
+                "kind": "insulation",
+                "source_layers": list(p.texts("layers_insulation")),
+                "polygon": _polygon(shape),
+                "area_plan_mm2": _r(part.area),
+                "thickness_measured_mm": _r(t),
+                "length_axis_mm": _r(part.area / t) if t > 0 else 0.0,
+                "centroid": [_r(part.centroid.x), _r(part.centroid.y)],
+                "bbox": [_r(x0), _r(y0), _r(x1), _r(y1)],
+            }
+        )
+    return out
+
+
 def build(args: Args) -> Built:
     params: Params = load_params(args.params)
     hint_list = load_hints(args.hints) if args.hints is not None else None
@@ -361,12 +409,20 @@ def build(args: Args) -> Built:
         outcome = apply_wall_hints(
             hint_list, hint_results, cons, frames, fill, dxf, params, legend.masonry_thicknesses()
         )
+        mesh_issues.extend(outcome.issues)
         if outcome.removed_ids or outcome.added:
             _, added_shapes = _with_shapes(outcome.added, mesh_issues)
             shapes.update(added_shapes)
             cons = [c for c in outcome.cons if c.id in shapes]
             frames = outcome.frames
             fill_polys = [c.polygon for c in cons]
+    # v1.30: кладка по классу ИИ без номинала, тонкая или изолированная, - не кладка
+    ai = split_ai_rejected(cons, frames, dxf.masonry_ai, params)
+    ai_rejected = _ai_rejected_items(ai.rejected, shapes)
+    if ai.rejected:
+        cons = ai.kept
+        # отбракованные заливки не должны попасть в плиту и площадь
+        fill_polys = [c.polygon for c in cons]
     openings = build_openings(cons, dxf.doors, params)
     if hint_list:
         openings = apply_door_hints(hint_list, hint_results, cons, dxf.doors, openings, params)
@@ -407,12 +463,22 @@ def build(args: Args) -> Built:
         for o in openings
         if o.kind == "door" and o.status == "no_data"
     ]
+    if ai.rejected:
+        length_m = sum(c.length_axis for c, _ in ai.rejected) / 1000
+        issues.append(
+            Issue(
+                "ai_class_masonry_rejected",
+                f"кладка по классу ИИ: {len(ai.rejected)} шт., {length_m:.1f} м оси - не кладка "
+                "по правилам толщины и изоляции (ai_rejected), в итоги не входит: проверить класс",
+            )
+        )
     issues += class_area_issues(
         cons,
         args.control,
         params.num("class_area_tol"),
         params.num("class_area_boundary_mm"),
         fill.overlap_mm2,
+        dxf.masonry_ai,
     )
     if residue > params.num("residue_tol"):
         issues.append(
@@ -434,6 +500,8 @@ def build(args: Args) -> Built:
         "legend": legend.to_json(),
         "constructions": [_construction(c, shapes[c.id], hints.get(c.id)) for c in cons],
         "frame_partitions": [_construction(c, frame_shapes[c.id]) for c in frames],
+        "ai_rejected": ai_rejected,
+        "insulation": _insulation(dxf.insulation, params),
         "openings": [_opening(o, params.num("door_leaf_thickness_mm"), kinds) for o in openings],
         "slab": _slab(slab),
         "slab_holes": _slab_holes(slab),

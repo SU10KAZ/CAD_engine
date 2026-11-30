@@ -10,6 +10,10 @@ furniture or equipment. All thresholds are in templates/unfilled-partition-strip
 Short closed strips (a pier between a wall and a door jamb, 100-250 mm long) are drawn as a closed rectangle of four black lines
 of the wall pen and are too short for the pair test above. They are accepted by `_short_closed` only when all four sides are drawn,
 the interior is empty, and an end touches claimed material or an accepted long strip (gap up to short_closed_contact_mm).
+
+A stepped contour at a doorway (an L- or T-shaped closed outline of 5-8 right-angle vertices) is not a rectangle and is found by
+`_short_polygons`: faces of the black wall-pen lines (`polygonize`, line ends extended by short_closed_tolerance_mm because the
+corners are drawn with a gap), accepted under the same evidence plus contact with claimed material or an accepted strip.
 """
 from __future__ import annotations
 import collections
@@ -17,7 +21,7 @@ import json
 import math
 from pathlib import Path
 from shapely.geometry import LineString,Polygon,mapping,shape
-from shapely.ops import unary_union
+from shapely.ops import polygonize,unary_union
 from shapely.prepared import prep
 from shapely.strtree import STRtree
 from shapely import get_parts
@@ -286,6 +290,79 @@ def _short_closed(lines,ink_rows,ink_tree,fill_geometries,fill_tree,claimed,acce
                  'rectangles_between_caps':len(pieces),'rejected':dict(rejected),'length_mm':total,'length_mm_by_thickness':dict(length_by_thickness)}
 
 
+def _short_polygons(lines,ink_rows,ink_tree,fill_geometries,fill_tree,claimed,taken,scale,rules,trace=None):
+    """Closed stepped outlines (5-8 right-angle vertices) of black wall-pen lines at a doorway: a jamb step drawn without fill.
+
+    lines: black wall-pen lines down to short_polygon_line_min_mm. taken: polygons of the accepted strips (long, short rectangles).
+    Returns (rows shaped like the long strips, diagnostics). Free standing outlines (furniture, equipment) have no contact and are rejected."""
+    R=rules;rejected=collections.Counter();rows=[]
+    if not lines:return rows,{'status':'source_black_closed_stepped_outlines','candidates':0,'faces':0,'rejected':{},'length_mm':0,'length_mm_by_thickness':{}}
+    reach=R['short_closed_tolerance_mm']/scale
+    segments=[]
+    for line in lines:
+        (ax,ay),(bx,by)=line['geometry'].coords[0],line['geometry'].coords[-1];u=line['u']
+        segments.append(LineString([(ax-u[0]*reach,ay-u[1]*reach),(bx+u[0]*reach,by+u[1]*reach)]))
+    line_tree=STRtree([q['geometry']for q in lines])
+    claimed_prepared=prep(claimed)if claimed is not None and not claimed.is_empty else None
+    taken_union=unary_union(taken)if taken else None
+    contact=R['short_polygon_contact_mm']/scale;inset=R['short_polygon_interior_inset_mm']/scale
+    area_min=R['short_polygon_area_min_mm2']/scale/scale;area_max=R['short_polygon_area_max_mm2']/scale/scale
+    shrink_min=R['short_polygon_width_min_mm']/2/scale;shrink_max=R['short_polygon_width_max_mm']/2/scale
+    simplify=.5/scale;ortho=math.radians(R['short_polygon_ortho_deg']);faces=list(polygonize(unary_union(segments)))
+    total=0;length_by_thickness=collections.Counter()
+    for face in faces:
+        if face.area<area_min or face.area>area_max:continue
+        def reject(reason):
+            rejected[reason]+=1
+            if trace is not None:trace.append((face,'polygon_'+reason))
+        outline=face.simplify(simplify,preserve_topology=True)
+        if outline.geom_type!='Polygon'or outline.interiors:reject('has_holes');continue
+        corners=list(outline.exterior.coords)[:-1]
+        if len(corners)<=4:continue  # a rectangle is the short_closed path
+        if len(corners)>R['short_polygon_max_vertices']:reject('too_many_vertices');continue
+        edges=[(corners[i],corners[(i+1)%len(corners)])for i in range(len(corners))]
+        longest=max(edges,key=lambda e:math.dist(*e));base=math.atan2(longest[1][1]-longest[0][1],longest[1][0]-longest[0][0])
+        off_axis=lambda a,b:abs((math.atan2(b[1]-a[1],b[0]-a[0])-base+math.pi/4)%(math.pi/2)-math.pi/4)
+        if any(off_axis(a,b)>ortho for a,b in edges):reject('not_right_angled');continue
+        if face.buffer(-shrink_min,join_style=2).is_empty:reject('too_thin');continue
+        if not face.buffer(-shrink_max,join_style=2).is_empty:reject('too_wide');continue
+        inner=face.buffer(-inset,join_style=2)
+        if inner.is_empty:reject('too_thin');continue
+        wide=face.buffer(R['passing_ink_margin_mm']/scale);inked=False
+        for index in sorted(int(q)for q in ink_tree.query(inner)):
+            geometry,_=ink_rows[index]
+            if not geometry.intersects(inner)or geometry.intersection(inner).length*scale<R['ink_min_length_mm']:continue
+            if geometry.difference(wide).length*scale>=R['passing_ink_min_mm']:continue
+            inked=True;break
+        if inked:reject('inner_ink');continue
+        if fill_tree is not None and any(g.area<=R['filled_area_ratio_max']*face.area and face.intersection(g).area>=R['filled_overlap_min']*face.area
+                                         for g in(fill_geometries[int(q)]for q in fill_tree.query(face))):
+            reject('filled');continue
+        if claimed_prepared is not None and claimed_prepared.intersects(face)and face.intersection(claimed).area>R['claimed_overlap_max']*face.area:reject('overlaps_claimed');continue
+        if taken_union is not None and face.intersection(taken_union).area>.5*face.area:reject('overlaps_accepted_strip');continue
+        region=face if claimed_prepared is None else face.difference(claimed)
+        if region.is_empty or region.area<area_min or region.geom_type!='Polygon':reject('too_small');continue
+        touches=None
+        if claimed_prepared is not None and claimed.distance(face)<=contact:touches='material'
+        elif taken_union is not None and taken_union.distance(face)<=contact:touches='strip'
+        if touches is None:reject('no_contact');continue
+        sources=sorted({key for index in line_tree.query(face.buffer(reach))for key in lines[int(index)]['keys']if lines[int(index)]['geometry'].distance(face.exterior)<=reach})
+        if not sources:reject('no_source');continue
+        width=2*region.area/max(region.length,1e-9)*scale;length=region.area*scale*scale/max(width,1e-9)
+        nearest=min(R['nominal_thickness_mm'],key=lambda q:abs(q-width))
+        nominal=nearest if abs(nearest-width)<=R['nominal_tolerance_mm']else None
+        if trace is not None:trace.append((face,'polygon_accepted'))
+        rows.append({'source_path':sources[0][0],'source_boundary_parts':[list(q)for q in sources],
+            'geometry':mapping(region),'fill':None,'hatch_lines':[],'boundary_support_fraction':1,
+            'nominal_width_mm':nominal,'measured_short_side_mm':width,'strip_length_mm':length,
+            'strip_angle_deg':math.degrees(base)%180,'contact_ends':[touches,None],
+            'geometry_source':'source_black_closed_stepped_outline_without_fill_or_hatch','template_id':R['id'],
+            'material':R['material'],'quantity_release_allowed':False})
+        length_by_thickness[str(nominal if nominal is not None else round(width))]+=length;total+=length
+    return rows,{'status':'source_black_closed_stepped_outlines','candidates':len(rows),'faces':len(faces),'rejected':dict(rejected),
+                 'length_mm':total,'length_mm_by_thickness':dict(length_by_thickness)}
+
+
 def detect(strokes,ink,fills,scale,claimed,window_parts=(),rules=None,trace=None):
     """Strips of unfilled double-line partitions.
 
@@ -409,6 +486,14 @@ def detect(strokes,ink,fills,scale,claimed,window_parts=(),rules=None,trace=None
                  'length_mm':total,'length_mm_by_thickness':dict(length_by_thickness),'window_part_faces_skipped':len(set(window_parts)),'sheet_wall_pens_pt':sheet_pens,
                  'material_assignment_verified':False}
     if short_variant is not None:diagnostics['short_closed']=short_variant
+    if short_enabled and R.get('short_polygon_enabled',False):
+        polygon_lines=_lines(strokes,scale,R,set(window_parts),sheet_pens,R['short_polygon_line_min_mm'])
+        taken=[item['band']for item in kept if accepted(item)]+[shape(row['geometry'])for row in rows]
+        polygon_rows,polygon_variant=_short_polygons(polygon_lines,ink_rows,ink_tree,fill_geometries,fill_tree,claimed,taken,scale,R,trace)
+        rows.extend(polygon_rows)
+        diagnostics['short_polygons']=polygon_variant;diagnostics['candidates']=len(rows)
+        diagnostics['length_mm']+=polygon_variant['length_mm']
+        for key,length in polygon_variant['length_mm_by_thickness'].items():diagnostics['length_mm_by_thickness'][key]=diagnostics['length_mm_by_thickness'].get(key,0)+length
     return rows,diagnostics
 
 

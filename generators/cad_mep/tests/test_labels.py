@@ -293,6 +293,27 @@ def test_fallback_wall_polys_take_hatches_of_wall_layers(tmp_path: Path) -> None
     assert all(p.bounds[0] == 500.0 for p in polys)  # сдвиг в локальные координаты
 
 
+def test_ai_class_masonry_layer_is_masonry_like_main_layer() -> None:
+    """Слой «01_КЛАДКА_ПО_КЛАССУ_ИИ» (движок 2026.11.30) — кладка наравне с основным слоем."""
+    ai_layer = "01_КЛАДКА_ПО_КЛАССУ_ИИ"
+    for key in ("fallback_wall_layers", "dxf_pier_layers", "dxf_underlay_hatch_layers"):
+        assert ai_layer in PARAMS.texts(key), key
+    doc = new_dxf()
+    msp = doc.modelspace()
+    ring = [(1500.0, 0.0), (2500.0, 0.0), (2500.0, 100.0), (1500.0, 100.0)]
+    for layer, dy in (("01_КЛАДКА_100", 0.0), (ai_layer, 500.0)):
+        hatch = msp.add_hatch(dxfattribs={"layer": layer})
+        hatch.paths.add_polyline_path([(x, y + dy) for x, y in ring], is_closed=True)
+    # режим «без марок»: кладка по классу ИИ добавляется к заливкам стен PDF как стена
+    polys = dxfin.fallback_wall_polys(doc, PARAMS, (1000.0, 0.0), (0.0, 0.0, 5000.0, 5000.0))
+    assert sorted(p.bounds[1] for p in polys) == [0.0, 500.0]
+    # простенки фасада и подложка A-WALL берут тот же слой
+    piers = dxfin.hatch_polys(doc, set(PARAMS.texts("dxf_pier_layers")), (1000.0, 0.0))
+    assert sorted(p.bounds[1] for p in piers) == [0.0, 500.0]
+    under = dxfin.hatch_polys(doc, set(PARAMS.texts("dxf_underlay_hatch_layers")), (0.0, 0.0))
+    assert sum(p.area for p in under) == 2 * 1000.0 * 100.0
+
+
 def test_regular_marks_get_pdf_walls_only(tmp_path: Path) -> None:
     files = synth.write_inputs(synth.build_floor(hall=True), tmp_path)
     pl = plan.open_plan(files["pdf"], 0, files["dxf"], files["scale"], files["preview"], None)

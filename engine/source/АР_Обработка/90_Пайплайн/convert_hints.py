@@ -5,7 +5,7 @@
     {"schema": "quantor.cad_convert_hints.v1", "page": 1,
      "hints": [{"id": "ai-1", "type": "missing_wall|missing_door", "bbox_pt": [x0, y0, x1, y1], "comment": "..."}],
      "hatch_classes": [{"signature_id": "a1b2c3", "color": [r, g, b], "pen_pt": 0.28, "angle_deg": 135, "pitch_pt": 4.5,
-                        "class": "monolith|masonry|ignore"}]}
+                        "class": "monolith|masonry|insulation|ignore"}]}
 
 `hatch_classes` (необязательно, до 20) — классы подписей штриховки белой заливки; при них `hints` может быть пустым.
 
@@ -25,7 +25,7 @@ ERROR_PREFIX='Подсказки преобразования'
 HINT_TYPES=('missing_wall','missing_door')
 MAX_HINTS=200
 MAX_HATCH_CLASSES=20
-HATCH_CLASSES=('monolith','masonry','ignore')
+HATCH_CLASSES=('monolith','masonry','insulation','ignore')
 HATCH_CLASS_FIELDS={'signature_id','color','pen_pt','angle_deg','pitch_pt','class'}
 MAX_ID_LENGTH=100
 MAX_COMMENT_LENGTH=2000
@@ -78,7 +78,7 @@ def _validate_hatch_classes(values):
         if not(_number(item.get('pen_pt')) and item['pen_pt']>0):_fail('pen_pt — число больше 0.')
         if not(_number(item.get('angle_deg')) and 0<=item['angle_deg']<180):_fail('angle_deg — число 0..<180.')
         if not(_number(item.get('pitch_pt')) and item['pitch_pt']>0):_fail('pitch_pt — число больше 0.')
-        if item.get('class') not in HATCH_CLASSES:_fail('class — monolith, masonry или ignore.')
+        if item.get('class') not in HATCH_CLASSES:_fail('class — monolith, masonry, insulation или ignore.')
         ident=item.get('signature_id')
         if ident is not None and(not isinstance(ident,str) or not 0<len(ident)<=MAX_ID_LENGTH):_fail('signature_id — строка до 100 символов.')
     return values

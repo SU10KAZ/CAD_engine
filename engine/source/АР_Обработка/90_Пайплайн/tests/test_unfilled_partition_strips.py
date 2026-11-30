@@ -362,4 +362,84 @@ class ShortClosedStrips(unittest.TestCase):
         self.assertAlmostEqual(variant['length_mm'],2000,delta=1)
 
 
+def outline(vertices,sid,gap=1.0,pen=.51,dx=0,dy=0):
+    """Closed outline drawn as separate black lines; every line is shortened at both ends so a corner has a gap of `gap` mm."""
+    rows=[]
+    for i,(a,b)in enumerate(zip(vertices,vertices[1:]+vertices[:1])):
+        length=math.dist(a,b);cut=gap/2/length
+        p=(a[0]+(b[0]-a[0])*cut+dx,a[1]+(b[1]-a[1])*cut+dy);q=(b[0]-(b[0]-a[0])*cut+dx,b[1]-(b[1]-a[1])*cut+dy)
+        rows.append(stroke([p,q],sid+i,pen=pen))
+    return rows
+
+
+ELL=[(0,0),(300,0),(300,80),(80,80),(80,300),(0,300)]  # a stepped jamb outline: arms 80 mm, area 41600 mm2
+
+
+def polygon_rows(rows):
+    return [q for q in rows if q['geometry_source']=='source_black_closed_stepped_outline_without_fill_or_hatch']
+
+
+class SteppedOutlines(unittest.TestCase):
+    def test_stepped_outline_at_a_wall_is_accepted_with_corner_gaps(self):
+        for gap in(0.0,1.0,4.0):
+            with self.subTest(gap=gap):
+                rows,variant=run(outline(ELL,100,gap),claimed=WALL)
+                found=polygon_rows(rows)
+                self.assertEqual(len(found),1)
+                self.assertAlmostEqual(shape(found[0]['geometry']).area,41600,delta=400)
+                self.assertEqual(found[0]['contact_ends'][0],'material')
+                self.assertEqual(found[0]['quantity_release_allowed'],False)
+                self.assertEqual(variant['short_polygons']['candidates'],1)
+
+    def test_free_standing_stepped_outline_is_furniture(self):
+        rows,variant=run(outline(ELL,100,dx=5000,dy=500),claimed=WALL)
+        self.assertEqual(polygon_rows(rows),[])
+        self.assertEqual(variant['short_polygons']['rejected'],{'no_contact':1})
+
+    def test_outline_leaning_on_an_accepted_strip_is_accepted(self):
+        faces=pair(0,2000,2000,80,1)  # a long strip over the wall, touches the wall end
+        rows,_=run([*faces,*outline(ELL,100,dx=0,dy=2080)],claimed=WALL)
+        self.assertEqual(len(polygon_rows(rows)),1)
+
+    def test_inner_ink_rejects_the_outline(self):
+        hatch=[stroke([(20,20),(60,60)],30,color=GREY,pen=.28),stroke([(150,10),(190,70)],31,color=GREY,pen=.28)]
+        rows,variant=run(outline(ELL,100),extra_ink=hatch,claimed=WALL)
+        self.assertEqual(polygon_rows(rows),[])
+        self.assertEqual(variant['short_polygons']['rejected'],{'inner_ink':1})
+
+    def test_filled_outline_is_rejected(self):
+        rows,variant=run(outline(ELL,100),fills=[Polygon(ELL)],claimed=WALL)
+        self.assertEqual(polygon_rows(rows),[])
+        self.assertEqual(variant['short_polygons']['rejected'],{'filled':1})
+
+    def test_outline_over_claimed_material_is_rejected(self):
+        rows,variant=run(outline(ELL,100),claimed=WALL.union(Polygon(ELL)))
+        self.assertEqual(polygon_rows(rows),[])
+        self.assertEqual(variant['short_polygons']['rejected'],{'overlaps_claimed':1})
+
+    def test_slanted_corner_is_not_a_right_angled_outline(self):
+        rows,variant=run(outline([(0,0),(300,0),(300,80),(140,80),(80,140),(80,300),(0,300)],100),claimed=WALL)
+        self.assertEqual(polygon_rows(rows),[])
+        self.assertEqual(variant['short_polygons']['rejected'],{'not_right_angled':1})
+
+    def test_arms_wider_than_the_limit_are_rejected(self):
+        wide=[(0,0),(300,0),(300,300),(300-260,300),(300-260,260),(0,260)]  # a stepped but fat blob: 260 mm arms
+        rows,_=run(outline(wide,100),claimed=WALL)
+        self.assertEqual(polygon_rows(rows),[])
+
+    def test_rectangle_stays_on_the_short_closed_path(self):
+        faces=pier(0,115,1)
+        rows,variant=run(faces,claimed=WALL)
+        self.assertEqual(polygon_rows(rows),[])
+        self.assertEqual(len(short_rows(rows)),1)
+        self.assertEqual(variant['short_polygons']['candidates'],0)
+
+    def test_switch_returns_the_old_result(self):
+        off={**RULES,'short_polygon_enabled':False}
+        faces=outline(ELL,100)
+        rows,variant=detect(faces,[ink(q)for q in faces],[],SCALE,WALL,(),off)
+        self.assertEqual(rows,[])
+        self.assertNotIn('short_polygons',variant)
+
+
 if __name__=='__main__':unittest.main()

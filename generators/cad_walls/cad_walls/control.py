@@ -24,6 +24,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from shapely.geometry.base import BaseGeometry
+
 from cad_walls.constructions import Construction
 from cad_walls.errors import Issue
 
@@ -94,8 +96,13 @@ def class_area_issues(
     tolerance: float,
     boundary_mm: float = 0.0,
     overlap_mm2: float = 0.0,
+    ai_union: BaseGeometry | None = None,
 ) -> list[Issue]:
-    """Предупреждения о расхождении площадей классов толщины кладки с контролем движка."""
+    """Предупреждения о расхождении площадей классов толщины кладки с контролем движка.
+
+    `ai_union` - слой кладки по классу ИИ (v1.30): движок считает его отдельно от классов толщины,
+    поэтому площадь конструкции берётся без части, лежащей на этом слое.
+    """
     if control is None:
         return []
     classes = _control_classes(control)
@@ -107,8 +114,19 @@ def class_area_issues(
                 "сверка классов кладки не выполнена",
             )
         ]
+    outside_ai = ai_union is not None and not ai_union.is_empty
     masonry = [
-        (c.thickness_measured, c.polygon.area / _MM2_IN_M2) for c in cons if c.kind == "masonry"
+        (
+            c.thickness_measured,
+            (
+                c.polygon.difference(ai_union).area
+                if outside_ai and ai_union is not None
+                else c.polygon.area
+            )
+            / _MM2_IN_M2,
+        )
+        for c in cons
+        if c.kind == "masonry"
     ]
     overlap = overlap_mm2 / _MM2_IN_M2
     issues: list[Issue] = []

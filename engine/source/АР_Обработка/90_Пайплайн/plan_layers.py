@@ -809,7 +809,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     except GEOSException as error:
         context['hatch_signatures']={'schema':HATCH_STATS_SCHEMA,'pdf_page':page_number,'error':str(error),'signatures':[]}
     stats_index=None
-    signature_regions=[];profile_monolith_regions=0;forced_masonry={};ignored_ids=set();ignored_regions=[]
+    signature_regions=[];profile_monolith_regions=0;forced_masonry={};ignored_ids=set();ignored_regions=[];class_insulation=[]
     class_rows=(context.get('convert_hints_state')or{}).get('classes',[])
     if signature_index is not None:
         # Белая заливка со штриховкой подписи: класс подписи решает до кладки. monolith — регион из кладки уходит (concrete_union);
@@ -828,7 +828,16 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
                 signature_regions.append({**item,'geometry':mapping(region),'geometry_source':CONCRETE_SIGNATURE_GEOMETRY_SOURCE,
                                           'concrete_hatch_signature':evidence})
             elif klass=='masonry':forced_masonry[item['source_path']]=evidence
+            elif klass=='insulation':
+                # Insulation by the operator's class: a layer of its own (05_УТЕПЛИТЕЛЬ), never masonry; the later detectors do not take it.
+                class_insulation.append({**item,'geometry':mapping(region),'hatch_lines':hatch_index.clips(region,1/scale),
+                    'classification_evidence':'operator_hint_hatch_signature','template_id':'operator-hint-insulation-v1',
+                    'hint_hatch_signature':evidence,'material_confirmed':False,'quantity_release_allowed':False})
+                ignored_ids.add(item['source_path']);ignored_regions.append(region)
             else:ignored_ids.add(item['source_path']);ignored_regions.append(region)
+        if class_insulation:
+            insulation=insulation+class_insulation;ins_ids|={row['source_path']for row in class_insulation}
+            insulation_union,_=area_part(unary_union([shape(item['geometry'])for item in insulation]))
         concrete=concrete+signature_regions
         concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))
         # Регион ignore — как занятый: поздние детекторы кладки по штриховке его не заберут.
@@ -859,8 +868,10 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         # A large underlay with a hatch much sparser than the masonry hatch of the sheet is not a wall (an opening in a
         # monolith wall with a few hatch strokes left under it): it goes to review, never to masonry.
         sparse=sparse_underlay(area_mm2,density,reference_density,sparse_hatch)
-        forced=forced_masonry.get(item['source_path'])
-        if forced is not None:sparse=False;accepted=True
+        forced=forced_masonry.get(item['source_path']);class_only=False
+        # Region taken only because of the class: the ordinary thresholds (and the sparse-hatch rule) would have refused it.
+        # Its part outside the other masonry goes to its own DXF layer (architecture_transfer), so a consumer can judge it apart.
+        if forced is not None:class_only=not accepted or sparse;sparse=False;accepted=True
         elif sparse:accepted=False
         elif not accepted and thin_wall_index is not None and thin_face_candidate(area_mm2,effective_width,density,reference_density,lines,scale,acceptance,thin_faces):
             # A wall outlined with a grey half-tone pen belongs to the reference image of another level: a thin black
@@ -891,7 +902,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
                         'geometry_source':'source_white_fill_supported_by_wall_hatch_and_boundary',
                         'nominal_width_mm':nominal,'measured_short_side_mm':short,'boundary_support_fraction':boundary_fraction,
                         'material':'masonry_or_partition_candidate; project material not independently confirmed'})
-        if forced is not None:masonry[-1].update(geometry_source=HINT_MASONRY_GEOMETRY_SOURCE,hint_hatch_signature=forced)
+        if forced is not None:masonry[-1].update(geometry_source=HINT_MASONRY_GEOMETRY_SOURCE,hint_hatch_signature=forced,hint_class_only=class_only)
         if fragment:masonry[-1].update(fragment)
         elif thin_support is not None and boundary_fraction<acceptance['min_boundary_fraction']:
             masonry[-1].update(geometry_source='source_white_fill_supported_by_wall_hatch_and_thin_pen_boundary',

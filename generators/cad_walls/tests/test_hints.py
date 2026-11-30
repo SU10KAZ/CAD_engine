@@ -223,3 +223,96 @@ def test_missing_hints_file_exit_code(tmp_path: Path, capsys: pytest.CaptureFixt
     )
     assert code == 2
     assert json.loads(capsys.readouterr().err.strip())["code"] == "hints_invalid"
+
+
+# --- v1.30: частичный false_wall (рамка вокруг предмета, слитого со стеной в одной заливке) ---
+
+
+def _glued_doc(layer: str = synth.MASONRY, length: float = 7500.0) -> Drawing:
+    """Одна заливка 190 мм: стена 6000 и «радиатор» 1500 слиты торцом; Y вверх."""
+    doc, msp = synth.new_doc()
+    synth.add_rect(msp, layer, 0, 1000, length, 1190)
+    return doc
+
+
+def _x_range(document: dict[str, object]) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for con in _cons(document):
+        bbox = con["bbox"]
+        assert isinstance(bbox, list)
+        out.append((float(bbox[0]), float(bbox[2])))
+    return sorted(out)
+
+
+def _codes(document: dict[str, object]) -> list[str]:
+    checks = document["checks"]
+    assert isinstance(checks, dict)
+    return [str(w["code"]) for w in checks["warnings"]]
+
+
+def test_partial_false_wall_cuts_glued_item(tmp_path: Path) -> None:
+    hints = _hints(tmp_path, _hint("h1", "false_wall", (6000, 950, 7500, 1240)))
+    document = _build(tmp_path, _glued_doc(), hints)
+    (res,) = _applied(document)
+    assert res["status"] == "applied"
+    assert isinstance(res["removed_ids"], list) and isinstance(res["added_ids"], list)
+    assert len(res["removed_ids"]) == 1 and len(res["added_ids"]) == 1
+    ranges = _x_range(document)
+    assert len(ranges) == 1
+    assert ranges[0][0] == pytest.approx(0, abs=1) and ranges[0][1] == pytest.approx(6000, abs=1)
+    assert "partial_false_wall" in _codes(document)
+    # вырезанный предмет не остался ни в итогах, ни в площадях
+    totals = document["totals"]
+    assert isinstance(totals, list)
+    assert totals[0]["length_axis_mm"] == pytest.approx(6000, abs=2)
+    checks = document["checks"]
+    assert isinstance(checks, dict)
+    assert checks["area_union_mm2"] == pytest.approx(6000 * 190, abs=5)
+
+
+def test_partial_false_wall_two_items_on_one_wall(tmp_path: Path) -> None:
+    hints = _hints(
+        tmp_path,
+        _hint("h1", "false_wall", (7500, 950, 9000, 1240)),
+        _hint("h2", "false_wall", (0, 950, 1500, 1240)),
+    )
+    document = _build(tmp_path, _glued_doc(length=9000.0), hints)
+    assert [r["status"] for r in _applied(document)] == ["applied", "applied"]
+    ranges = _x_range(document)
+    assert len(ranges) == 1
+    assert ranges[0][0] == pytest.approx(1500, abs=1) and ranges[0][1] == pytest.approx(7500, abs=1)
+
+
+def test_partial_false_wall_middle_of_wall_is_not_applied(tmp_path: Path) -> None:
+    hints = _hints(tmp_path, _hint("h1", "false_wall", (3000, 950, 4000, 1240)))
+    document = _build(tmp_path, _glued_doc(), hints)
+    (res,) = _applied(document)
+    assert res["status"] == "no_candidate"
+    assert "посередине" in str(res["reason"])
+    assert _x_range(document) == [pytest.approx((0, 7500), abs=1)]
+    assert "partial_false_wall" not in _codes(document)
+
+
+def test_partial_false_wall_big_box_is_not_applied(tmp_path: Path) -> None:
+    hints = _hints(tmp_path, _hint("h1", "false_wall", (3500, 950, 8000, 1240)))
+    document = _build(tmp_path, _glued_doc(), hints)
+    (res,) = _applied(document)
+    assert res["status"] == "no_candidate"
+    assert "слишком большая" in str(res["reason"])
+    assert _x_range(document) == [pytest.approx((0, 7500), abs=1)]
+
+
+def test_partial_false_wall_monolith_is_not_cut(tmp_path: Path) -> None:
+    hints = _hints(tmp_path, _hint("h1", "false_wall", (6000, 950, 7500, 1240)))
+    document = _build(tmp_path, _glued_doc(layer=synth.MONOLITH), hints)
+    (res,) = _applied(document)
+    assert res["status"] == "no_candidate"
+    assert _x_range(document) == [pytest.approx((0, 7500), abs=1)]
+
+
+def test_partial_false_wall_with_construction_ids_stays_whole(tmp_path: Path) -> None:
+    hints = _hints(tmp_path, _hint("h1", "false_wall", (6000, 950, 7500, 1240), ["nope"]))
+    document = _build(tmp_path, _glued_doc(), hints)
+    (res,) = _applied(document)
+    assert res["status"] == "no_candidate"
+    assert _x_range(document) == [pytest.approx((0, 7500), abs=1)]

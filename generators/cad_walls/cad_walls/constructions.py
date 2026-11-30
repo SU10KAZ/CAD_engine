@@ -10,6 +10,7 @@ import numpy as np
 import shapely
 from shapely.geometry import LineString, Polygon
 from shapely.geometry.base import BaseGeometry
+from shapely.strtree import STRtree
 
 from cad_walls.cat import Blockers, MeshError, Pt, RawPiece, decompose, min_rect_sides
 from cad_walls.errors import Issue
@@ -668,3 +669,70 @@ def build_constructions(
         if legend_masonry:
             issues.extend(_off_legend_issues(out, tuple(sorted(legend_masonry)), p))
     return out
+
+
+AI_REJECT_THIN = "thin"
+AI_REJECT_ISOLATED = "isolated"
+
+
+@dataclass(frozen=True)
+class AiSplit:
+    """Кладка по классу ИИ: остаток и отбракованное с причиной."""
+
+    kept: list[Construction]
+    rejected: list[tuple[Construction, str]]
+
+
+def split_ai_rejected(
+    cons: list[Construction],
+    frames: list[Construction],
+    ai_union: BaseGeometry,
+    p: Params,
+) -> AiSplit:
+    """Отбраковка кладки, принятой только по классу подписи штриховки ИИ (слой движка 2026.11.30).
+
+    Кандидат - конструкция кладки, у которой не меньше `ai_share_min` площади лежит на слое класса
+    ИИ. Отбраковывается только кандидат без номинала толщины: тоньше `ai_min_thickness_mm`
+    (`thin`) либо толщиной `ai_isolated_thickness_min_mm`..`ai_isolated_thickness_max_mm`,
+    у которого зазор до любой другой конструкции (монолит, каркасные перегородки, прочие
+    кандидаты, кроме отбракованных как тонкие) больше `ai_contact_mm` (`isolated`). Один проход:
+    отбракованные как «изолированные» соседей по контакту не лишают. Кладка с номиналом и
+    кладка без номинала вне этих условий остаются; без слоя класса ИИ результат не меняется.
+    """
+    if ai_union.is_empty:
+        return AiSplit(list(cons), [])
+    share_min = p.num("ai_share_min")
+    candidates = [
+        c
+        for c in cons
+        if c.kind == "masonry"
+        and c.polygon.area > 0
+        and ai_union.intersection(c.polygon).area / c.polygon.area >= share_min
+    ]
+    if not candidates:
+        return AiSplit(list(cons), [])
+    min_thickness = p.num("ai_min_thickness_mm")
+    contact = p.num("ai_contact_mm")
+    iso_min = p.num("ai_isolated_thickness_min_mm")
+    iso_max = p.num("ai_isolated_thickness_max_mm")
+    # ключ - идентичность объекта: id конструкций и каркасных перегородок могут совпасть
+    reasons: dict[int, str] = {
+        id(c): AI_REJECT_THIN
+        for c in candidates
+        if c.thickness_nominal is None and c.thickness_measured < min_thickness
+    }
+    others = [c for c in (*cons, *frames) if id(c) not in reasons]
+    tree = STRtree([c.polygon for c in others])
+    for c in candidates:
+        if id(c) in reasons or c.thickness_nominal is not None:
+            continue
+        if not iso_min <= c.thickness_measured <= iso_max:
+            continue
+        near = (
+            others[int(i)] for i in tree.query(c.polygon.buffer(contact)) if others[int(i)] is not c
+        )
+        if not any(o.polygon.distance(c.polygon) <= contact for o in near):
+            reasons[id(c)] = AI_REJECT_ISOLATED
+    kept = [c for c in cons if id(c) not in reasons]
+    rejected = [(c, reasons[id(c)]) for c in cons if id(c) in reasons]
+    return AiSplit(kept, rejected)
