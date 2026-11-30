@@ -17,14 +17,16 @@ from shapely.geometry.polygon import orient
 
 from cad_walls import levels as levels_mod
 from cad_walls.axes import read_axes
+from cad_walls.cat import min_rect_sides
 from cad_walls.constructions import (
+    HINT_REJECT_NOT_IN_LEGEND,
     Construction,
     build_constructions,
     rect_thickness,
     split_ai_rejected,
 )
 from cad_walls.control import class_area_issues
-from cad_walls.dxfin import read_dxf
+from cad_walls.dxfin import DxfInput, read_dxf
 from cad_walls.errors import Issue, WallsError
 from cad_walls.fill import build_fill
 from cad_walls.framed import extract_frame_partitions
@@ -374,15 +376,115 @@ def _insulation(geom: BaseGeometry, p: Params) -> list[dict[str, object]]:
     return out
 
 
+INSULATION_AS_MASONRY_LAYER = "05_УТЕПЛИТЕЛЬ_КАК_КЛАДКА"
+
+
+def _engine_separate_masonry(dxf: DxfInput) -> BaseGeometry:
+    """Кладка вне классов толщины движка: слой класса ИИ, слой подсказки, утеплитель-кладка."""
+    parts = [dxf.masonry_ai, dxf.masonry_hint]
+    extra = dxf.masonry_layers.get(INSULATION_AS_MASONRY_LAYER)
+    if extra is not None:
+        parts.append(extra)
+    return (
+        shapely.union_all([g for g in parts if not g.is_empty])
+        if any(not g.is_empty for g in parts)
+        else Polygon()
+    )
+
+
+def _insulation_as_masonry(
+    dxf: DxfInput, legend_nominals: tuple[float, ...], p: Params
+) -> tuple[int, float]:
+    """Утеплитель по классу ИИ толщиной кладки легенды (v1.31): части слоя уходят в кладку.
+
+    ИИ называет штриховку кладки (ПСКЦ-190) утеплителем. Правило касается только слоя утеплителя
+    по классу ИИ (`layers_insulation_ai`, `05_УТЕПЛИТЕЛЬ_ПО_КЛАССУ_ИИ`); собственный утеплитель
+    движка (`05_УТЕПЛИТЕЛЬ`) не переклассифицируется никогда: фасадные полосы 190 мм - утеплитель.
+    Часть слоя ИИ с толщиной по площади и периметру не меньше `insulation_as_masonry_min_mm` и в
+    допуске `legend_tolerance_mm` от толщины кладки легенды листа - кладка: её заливка добавляется
+    в `dxf.masonry_layers` под слоем `05_УТЕПЛИТЕЛЬ_КАК_КЛАДКА`; остальные части слоя ИИ остаются
+    утеплителем (`dxf.insulation`). Без легенды ничего не меняется. Возвращает число перенесённых
+    частей и длину по оси, м.
+    """
+    kept: list[BaseGeometry] = []
+    moved: list[Polygon] = []
+    length = 0.0
+    if not dxf.insulation_ai.is_empty:
+        min_thickness = p.num("insulation_as_masonry_min_mm")
+        tol = p.num("legend_tolerance_mm")
+        for part in _polygons(dxf.insulation_ai):
+            t = rect_thickness(part.area, part.length)
+            if (
+                legend_nominals
+                and t >= min_thickness
+                and any(abs(t - n) <= tol for n in legend_nominals)
+            ):
+                moved.append(part)
+                length += part.area / t
+            else:
+                kept.append(part)
+    own = [] if dxf.insulation.is_empty else [dxf.insulation]
+    if moved:
+        dxf.masonry_layers[INSULATION_AS_MASONRY_LAYER] = shapely.union_all(moved)
+    rest = [*own, *kept]
+    if len(rest) == 1:
+        dxf.insulation = rest[0]
+    else:
+        dxf.insulation = shapely.union_all(rest) if rest else Polygon()
+    dxf.insulation_ai = Polygon()
+    return len(moved), length / 1000
+
+
+def _glazing_polygons(geom: BaseGeometry, p: Params) -> list[Polygon]:
+    """Полосы остекления со слоя движка (v1.31): части не меньше `min_construction_area_mm2`."""
+    min_area = p.num("min_construction_area_mm2")
+    parts = sorted(
+        (g for g in _polygons(geom) if g.area >= min_area),
+        key=lambda g: (round(g.bounds[0], 1), round(g.bounds[1], 1), round(g.area, 1)),
+    )
+    return parts
+
+
+def _glazing(parts: list[Polygon], p: Params) -> list[dict[str, object]]:
+    """Остекление со слоя движка (v1.31): контур, длина по длинной стороне мин. прямоугольника.
+
+    Не конструкция и не проём: в `constructions`, итоги и площади не входит, окна из него не
+    строятся; служит источником контура плиты (угловые окна у фасада).
+    """
+    out: list[dict[str, object]] = []
+    for n, part in enumerate(parts, start=1):
+        shape = _out_shape(part)
+        if shape is None:
+            continue
+        short, long_side, _ = min_rect_sides(part)
+        x0, y0, x1, y1 = part.bounds
+        out.append(
+            {
+                "id": f"gl{n}",
+                "kind": "glazing",
+                "source_layers": list(p.texts("layers_glazing")),
+                "polygon": _polygon(shape),
+                "area_plan_mm2": _r(part.area),
+                "thickness_measured_mm": _r(short),
+                "length_mm": _r(long_side),
+                "centroid": [_r(part.centroid.x), _r(part.centroid.y)],
+                "bbox": [_r(x0), _r(y0), _r(x1), _r(y1)],
+            }
+        )
+    return out
+
+
 def build(args: Args) -> Built:
     params: Params = load_params(args.params)
     hint_list = load_hints(args.hints) if args.hints is not None else None
     hint_results = new_results(hint_list) if hint_list is not None else {}
     dxf = read_dxf(args.dxf, params)
+    # Легенда читается до заливки и конструкций: её толщины кладки сужают список номиналов листа
+    # и решают, чем считать утеплитель толщиной кладки (v1.31).
+    legend = _legend(args.pdf, args.page)
+    reclassified, reclassified_m = _insulation_as_masonry(dxf, legend.masonry_thicknesses(), params)
     fill = build_fill(dxf, params)
     mesh_issues: list[Issue] = []
-    # Легенда читается до конструкций: её толщины кладки сужают список номиналов листа.
-    legend = _legend(args.pdf, args.page)
     cons = build_constructions(
         fill,
         {"masonry": dxf.masonry_layers, "monolith": dxf.monolith_layers},
@@ -416,8 +518,11 @@ def build(args: Args) -> Built:
             cons = [c for c in outcome.cons if c.id in shapes]
             frames = outcome.frames
             fill_polys = [c.polygon for c in cons]
-    # v1.30: кладка по классу ИИ без номинала, тонкая или изолированная, - не кладка
-    ai = split_ai_rejected(cons, frames, dxf.masonry_ai, params)
+    # v1.30: кладка по классу ИИ без номинала, тонкая или изолированная, - не кладка;
+    # v1.31: стена из подсказки правщика без номинала легенды - тоже
+    ai = split_ai_rejected(
+        cons, frames, dxf.masonry_ai, params, dxf.masonry_hint, legend.masonry_thicknesses()
+    )
     ai_rejected = _ai_rejected_items(ai.rejected, shapes)
     if ai.rejected:
         cons = ai.kept
@@ -431,6 +536,7 @@ def build(args: Args) -> Built:
     heights = resolve_heights(args.pdf, args.page, params, args.view_zone)
     hints = material_hints(cons, legend, params.num("legend_tolerance_mm"))
 
+    glazing_parts = _glazing_polygons(dxf.glazing, params)
     area_union = sum(p.area for p in fill_polys)
     area_cons = sum(c.polygon.area for c in cons)
     residue = abs(area_union - area_cons) / area_union if area_union > 0 else 0.0
@@ -463,13 +569,33 @@ def build(args: Args) -> Built:
         for o in openings
         if o.kind == "door" and o.status == "no_data"
     ]
-    if ai.rejected:
-        length_m = sum(c.length_axis for c, _ in ai.rejected) / 1000
+    ai_class = [(c, r) for c, r in ai.rejected if r != HINT_REJECT_NOT_IN_LEGEND]
+    hint_class = [(c, r) for c, r in ai.rejected if r == HINT_REJECT_NOT_IN_LEGEND]
+    if ai_class:
+        length_m = sum(c.length_axis for c, _ in ai_class) / 1000
         issues.append(
             Issue(
                 "ai_class_masonry_rejected",
-                f"кладка по классу ИИ: {len(ai.rejected)} шт., {length_m:.1f} м оси - не кладка "
+                f"кладка по классу ИИ: {len(ai_class)} шт., {length_m:.1f} м оси - не кладка "
                 "по правилам толщины и изоляции (ai_rejected), в итоги не входит: проверить класс",
+            )
+        )
+    if hint_class:
+        length_m = sum(c.length_axis for c, _ in hint_class) / 1000
+        issues.append(
+            Issue(
+                "hint_wall_not_in_legend",
+                f"стены из подсказки правщика без номинала легенды: {len(hint_class)} шт., "
+                f"{length_m:.1f} м оси - не кладка (ai_rejected, hint_not_in_legend), в итоги "
+                "не входит: проверить подсказку",
+            )
+        )
+    if reclassified:
+        issues.append(
+            Issue(
+                "insulation_reclassified_masonry",
+                f"утеплитель толщиной кладки легенды: {reclassified} шт., {reclassified_m:.1f} м "
+                "оси переведено в кладку (слой 05_УТЕПЛИТЕЛЬ_КАК_КЛАДКА): проверить штриховку",
             )
         )
     issues += class_area_issues(
@@ -478,7 +604,7 @@ def build(args: Args) -> Built:
         params.num("class_area_tol"),
         params.num("class_area_boundary_mm"),
         fill.overlap_mm2,
-        dxf.masonry_ai,
+        _engine_separate_masonry(dxf),
     )
     if residue > params.num("residue_tol"):
         issues.append(
@@ -502,6 +628,7 @@ def build(args: Args) -> Built:
         "frame_partitions": [_construction(c, frame_shapes[c.id]) for c in frames],
         "ai_rejected": ai_rejected,
         "insulation": _insulation(dxf.insulation, params),
+        "glazing": _glazing(glazing_parts, params),
         "openings": [_opening(o, params.num("door_leaf_thickness_mm"), kinds) for o in openings],
         "slab": _slab(slab),
         "slab_holes": _slab_holes(slab),

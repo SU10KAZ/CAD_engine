@@ -23,6 +23,7 @@ import architecture_audit as audit
 import full_plan_pass as fp
 import scale_validation as sv
 import pdf_finish_engine
+import convert_hints
 from PIL import Image
 from shapely.geometry import shape,Polygon
 from shapely.ops import unary_union
@@ -355,31 +356,70 @@ def add_window_layer(doc,data,model,pdf_page):
     return len(rows)
 
 
-def class_only_masonry(data,scale):
-    """Part of the masonry that only the operator's hatch class let in, minus everything else (PDF pt); None when there is none.
+def marked_only_masonry(data,scale,is_marked,key='masonry'):
+    """Part of the masonry made only of rows `is_marked` selects, minus everything else (PDF pt); None when there is none.
 
-    Rows are marked `hint_class_only` by plan_layers. The part touching or overlapping other masonry stays in the ordinary
-    layers: a region merged into one white fill with a real wall cannot be told apart from it."""
-    marked=[shape(row['geometry'])for row in data.get('masonry',[])if row.get('hint_class_only')]
+    The part touching or overlapping other masonry stays in the ordinary layers: a region merged into one white fill with a real
+    wall cannot be told apart from it."""
+    marked=[shape(row['geometry'])for row in data.get(key,[])if is_marked(row)]
     if not marked:return None
-    plain=[shape(row['geometry'])for row in data.get('masonry',[])if not row.get('hint_class_only')]
+    plain=[shape(row['geometry'])for row in data.get(key,[])if not is_marked(row)]
     rest=unary_union(marked)
     if plain:rest=rest.difference(unary_union(plain).buffer(mt.AI_CLASS_JOIN_PT))
     parts=[part for part in fp.polygon_parts(rest)if part.area*scale*scale>=mt.AI_CLASS_MIN_AREA_MM2]
     return unary_union(parts)if parts else None
 
 
-def write_class_only_masonry(doc,geometry,model,pdf_page):
-    """HATCH per polygon on the layer of class-only masonry (created only when there is one); returns the number written."""
-    _,color,layer,aci=mt.AI_CLASS_STYLE
+def class_only_masonry(data,scale):
+    """Part of the masonry that only the operator's hatch class let in, minus everything else (PDF pt); None when there is none.
+
+    Rows are marked `hint_class_only` by plan_layers."""
+    return marked_only_masonry(data,scale,lambda row:bool(row.get('hint_class_only')))
+
+
+def hint_wall_masonry(data,scale):
+    """Part of the masonry that only the operator's missing_wall hint built (parallel source lines, no hatch); None when there is none.
+
+    Rows carry `geometry_source == convert_hints.HINT_WALL_GEOMETRY_SOURCE`."""
+    return marked_only_masonry(data,scale,lambda row:row.get('geometry_source')==convert_hints.HINT_WALL_GEOMETRY_SOURCE)
+
+
+def class_insulation_only(data,scale):
+    """Part of the insulation that the operator's `insulation` hatch class took (rows of plan_layers.CLASS_INSULATION_TEMPLATE_ID), minus
+    the engine's own insulation (PDF pt); None when there is none. Goes to its own layer: only it may be re-read as masonry by the consumer."""
+    return marked_only_masonry(data,scale,lambda row:row.get('template_id')==plan_layers.CLASS_INSULATION_TEMPLATE_ID,'insulation')
+
+
+def write_marked_masonry(doc,geometry,model,pdf_page,style,role):
+    """HATCH per polygon on the layer `style` (created only when there is one), XDATA role `role`; returns the number written."""
+    _,color,layer,aci=style
     doc.layers.new(layer,dxfattribs={'color':aci,'true_color':(color[0]<<16)|(color[1]<<8)|color[2]})
     count=0
     for part in fp.polygon_parts(geometry):
         hatch=doc.modelspace().add_hatch(dxfattribs={'layer':layer})
         hatch.paths.add_polyline_path(fp.clean_cad_ring(model(part.exterior.coords)),is_closed=True,flags=1)
         for ring in part.interiors:hatch.paths.add_polyline_path(fp.clean_cad_ring(model(ring.coords)),is_closed=True,flags=0)
-        hatch.set_xdata('AR_PLAN_PASS',[(1000,'masonry_ai_class'),(1071,pdf_page)]);count+=1
+        hatch.set_xdata('AR_PLAN_PASS',[(1000,role),(1071,pdf_page)]);count+=1
     return count
+
+
+def write_class_only_masonry(doc,geometry,model,pdf_page):
+    """HATCH per polygon on the layer of class-only masonry (created only when there is one); returns the number written."""
+    return write_marked_masonry(doc,geometry,model,pdf_page,mt.AI_CLASS_STYLE,'masonry_ai_class')
+
+
+def write_class_insulation(doc,geometry,model,pdf_page):
+    """HATCH per polygon on the insulation layer of the operator's class (created only when there is one); returns the number written."""
+    return write_marked_masonry(doc,geometry,model,pdf_page,mt.INSULATION_CLASS_STYLE,'insulation_ai_class')
+
+
+def write_class_glazing(doc,data,model,pdf_page):
+    """HATCH per polygon on the glazing layer of the operator's class (created only when there is one); returns the number written."""
+    rows=data.get('glazing_class')or[]
+    if not rows:return 0
+    geometry=unary_union([shape(row['geometry'])for row in rows])
+    if geometry.is_empty:return 0
+    return write_marked_masonry(doc,geometry,model,pdf_page,mt.GLAZING_CLASS_STYLE,'glazing_ai_class')
 
 
 def cad_export(data,scene,folder,*,require_geometry=False):
@@ -399,12 +439,21 @@ def cad_export(data,scene,folder,*,require_geometry=False):
             blocks=data['door_assemblies']if key=='doors'else data.get('gate_assemblies'if key=='gates'else'closure_assemblies',[])
             counts[key]=len(add_cad_door_blocks(doc,blocks,layer,model));continue
         count=0
-        polygons=scene.layers[key]['polygons']
+        polygons=scene.layers[key]['polygons'];lines=scene.layers[key]['lines'];insulation_only=None
+        if key=='insulation':
+            # The part the operator's class took goes to its own layer (with its hatch lines); the engine's own insulation stays here.
+            insulation_only=class_insulation_only(data,scale)
+            if insulation_only is not None:
+                polygons=[part for geometry in polygons for part in fp.polygon_parts(geometry.difference(insulation_only))]
+                zone=insulation_only.buffer(mt.AI_CLASS_JOIN_PT)
+                class_lines=[line for line in lines if zone.covers(line)];lines=[line for line in lines if not zone.covers(line)]
         if key=='masonry':
             # Masonry polygons are merged: thickness is taken locally, classes go to their own layers.
-            class_only=class_only_masonry(data,scale)
-            if class_only is not None:
-                polygons=[part for geometry in polygons for part in fp.polygon_parts(geometry.difference(class_only))]
+            class_only=class_only_masonry(data,scale);hint_only=hint_wall_masonry(data,scale)
+            separate=[geometry for geometry in(class_only,hint_only)if geometry is not None]
+            if separate:
+                cut=unary_union(separate)
+                polygons=[part for geometry in polygons for part in fp.polygon_parts(geometry.difference(cut))]
             parts=[Polygon(model(part.exterior.coords),[model(ring.coords)for ring in part.interiors])
                    for geometry in polygons for part in fp.polygon_parts(geometry)]
             by_class,source_area=mt.split_masonry(parts)
@@ -417,6 +466,7 @@ def cad_export(data,scene,folder,*,require_geometry=False):
                     for ring in polygon.interiors:hatch.paths.add_polyline_path(fp.clean_cad_ring(list(ring.coords)),is_closed=True,flags=0)
                     hatch.set_xdata('AR_PLAN_PASS',[(1000,key),(1071,summary['pdf_page'])]);count+=1
             if class_only is not None:counts['masonry_ai_class']=write_class_only_masonry(doc,class_only,model,summary['pdf_page'])
+            if hint_only is not None:counts['masonry_hint_wall']=write_marked_masonry(doc,hint_only,model,summary['pdf_page'],mt.HINT_WALL_STYLE,'masonry_hint_wall')
             polygons=[]
         for geometry in polygons:
             for polygon in fp.polygon_parts(geometry):
@@ -428,13 +478,18 @@ def cad_export(data,scene,folder,*,require_geometry=False):
                 hatch.paths.add_polyline_path(fp.clean_cad_ring(model(polygon.exterior.coords)),is_closed=True,flags=1)
                 for ring in polygon.interiors:hatch.paths.add_polyline_path(fp.clean_cad_ring(model(ring.coords)),is_closed=True,flags=0)
                 hatch.set_xdata('AR_PLAN_PASS',[(1000,key),(1071,summary['pdf_page'])]);count+=1
-        for line in scene.layers[key]['lines']:
+        for line in lines:
             doc.modelspace().add_lwpolyline(model(line.coords),dxfattribs={'layer':layer});count+=1
         counts[key]=count
+        if insulation_only is not None:
+            counts['insulation_ai_class']=write_class_insulation(doc,insulation_only,model,summary['pdf_page'])
+            for line in class_lines:doc.modelspace().add_lwpolyline(model(line.coords),dxfattribs={'layer':mt.INSULATION_CLASS_STYLE[2]})
     shafts=add_shaft_layer(doc,data,model,summary['pdf_page'])
     if shafts:counts['shafts']=shafts
     windows=add_window_layer(doc,data,model,summary['pdf_page'])
     if windows:counts['window_bays']=windows
+    glazing=write_class_glazing(doc,data,model,summary['pdf_page'])
+    if glazing:counts['glazing_ai_class']=glazing
     if require_geometry and not len(doc.modelspace()):
         raise EmptyCadGeometry('Не найдена геометрия для DXF')
     doc.ezdxf_metadata()['SOURCE_SHA256']=summary['source_sha256']

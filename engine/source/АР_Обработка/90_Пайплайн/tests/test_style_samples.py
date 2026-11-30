@@ -143,6 +143,11 @@ class StyleSamplesTests(unittest.TestCase):
         self.assertEqual(preview['field_sources']['masonry_hatch_gray'], f'base:{mp.default_profile()["id"]}')
         self.assertEqual(style['profile']['masonry_hatch_gray'], mp.default_profile()['masonry_hatch_gray'])
 
+    def test_glazing_sample_is_known_but_unsupported(self):
+        style, preview = self.run_samples([sample('monolith', 100, 75), sample('glazing', 10, 10)])
+        self.assertEqual([row['reason'] for row in preview['unsupported_samples']], ['engine_has_no_field_v1'])
+        self.assertEqual(preview['unsupported_samples'][0]['class'], 'glazing')
+
     def test_negative_conflicts(self):
         _, preview = self.run_samples([
             sample('monolith', 100, 75), sample('monolith', 100, 175, negative=True), sample('shaft', 475, 175)])

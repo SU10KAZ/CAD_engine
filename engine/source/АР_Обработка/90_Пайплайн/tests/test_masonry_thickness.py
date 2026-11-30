@@ -8,6 +8,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pipeline as p
 import full_plan_pass as fp
 import masonry_thickness as mt
+import plan_layers
 from architecture_transfer import cad_export
 from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Polygon, box
 from shapely.ops import unary_union
@@ -162,6 +163,97 @@ class MasonryThicknessTests(unittest.TestCase):
         self.assertNotIn('01_КЛАДКА_ПО_КЛАССУ_ИИ',layers)
         block=result['masonry_by_thickness']
         self.assertAlmostEqual(sum(row['area_m2']for row in block['classes'].values()),(400*200+240*20)/1e6,places=4)
+
+    def test_hint_wall_masonry_goes_to_its_own_layer(self):
+        source='operator_hint_parallel_source_lines_without_hatch'
+        wall=box(0,0,40,20)                                    # 400 x 200 mm
+        hint=box(100,0,124,10)                                 # 240 x 100 mm, built from the hint
+        touching=box(30,0,60,20)                               # hint, overlaps the wall: its overlap stays with the wall
+        rows=[{'geometry':wall},{'geometry':hint,'geometry_source':source},{'geometry':touching,'geometry_source':source}]
+        result,layers=self.export(rows)
+        self.assertEqual(result['audit_errors'],0)
+        self.assertEqual(result['layers']['masonry_hint_wall'],2)
+        self.assertEqual(len(layers['01_КЛАДКА_ПО_ПОДСКАЗКЕ']),2)
+        self.assertEqual(layers['01_КЛАДКА_ПО_ПОДСКАЗКЕ'][0].get_xdata('AR_PLAN_PASS')[0].value,'masonry_hint_wall')
+        block=result['masonry_by_thickness']
+        self.assertEqual(block['area_check']['status'],'passed')
+        total=sum(row['area_m2']for row in block['classes'].values())
+        self.assertAlmostEqual(total,(40*20*100)/1e6,places=3)   # only the wall: hint parts are not in the thickness classes
+        self.assertNotIn('01_КЛАДКА_100',layers)
+
+    def test_without_hint_wall_rows_no_hint_layer(self):
+        result,layers=self.export([{'geometry':box(0,0,40,20)}])
+        self.assertNotIn('masonry_hint_wall',result['layers'])
+        self.assertNotIn('01_КЛАДКА_ПО_ПОДСКАЗКЕ',layers)
+
+    def test_class_glazing_goes_to_its_own_layer(self):
+        scene=SimpleNamespace(layers={k:{'polygons':[],'lines':[]}for k in fp.STYLES})
+        scene.layers['masonry']['polygons']=[box(0,0,40,20)]
+        # two overlapping fills of the class give one polygon; a far one gives a second
+        rows=[{'geometry':__import__('shapely').geometry.mapping(g)}for g in(box(100,0,160,11),box(150,0,190,11),box(300,0,320,11))]
+        data={'summary':{'pdf_page':1,'mm_per_pdf_point':10,'crop_pdf_display_pt':[0,0,400,100],
+                         'source_sha256':'synthetic','dataset_id':'synthetic'},'door_assemblies':[],'masonry':[],'glazing_class':rows}
+        with tempfile.TemporaryDirectory(dir=p.PROJECT/'_work')as temporary:
+            folder=Path(temporary);result=cad_export(data,scene,folder)
+            doc=p.ezdxf.readfile(folder/result['file'])
+            found=[e for e in doc.modelspace()if e.dxf.layer=='04_ОСТЕКЛЕНИЕ_ПО_КЛАССУ_ИИ']
+        self.assertEqual(result['audit_errors'],0)
+        self.assertEqual(result['layers']['glazing_ai_class'],2)
+        self.assertEqual([e.dxftype()for e in found],['HATCH','HATCH'])
+        self.assertEqual(found[0].get_xdata('AR_PLAN_PASS')[0].value,'glazing_ai_class')
+
+    def test_without_class_glazing_no_glazing_layer(self):
+        result,layers=self.export([{'geometry':box(0,0,40,20)}])
+        self.assertNotIn('glazing_ai_class',result['layers'])
+        self.assertNotIn('04_ОСТЕКЛЕНИЕ_ПО_КЛАССУ_ИИ',layers)
+
+    def export_insulation(self,rows):
+        """rows: (polygon, template_id or None); the scene insulation is the union of all, with a hatch line per row."""
+        from shapely.geometry import mapping
+        scene=SimpleNamespace(layers={k:{'polygons':[],'lines':[]}for k in fp.STYLES})
+        scene.layers['masonry']['polygons']=[box(0,100,40,120)]
+        scene.layers['insulation']['polygons']=list(fp.polygon_parts(unary_union([g for g,_ in rows])))
+        scene.layers['insulation']['lines']=[LineString([(g.bounds[0]+1,g.bounds[1]+1),(g.bounds[2]-1,g.bounds[3]-1)])for g,_ in rows]
+        data={'summary':{'pdf_page':1,'mm_per_pdf_point':10,'crop_pdf_display_pt':[0,0,400,200],
+                         'source_sha256':'synthetic','dataset_id':'synthetic'},'door_assemblies':[],'masonry':[],
+              'insulation':[{'geometry':mapping(g),**({'template_id':t}if t else{})}for g,t in rows]}
+        with tempfile.TemporaryDirectory(dir=p.PROJECT/'_work')as temporary:
+            folder=Path(temporary);result=cad_export(data,scene,folder)
+            doc=p.ezdxf.readfile(folder/result['file'])
+            by_layer={}
+            for entity in doc.modelspace():by_layer.setdefault(entity.dxf.layer,[]).append(entity)
+        return result,by_layer
+
+    def test_class_insulation_goes_to_its_own_layer_engine_insulation_stays(self):
+        own=box(0,0,40,2);klass=box(100,0,140,2);far=box(300,0,340,2)
+        rows=[(own,None),(klass,plan_layers.CLASS_INSULATION_TEMPLATE_ID),(far,plan_layers.CLASS_INSULATION_TEMPLATE_ID)]
+        result,layers=self.export_insulation(rows)
+        self.assertEqual(result['audit_errors'],0)
+        self.assertEqual(result['layers']['insulation_ai_class'],2)
+        self.assertEqual(result['layers']['insulation'],2)   # one fill and its hatch line
+        hatches=lambda name:[e for e in layers[name]if e.dxftype()=='HATCH']
+        self.assertEqual(len(hatches('05_УТЕПЛИТЕЛЬ_ПО_КЛАССУ_ИИ')),2)
+        self.assertEqual(hatches('05_УТЕПЛИТЕЛЬ_ПО_КЛАССУ_ИИ')[0].get_xdata('AR_PLAN_PASS')[0].value,'insulation_ai_class')
+        self.assertEqual(len(hatches('05_УТЕПЛИТЕЛЬ')),1)
+        # hatch lines follow their fill
+        self.assertEqual(len([e for e in layers['05_УТЕПЛИТЕЛЬ_ПО_КЛАССУ_ИИ']if e.dxftype()=='LWPOLYLINE']),2)
+        self.assertEqual(len([e for e in layers['05_УТЕПЛИТЕЛЬ']if e.dxftype()=='LWPOLYLINE']),1)
+
+    def test_without_class_insulation_no_class_layer(self):
+        result,layers=self.export_insulation([(box(0,0,40,2),None)])
+        self.assertNotIn('insulation_ai_class',result['layers'])
+        self.assertNotIn('05_УТЕПЛИТЕЛЬ_ПО_КЛАССУ_ИИ',layers)
+        self.assertEqual(len([e for e in layers['05_УТЕПЛИТЕЛЬ']if e.dxftype()=='HATCH']),1)
+
+    def test_class_insulation_overlapping_engine_insulation_keeps_the_overlap_on_engine_layer(self):
+        rows=[(box(0,0,40,2),None),(box(30,0,70,2),plan_layers.CLASS_INSULATION_TEMPLATE_ID)]
+        result,layers=self.export_insulation(rows)
+        own=[e for e in layers['05_УТЕПЛИТЕЛЬ']if e.dxftype()=='HATCH']
+        klass=[e for e in layers['05_УТЕПЛИТЕЛЬ_ПО_КЛАССУ_ИИ']if e.dxftype()=='HATCH']
+        self.assertEqual((len(own),len(klass)),(1,1))
+        xs=lambda hatch:[point[0]for point in hatch.paths[0].vertices]
+        self.assertAlmostEqual(max(xs(own[0])),400,delta=1)       # 0..40 pt, 10 mm per pt: the overlap is not in the class layer
+        self.assertAlmostEqual(min(xs(klass[0])),400,delta=1)     # 40..70 pt: the part outside the engine insulation
 
     def test_helper_layers_have_aux_prefix_and_materials_do_not(self):
         for key in('walls','boards','frame_zone','screens','cladding'):

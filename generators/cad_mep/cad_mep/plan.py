@@ -198,7 +198,8 @@ def read_plan_labels(plan: PlanInput) -> tuple[list[Polygon], labels_mod.Labels]
     lab.expl = labels_mod.parse_explication(expl_words, params)
     lab.ac_sources = aircond.source_words(plan_words, params)
     if lab.fallback:
-        lab.expl.update(labels_mod.fallback_explication(expl_words, params))
+        numbered = labels_mod.numbered_mark_ids([*plan_words, *expl_words], params)
+        lab.expl.update(labels_mod.fallback_explication(expl_words, params, numbered))
     lab.apt_numbers = labels_mod.parse_apt_numbers(page.words, params)
     lab.elevation_marks_mm = labels_mod.parse_elevations(page.words, params)
     return walls, lab

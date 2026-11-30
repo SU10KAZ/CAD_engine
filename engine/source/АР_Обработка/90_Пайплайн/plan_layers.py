@@ -432,6 +432,7 @@ HATCH_SIGNATURE_MIN_SHARE=.5            # линии подписи — не м�
 HATCH_SIGNATURE_BOUNDARY_PT=.1          # чёрный отрезок вдоль границы региона — граница, а не штрих
 CONCRETE_SIGNATURE_GEOMETRY_SOURCE='source_white_fill_with_concrete_hatch_signature'
 HINT_MASONRY_GEOMETRY_SOURCE='source_white_fill_with_hint_masonry_hatch_signature'
+CLASS_INSULATION_TEMPLATE_ID='operator-hint-insulation-v1'
 
 
 class HatchSignatureIndex:
@@ -809,7 +810,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     except GEOSException as error:
         context['hatch_signatures']={'schema':HATCH_STATS_SCHEMA,'pdf_page':page_number,'error':str(error),'signatures':[]}
     stats_index=None
-    signature_regions=[];profile_monolith_regions=0;forced_masonry={};ignored_ids=set();ignored_regions=[];class_insulation=[]
+    signature_regions=[];profile_monolith_regions=0;forced_masonry={};ignored_ids=set();ignored_regions=[];class_insulation=[];class_glazing=[]
     class_rows=(context.get('convert_hints_state')or{}).get('classes',[])
     if signature_index is not None:
         # Белая заливка со штриховкой подписи: класс подписи решает до кладки. monolith — регион из кладки уходит (concrete_union);
@@ -831,8 +832,14 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             elif klass=='insulation':
                 # Insulation by the operator's class: a layer of its own (05_УТЕПЛИТЕЛЬ), never masonry; the later detectors do not take it.
                 class_insulation.append({**item,'geometry':mapping(region),'hatch_lines':hatch_index.clips(region,1/scale),
-                    'classification_evidence':'operator_hint_hatch_signature','template_id':'operator-hint-insulation-v1',
+                    'classification_evidence':'operator_hint_hatch_signature','template_id':CLASS_INSULATION_TEMPLATE_ID,
                     'hint_hatch_signature':evidence,'material_confirmed':False,'quantity_release_allowed':False})
+                ignored_ids.add(item['source_path']);ignored_regions.append(region)
+            elif klass=='glazing':
+                # Glazing by the operator's class: its own layer (04_ОСТЕКЛЕНИЕ_ПО_КЛАССУ_ИИ), never masonry; the later detectors and
+                # the hint-wall search do not take it. The consumer uses it as a source of the slab contour (cad_walls).
+                class_glazing.append({**item,'geometry':mapping(region),'classification_evidence':'operator_hint_hatch_signature',
+                    'template_id':'operator-hint-glazing-v1','hint_hatch_signature':evidence,'quantity_release_allowed':False})
                 ignored_ids.add(item['source_path']);ignored_regions.append(region)
             else:ignored_ids.add(item['source_path']);ignored_regions.append(region)
         if class_insulation:
@@ -1006,7 +1013,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         # Подсказки проверяющего (convert_hints.py): без них эта ветка не выполняется.
         import convert_hints
         masonry.extend(convert_hints.apply_walls(hint_state,context['convert_hints'],wall_strokes+thin_wall_strokes,scale,
-            unary_union([shape(row['geometry'])for row in(*masonry,*concrete,*insulation)])))
+            unary_union([shape(row['geometry'])for row in(*masonry,*concrete,*insulation,*class_glazing)])))
     restored_columns=restore_split_columns(concrete,masonry,wall_index,scale,extras.get('split_columns'),concrete_index)
     if restored_columns:concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))
     # Monolith drawn by its concrete hatch between thick contours where the grey fill is missing (curved walls).
@@ -1147,7 +1154,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     summary={'pdf_page':page_number,'printed_sheet':context.get('printed_sheet','9'),'source_sha256':source_sha,'crop_pdf_display_pt':list(crop_values),
              'mm_per_pdf_point':scale,'source_fill_errors':errors,
              'cladding_symbol_references':len(references),'cladding_matches':len(cladding),'cladding_unmatched_source_paths':cladding_missing,
-             'insulation_underlays':len(insulation),'monolith_source_fills':len(concrete),'shaft_fills':len(shafts),'masonry_source_fills':len(masonry),
+             'insulation_underlays':len(insulation),'class_glazing_regions':len(class_glazing),'monolith_source_fills':len(concrete),'shaft_fills':len(shafts),'masonry_source_fills':len(masonry),
              'material_profile':{'id':profile['id'],'evidence':profile_evidence},'concrete_hatch_length_mm':concrete_hatch_length_mm,
              'masonry_hatch_reference_density':reference_density,'sparse_hatch_rule':sparse_record,
              'restored_split_columns':restored_columns,
@@ -1197,7 +1204,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     glazing_excluded=door_keys|{(q['source_path'],q['part'])for q in gate_lines}
     glazing_excluded|=source_keys_from_rows([*screens.values(),*shared.values(),*cladding])
     stepped_glazing=detect_stepped_glazing(black_strokes,fills,hatches,scale,glazing_excluded)
-    data={'summary':summary,'cladding':cladding,'cladding_reference':references,'insulation':insulation,'monolith':concrete,'shafts':shafts,
+    data={'summary':summary,'cladding':cladding,'cladding_reference':references,'insulation':insulation,'glazing_class':class_glazing,'monolith':concrete,'shafts':shafts,
           'masonry':masonry,'masonry_underlays_requiring_review':white_rejected,'wall_contours':wall_contours,
           'profiles':list(profiles.values()),'screens':list(screens.values()),'shared':list(shared.values()),
           'doors':doors,'unmatched_door_arcs':unmatched_door_arcs,'door_lines':door_lines,'openings':openings,

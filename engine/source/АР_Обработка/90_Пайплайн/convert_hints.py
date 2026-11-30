@@ -5,7 +5,7 @@
     {"schema": "quantor.cad_convert_hints.v1", "page": 1,
      "hints": [{"id": "ai-1", "type": "missing_wall|missing_door", "bbox_pt": [x0, y0, x1, y1], "comment": "..."}],
      "hatch_classes": [{"signature_id": "a1b2c3", "color": [r, g, b], "pen_pt": 0.28, "angle_deg": 135, "pitch_pt": 4.5,
-                        "class": "monolith|masonry|insulation|ignore"}]}
+                        "class": "monolith|masonry|insulation|glazing|ignore"}]}
 
 `hatch_classes` (необязательно, до 20) — классы подписей штриховки белой заливки; при них `hints` может быть пустым.
 
@@ -24,8 +24,10 @@ SCHEMA='quantor.cad_convert_hints.v1'
 ERROR_PREFIX='Подсказки преобразования'
 HINT_TYPES=('missing_wall','missing_door')
 MAX_HINTS=200
+# Источник геометрии строк кладки из подсказки missing_wall: архитектурный перенос пишет их на отдельный слой DXF.
+HINT_WALL_GEOMETRY_SOURCE='operator_hint_parallel_source_lines_without_hatch'
 MAX_HATCH_CLASSES=20
-HATCH_CLASSES=('monolith','masonry','insulation','ignore')
+HATCH_CLASSES=('monolith','masonry','insulation','glazing','ignore')
 HATCH_CLASS_FIELDS={'signature_id','color','pen_pt','angle_deg','pitch_pt','class'}
 MAX_ID_LENGTH=100
 MAX_COMMENT_LENGTH=2000
@@ -78,7 +80,7 @@ def _validate_hatch_classes(values):
         if not(_number(item.get('pen_pt')) and item['pen_pt']>0):_fail('pen_pt — число больше 0.')
         if not(_number(item.get('angle_deg')) and 0<=item['angle_deg']<180):_fail('angle_deg — число 0..<180.')
         if not(_number(item.get('pitch_pt')) and item['pitch_pt']>0):_fail('pitch_pt — число больше 0.')
-        if item.get('class') not in HATCH_CLASSES:_fail('class — monolith, masonry, insulation или ignore.')
+        if item.get('class') not in HATCH_CLASSES:_fail('class — monolith, masonry, insulation, glazing или ignore.')
         ident=item.get('signature_id')
         if ident is not None and(not isinstance(ident,str) or not 0<len(ident)<=MAX_ID_LENGTH):_fail('signature_id — строка до 100 символов.')
     return values
@@ -219,7 +221,7 @@ def apply_walls(state,hints,strokes,scale,claimed):
                  'source_boundary_parts':[[q['source_path'],q['part']]for q in sorted(item['rows'],key=lambda r:(r['source_path'],r['part']))],
                  'geometry':mapping(item['geometry']),'fill':None,'hatch_lines':[],
                  'boundary_support_fraction':item['support'],
-                 'geometry_source':'operator_hint_parallel_source_lines_without_hatch',
+                 'geometry_source':HINT_WALL_GEOMETRY_SOURCE,
                  'nominal_width_mm':item['nominal_mm'],'measured_short_side_mm':item['gap_mm'],
                  'material':'masonry_or_partition_candidate; project material not independently confirmed',
                  'template_id':WALL_RULES['template_id'],'hint_id':hint['id'],'hint_row_id':wall_id,

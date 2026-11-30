@@ -306,7 +306,9 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual({k: (v['status'], v['added']) for k, v in report.items()},
                          {'w': ('applied', 1), 'd': ('applied', 1), 'e': ('no_candidate', 0), 'u': ('unsupported', 0)})
         layers = dxf_layers(attempt)
-        self.assertEqual(layers.get('01_КЛАДКА_200'), 1)
+        # стена из подсказки (пары линий без штриховки) пишется на свой слой, не в слои толщин
+        self.assertEqual(layers.get('01_КЛАДКА_ПО_ПОДСКАЗКЕ'), 1)
+        self.assertNotIn('01_КЛАДКА_200', layers)
         self.assertEqual(layers.get('03_ДВЕРИ_БЛОКИ'), 1)
 
     def test_thin_pen_lines_are_not_taken_and_big_box_is_too_large(self):
@@ -317,7 +319,9 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(process.returncode, 0, process.stderr[-1500:])
         report = {q['id']: (q['status'], q['added']) for q in self.checks(attempt)['hints_applied']}
         self.assertEqual(report, {'thin': ('no_candidate', 0), 'big': ('too_large', 0), 'w': ('applied', 1)})
-        self.assertEqual(dxf_layers(attempt).get('01_КЛАДКА_200'), 1)
+        layers = dxf_layers(attempt)
+        self.assertEqual(layers.get('01_КЛАДКА_ПО_ПОДСКАЗКЕ'), 1)
+        self.assertNotIn('01_КЛАДКА_200', layers)
 
     def test_rotated_page_uses_displayed_coordinates(self):
         data = hints(hint('w', 'missing_wall', (325, 200, 350, 260)),

@@ -23,8 +23,8 @@ import material_profiles as mp
 
 SAMPLES_SCHEMA = 'cad_engine.style_samples.v1'
 PREVIEW_SCHEMA = 'cad_engine.style_preview.v1'
-CLASSES = ('monolith', 'shaft', 'masonry', 'door', 'insulation', 'dimension_tick')
-UNSUPPORTED_CLASSES = ('insulation', 'dimension_tick')
+CLASSES = ('monolith', 'shaft', 'masonry', 'door', 'insulation', 'glazing', 'dimension_tick')
+UNSUPPORTED_CLASSES = ('insulation', 'glazing', 'dimension_tick')
 
 # Search radius around a click, PDF points (about 2 mm on paper): a human click is not pixel-exact, but the
 # radius must stay smaller than the gap between neighbouring hatch lines and door arcs.

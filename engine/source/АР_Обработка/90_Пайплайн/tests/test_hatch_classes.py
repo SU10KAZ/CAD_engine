@@ -113,11 +113,34 @@ class HatchClassesTests(unittest.TestCase):
         self.assertEqual(len(data['insulation']),1)
         row=data['insulation'][0]
         self.assertEqual(row['classification_evidence'],'operator_hint_hatch_signature')
+        self.assertEqual(row['template_id'],'operator-hint-insulation-v1')  # the key of the separate DXF layer 05_УТЕПЛИТЕЛЬ_ПО_КЛАССУ_ИИ
         self.assertIsInstance(row['hatch_lines'],list);self.assertTrue(all('points'in line for line in row['hatch_lines']))
         self.assertIs(row['quantity_release_allowed'],False)
         self.assertFalse([q for q in data['masonry']if q['source_path']==row['source_path']])
         self.assertEqual(state['classes'][0]['added'],1)
         self.assertEqual(data['summary']['insulation_underlays'],1)
+
+    def test_glazing_class_goes_to_glazing_list_not_masonry(self):
+        with tempfile.TemporaryDirectory()as folder:
+            data,_,state=self.analyze(self.build_pdf(folder),[purple_class('glazing')])
+        self.assertEqual(data['monolith'],[]);self.assertEqual(data['insulation'],[])
+        self.assertEqual(len(data['glazing_class']),1)
+        row=data['glazing_class'][0]
+        self.assertEqual(row['classification_evidence'],'operator_hint_hatch_signature')
+        self.assertIs(row['quantity_release_allowed'],False)
+        self.assertFalse([q for q in data['masonry']if q['source_path']==row['source_path']])
+        self.assertEqual(state['classes'][0]['added'],1)
+        self.assertEqual(data['summary']['class_glazing_regions'],1)
+
+    def test_without_glazing_class_glazing_list_is_empty(self):
+        with tempfile.TemporaryDirectory()as folder:
+            data,_,_=self.analyze(self.build_pdf(folder),[purple_class('ignore')])
+        self.assertEqual(data['glazing_class'],[]);self.assertEqual(data['summary']['class_glazing_regions'],0)
+
+    def test_glazing_class_is_accepted_by_validation(self):
+        hints={'schema':ch.SCHEMA,'page':1,'hints':[],'hatch_classes':[purple_class('glazing')]}
+        self.assertEqual(ch.validate(hints),hints)
+        with self.assertRaises(ValueError):ch.validate({**hints,'hatch_classes':[purple_class('window')]})
 
     def test_insulation_class_is_accepted_by_validation(self):
         hints={'schema':ch.SCHEMA,'page':1,'hints':[],'hatch_classes':[purple_class('insulation')]}

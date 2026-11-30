@@ -92,8 +92,14 @@ class DxfInput:
     qa_monolith: BaseGeometry = field(default_factory=Polygon)
     # кладка по классу ИИ (`layers_masonry_ai`, движок 2026.11.30), входит и в masonry_layers
     masonry_ai: BaseGeometry = field(default_factory=Polygon)
-    # заливки слоёв утеплителя (`layers_insulation`): отдельно от кладки и монолита
+    # заливки слоёв утеплителя движка (`layers_insulation` без слоёв ИИ): отдельно от кладки
     insulation: BaseGeometry = field(default_factory=Polygon)
+    # заливки слоёв утеплителя по классу ИИ (`layers_insulation_ai`): отдельно от `insulation`
+    insulation_ai: BaseGeometry = field(default_factory=Polygon)
+    # стены из подсказки правщика (`layers_masonry_hint`), входят и в masonry_layers
+    masonry_hint: BaseGeometry = field(default_factory=Polygon)
+    # заливки слоя остекления (`layers_glazing`): не конструкции, только контур плиты и glazing[]
+    glazing: BaseGeometry = field(default_factory=Polygon)
 
 
 def file_sha256(path: Path) -> str:
@@ -226,11 +232,16 @@ def read_dxf(path: Path, params: Params) -> DxfInput:
     doors_layers = set(params.texts("layers_doors"))
     stroke_layers = set(params.texts("layers_masonry_hatch_strokes"))
     ai_layers = set(params.texts("layers_masonry_ai"))
+    hint_layers = set(params.texts("layers_masonry_hint"))
     insulation_layers = set(params.texts("layers_insulation")) - masonry - monolith
+    insulation_ai_layers = set(params.texts("layers_insulation_ai")) & insulation_layers
+    glazing_layers = set(params.texts("layers_glazing")) - masonry - monolith
     arc_tol = params.num("arc_tolerance_mm")
     out = DxfInput(dxf_sha256=file_sha256(path))
     parts: dict[str, dict[str, list[BaseGeometry]]] = {"masonry": {}, "monolith": {}}
     insulation_parts: list[BaseGeometry] = []
+    insulation_ai_parts: list[BaseGeometry] = []
+    glazing_parts: list[BaseGeometry] = []
     qa_rings: list[Polygon] = []
     for entity in doc.modelspace():
         layer = str(entity.dxf.layer)
@@ -243,7 +254,14 @@ def read_dxf(path: Path, params: Params) -> DxfInput:
         if isinstance(entity, Hatch) and layer in insulation_layers:
             geom = _hatch_geometry(entity, arc_tol)
             if not geom.is_empty:
-                insulation_parts.append(geom)
+                if layer in insulation_ai_layers:
+                    insulation_ai_parts.append(geom)
+                else:
+                    insulation_parts.append(geom)
+        elif isinstance(entity, Hatch) and layer in glazing_layers:
+            geom = _hatch_geometry(entity, arc_tol)
+            if not geom.is_empty:
+                glazing_parts.append(geom)
         elif isinstance(entity, Hatch) and (layer in masonry or layer in monolith):
             geom = _hatch_geometry(entity, arc_tol)
             if not geom.is_empty:
@@ -268,8 +286,15 @@ def read_dxf(path: Path, params: Params) -> DxfInput:
     ai_parts = [g for layer, g in out.masonry_layers.items() if layer in ai_layers]
     if ai_parts:
         out.masonry_ai = shapely.union_all(ai_parts)
+    hint_parts = [g for layer, g in out.masonry_layers.items() if layer in hint_layers]
+    if hint_parts:
+        out.masonry_hint = shapely.union_all(hint_parts)
     if insulation_parts:
         out.insulation = shapely.union_all(insulation_parts)
+    if insulation_ai_parts:
+        out.insulation_ai = shapely.union_all(insulation_ai_parts)
+    if glazing_parts:
+        out.glazing = shapely.union_all(glazing_parts)
     if qa_rings:
         out.qa_monolith = even_odd(qa_rings)
     out.doors.sort(key=lambda d: (d.handle, d.block_name))

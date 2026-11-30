@@ -673,6 +673,7 @@ def build_constructions(
 
 AI_REJECT_THIN = "thin"
 AI_REJECT_ISOLATED = "isolated"
+HINT_REJECT_NOT_IN_LEGEND = "hint_not_in_legend"
 
 
 @dataclass(frozen=True)
@@ -688,6 +689,8 @@ def split_ai_rejected(
     frames: list[Construction],
     ai_union: BaseGeometry,
     p: Params,
+    hint_union: BaseGeometry | None = None,
+    legend_nominals: tuple[float, ...] = (),
 ) -> AiSplit:
     """Отбраковка кладки, принятой только по классу подписи штриховки ИИ (слой движка 2026.11.30).
 
@@ -698,41 +701,61 @@ def split_ai_rejected(
     кандидаты, кроме отбракованных как тонкие) больше `ai_contact_mm` (`isolated`). Один проход:
     отбракованные как «изолированные» соседей по контакту не лишают. Кладка с номиналом и
     кладка без номинала вне этих условий остаются; без слоя класса ИИ результат не меняется.
+
+    v1.31: конструкция, у которой не меньше `hint_share_min` площади лежит на слое подсказки
+    правщика (`hint_union`), при найденной легенде кладки (`legend_nominals` непусто) и без
+    номинала толщины - `hint_not_in_legend` (остекление и парапеты 110 мм из пар линий). Без
+    легенды такая кладка остаётся. Слой подсказки на «изолированность» не влияет: отбракованные им
+    не считаются соседями.
     """
-    if ai_union.is_empty:
+    hint_empty = hint_union is None or hint_union.is_empty or not legend_nominals
+    if ai_union.is_empty and hint_empty:
         return AiSplit(list(cons), [])
-    share_min = p.num("ai_share_min")
-    candidates = [
-        c
-        for c in cons
-        if c.kind == "masonry"
-        and c.polygon.area > 0
-        and ai_union.intersection(c.polygon).area / c.polygon.area >= share_min
-    ]
-    if not candidates:
-        return AiSplit(list(cons), [])
-    min_thickness = p.num("ai_min_thickness_mm")
-    contact = p.num("ai_contact_mm")
-    iso_min = p.num("ai_isolated_thickness_min_mm")
-    iso_max = p.num("ai_isolated_thickness_max_mm")
-    # ключ - идентичность объекта: id конструкций и каркасных перегородок могут совпасть
-    reasons: dict[int, str] = {
-        id(c): AI_REJECT_THIN
-        for c in candidates
-        if c.thickness_nominal is None and c.thickness_measured < min_thickness
-    }
-    others = [c for c in (*cons, *frames) if id(c) not in reasons]
-    tree = STRtree([c.polygon for c in others])
-    for c in candidates:
-        if id(c) in reasons or c.thickness_nominal is not None:
-            continue
-        if not iso_min <= c.thickness_measured <= iso_max:
-            continue
-        near = (
-            others[int(i)] for i in tree.query(c.polygon.buffer(contact)) if others[int(i)] is not c
-        )
-        if not any(o.polygon.distance(c.polygon) <= contact for o in near):
-            reasons[id(c)] = AI_REJECT_ISOLATED
+    reasons: dict[int, str] = {}
+    if hint_union is not None and not hint_empty:
+        hint_share = p.num("hint_share_min")
+        for c in cons:
+            if (
+                c.kind == "masonry"
+                and c.thickness_nominal is None
+                and c.polygon.area > 0
+                and hint_union.intersection(c.polygon).area / c.polygon.area >= hint_share
+            ):
+                reasons[id(c)] = HINT_REJECT_NOT_IN_LEGEND
+    candidates: list[Construction] = []
+    if not ai_union.is_empty:
+        share_min = p.num("ai_share_min")
+        candidates = [
+            c
+            for c in cons
+            if c.kind == "masonry"
+            and id(c) not in reasons
+            and c.polygon.area > 0
+            and ai_union.intersection(c.polygon).area / c.polygon.area >= share_min
+        ]
+    if candidates:
+        min_thickness = p.num("ai_min_thickness_mm")
+        contact = p.num("ai_contact_mm")
+        iso_min = p.num("ai_isolated_thickness_min_mm")
+        iso_max = p.num("ai_isolated_thickness_max_mm")
+        # ключ - идентичность объекта: id конструкций и каркасных перегородок могут совпасть
+        for c in candidates:
+            if c.thickness_nominal is None and c.thickness_measured < min_thickness:
+                reasons[id(c)] = AI_REJECT_THIN
+        others = [c for c in (*cons, *frames) if id(c) not in reasons]
+        tree = STRtree([c.polygon for c in others])
+        for c in candidates:
+            if id(c) in reasons or c.thickness_nominal is not None:
+                continue
+            if not iso_min <= c.thickness_measured <= iso_max:
+                continue
+            near = (
+                others[int(i)]
+                for i in tree.query(c.polygon.buffer(contact))
+                if others[int(i)] is not c
+            )
+            if not any(o.polygon.distance(c.polygon) <= contact for o in near):
+                reasons[id(c)] = AI_REJECT_ISOLATED
     kept = [c for c in cons if id(c) not in reasons]
     rejected = [(c, reasons[id(c)]) for c in cons if id(c) in reasons]
     return AiSplit(kept, rejected)

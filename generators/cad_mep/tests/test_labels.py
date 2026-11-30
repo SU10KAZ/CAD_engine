@@ -314,6 +314,25 @@ def test_ai_class_masonry_layer_is_masonry_like_main_layer() -> None:
     assert sum(p.area for p in under) == 2 * 1000.0 * 100.0
 
 
+def test_hint_wall_masonry_layer_is_masonry_like_main_layer() -> None:
+    """Слой «01_КЛАДКА_ПО_ПОДСКАЗКЕ» (стены из подсказки правщика, v16.10) — кладка наравне."""
+    hint_layer = "01_КЛАДКА_ПО_ПОДСКАЗКЕ"
+    for key in ("fallback_wall_layers", "dxf_pier_layers", "dxf_underlay_hatch_layers"):
+        assert hint_layer in PARAMS.texts(key), key
+    doc = new_dxf()
+    msp = doc.modelspace()
+    ring = [(1500.0, 0.0), (2500.0, 0.0), (2500.0, 100.0), (1500.0, 100.0)]
+    for layer, dy in (("01_КЛАДКА_100", 0.0), (hint_layer, 500.0)):
+        hatch = msp.add_hatch(dxfattribs={"layer": layer})
+        hatch.paths.add_polyline_path([(x, y + dy) for x, y in ring], is_closed=True)
+    polys = dxfin.fallback_wall_polys(doc, PARAMS, (1000.0, 0.0), (0.0, 0.0, 5000.0, 5000.0))
+    assert sorted(p.bounds[1] for p in polys) == [0.0, 500.0]
+    piers = dxfin.hatch_polys(doc, set(PARAMS.texts("dxf_pier_layers")), (1000.0, 0.0))
+    assert sorted(p.bounds[1] for p in piers) == [0.0, 500.0]
+    under = dxfin.hatch_polys(doc, set(PARAMS.texts("dxf_underlay_hatch_layers")), (0.0, 0.0))
+    assert sum(p.area for p in under) == 2 * 1000.0 * 100.0
+
+
 def test_regular_marks_get_pdf_walls_only(tmp_path: Path) -> None:
     files = synth.write_inputs(synth.build_floor(hall=True), tmp_path)
     pl = plan.open_plan(files["pdf"], 0, files["dxf"], files["scale"], files["preview"], None)
@@ -379,3 +398,121 @@ def test_dot_format_mop_and_apartments_with_dot_areas() -> None:
     assert [(r.room_id, r.mop) for r in got] == [("Кв 1.1", False), ("02.1", True)]
     circles = parse_room_circles(plan_words, PARAMS)
     assert [(c.n, c.area_m2) for c in circles] == [(2, 42.1)]
+
+
+def test_numbered_mark_with_type_becomes_apartment() -> None:
+    """«№1.12» + тип «3К» под номером (разные тексты) — одна квартира 1.12; тип входит в рамку."""
+    from cad_mep.labels import parse_apartment_numbered_marks
+
+    words = [
+        _w("№1.12", 677.1, 47.7, 701.8, 62.3),
+        _w("3К", 679.3, 68.9, 691.0, 83.6),
+        _w("44.1", 716.8, 44.1, 735.3, 58.8),
+    ]
+    (rl,) = parse_apartment_numbered_marks(words, PARAMS)
+    assert (rl.room_id, rl.section, rl.apt_index, rl.mop) == ("Кв 1.12", "", 112, False)
+    assert is_apartment_word_mark(rl)
+    assert rl.word.pt == (677.1, 47.7, 701.8, 83.6)
+
+
+def test_numbered_mark_variants() -> None:
+    from cad_mep.labels import numbered_mark_ids, parse_apartment_numbered_marks
+
+    separate = [_w("№", 10, 10, 18, 22), _w("2.9", 20, 10, 36, 22), _w("Ст", 21, 26, 33, 38)]
+    (rl,) = parse_apartment_numbered_marks(separate, PARAMS)
+    assert (rl.room_id, rl.apt_index) == ("Кв 2.9", 209) and rl.word.pt[3] == 38
+    same_line = [_w("№1.1", 10, 10, 30, 22), _w("студия", 33, 10, 60, 22)]
+    assert parse_apartment_numbered_marks(same_line, PARAMS)[0].word.pt[2] == 60
+    no_type = [_w("№1.2", 10, 10, 30, 22), _w("4Е", 200, 100, 210, 112)]  # тип далеко: не берётся
+    (rl,) = parse_apartment_numbered_marks(no_type, PARAMS)
+    assert rl.word.pt == (10.0, 10.0, 30.0, 22.0)
+    assert numbered_mark_ids([*separate, *no_type], PARAMS) == {"2.9", "1.2"}
+    for text in ("1.12", "№14", "№1.123", "№0.5"):  # без «№», без точки, не секция.квартира
+        assert parse_apartment_numbered_marks([_w(text, 0, 0, 20, 10)], PARAMS) == []
+
+
+def _numbered_sheet() -> tuple[list[Word], list[Word]]:
+    """План: «№1.12 3К» с площадями-«N.M» рядом; экспликация: заголовок «2.12» и строки."""
+    plan_words = [
+        _w("№1.12", 677, 47, 701, 62),
+        _w("3К", 679, 69, 691, 84),
+        _w("44.1", 716, 44, 735, 58),  # жилая площадь рядом с маркой
+        _w("54.10", 716, 58, 735, 72),
+        _w("15.3", 716, 72, 735, 86),
+    ]
+    expl_words = [
+        _w("2.12", 156, 186, 172, 199),  # заголовок таблицы квартиры
+        _w("1", 174, 205, 177, 217),
+        _w("Прихожая", 249, 205, 287, 217),
+        _w("5.00", 359, 205, 375, 217),
+        _w("2", 173, 228, 178, 240),
+        _w("Кухня", 236, 228, 270, 240),
+        _w("21.60", 357, 228, 377, 240),
+        _w("54.20", 355, 474, 379, 486),  # «итого» — похожа на «N.M», но строк под ней нет
+    ]
+    return plan_words, expl_words
+
+
+def test_numbered_marks_win_over_bare_dot_areas() -> None:
+    plan_words, expl_words = _numbered_sheet()
+    got = fallback_room_labels(plan_words, expl_words, PARAMS)
+    assert [(r.room_id, r.mop) for r in got] == [("Кв 1.12", False)]  # 54.10 и 15.3 — не квартиры
+
+
+def test_numbered_format_explication_header_and_rows() -> None:
+    from cad_mep.labels import fallback_explication
+
+    _plan_words, expl_words = _numbered_sheet()
+    expl = fallback_explication(expl_words, PARAMS, {"1.12", "2.12"})
+    assert sorted(expl) == ["2.12/1", "2.12/2"]
+    assert (expl["2.12/1"].name, expl["2.12/1"].area_m2) == ("Прихожая", 5.0)
+    assert expl["2.12/2"].area_m2 == 21.6
+    # режим находится и по самим словам листа (марка в рамке экспликации)
+    marks_in_expl = [*expl_words, _w("№2.12", 150, 10, 170, 22)]
+    assert sorted(fallback_explication(marks_in_expl, PARAMS)) == ["2.12/1", "2.12/2"]
+    # площади в строках с названием не становятся заголовками, даже если «N.M» совпала с маркой
+    assert "5.00/1" not in expl and "21.60/2" not in expl
+
+
+def test_bare_dot_marks_without_numbered_marks_work_as_before() -> None:
+    """Без «№»-марок: старое поведение — голая «1.1» с таблицей экспликации."""
+    from cad_mep.labels import fallback_explication
+
+    expl_words = [
+        _w("1.1", 10, 200, 22, 210),
+        _w("1", 10, 215, 16, 225),
+        _w("Прихожая", 30, 215, 70, 225),
+        _w("8.00", 120, 215, 136, 225),
+    ]
+    assert sorted(fallback_explication(expl_words, PARAMS)) == ["1.1/1"]
+    plan_words = [_w("1.1", 150, 50, 162, 60), _w("54.1", 250, 50, 262, 60)]
+    got = fallback_room_labels(plan_words, expl_words, PARAMS)
+    assert [r.room_id for r in got] == ["Кв 1.1"]
+
+
+def test_apartment_word_marks_are_not_affected_by_numbered_mode() -> None:
+    plan_words = [_w("Квартира", 100, 50, 137, 62), _w("№14", 139, 50, 154, 62)]
+    got = fallback_room_labels(plan_words, [_w("№2.9", 0, 0, 20, 10)], PARAMS)
+    assert [r.room_id for r in got] == ["Кв 14"]
+
+
+def test_numbered_explication_tables_side_by_side() -> None:
+    """Две таблицы на одной строке листа: заголовок «1.10» не отбрасывается «Секцией» соседней."""
+    from cad_mep.labels import fallback_explication
+
+    def table(x: float, head: str, first_room: str, area: str) -> list[Word]:
+        return [
+            _w("1", x, 172, x + 3, 184),  # «1 Секция» — шапка таблицы
+            _w("Секция", x + 6, 172, x + 34, 184),
+            _w(head, x, 187, x + 16, 199),
+            _w("1", x + 17, 205, x + 20, 217),
+            _w(first_room, x + 90, 205, x + 128, 217),
+            _w(area, x + 203, 205, x + 219, 217),
+        ]
+
+    words = [*table(156, "1.9", "Прихожая", "8.00"), *table(425, "1.10", "Кухня", "5.80")]
+    words.append(_w("1.10", 800, 172, 816, 184))  # «1.10» на строке «Секции» первой таблицы
+    # заголовок без марки на плане: признаётся по положению (над строкой помещения)
+    expl = fallback_explication(words, PARAMS, {"2.5"})
+    assert sorted(expl) == ["1.10/1", "1.9/1"]
+    assert (expl["1.9/1"].area_m2, expl["1.10/1"].area_m2) == (8.0, 5.8)

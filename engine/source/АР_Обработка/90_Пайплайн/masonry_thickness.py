@@ -39,6 +39,14 @@ CLASS_STYLES = {
 HATCH_STROKES_STYLE = ('Кладка: исходные штрихи', (35, 150, 65), 'AUX_КЛАДКА_ШТРИХОВКА', 3)
 # Masonry that the operator's hatch class alone let in (the ordinary thresholds refused it): its part outside the other masonry.
 AI_CLASS_STYLE = ('Кладка по классу подписи штриховки (подсказка): кандидат', (190, 60, 170), '01_КЛАДКА_ПО_КЛАССУ_ИИ', 6)
+# Walls the operator's missing_wall hint built from parallel source lines (no hatch, nominal 80/100/200 +-12 mm): their part outside the
+# other masonry goes to its own layer, never to the thickness layers (the thickness of such a strip is not confirmed by a legend).
+HINT_WALL_STYLE = ('Кладка по подсказке правщика (пары линий без штриховки): кандидат', (230, 120, 40), '01_КЛАДКА_ПО_ПОДСКАЗКЕ', 30)
+# Glazing the operator's hatch class `glazing` took: its own layer, never masonry; the consumer takes it into the slab contour.
+GLAZING_CLASS_STYLE = ('Остекление по классу подписи штриховки (подсказка): кандидат', (0, 170, 200), '04_ОСТЕКЛЕНИЕ_ПО_КЛАССУ_ИИ', 4)
+# Insulation the operator's hatch class `insulation` took (the engine's own insulation stays on 05_УТЕПЛИТЕЛЬ): its own layer, so the
+# consumer can tell a hatch signature named by the operator class from the engine's own recognition (a masonry hatch may be named so).
+INSULATION_CLASS_STYLE = ('Утеплитель по классу подписи штриховки (подсказка): кандидат', (200, 150, 20), '05_УТЕПЛИТЕЛЬ_ПО_КЛАССУ_ИИ', 42)
 AI_CLASS_MIN_AREA_MM2 = 100.0     # smaller leftovers of the difference are not written
 AI_CLASS_JOIN_PT = .01            # the other masonry is grown by this much before the difference: a seam is not an own part
 

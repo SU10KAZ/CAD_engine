@@ -187,8 +187,8 @@ def _yc(w: Word) -> float:
     return (w.pt[1] + w.pt[3]) / 2
 
 
-def _apt_word_label(a: Word, b: Word, num: str) -> RoomLabel:
-    box = Word(
+def _union_word(a: Word, b: Word) -> Word:
+    return Word(
         f"{a.text} {b.text}" if a is not b else a.text,
         min(a.x0, b.x0),
         min(a.y0, b.y0),
@@ -201,7 +201,10 @@ def _apt_word_label(a: Word, b: Word, num: str) -> RoomLabel:
             max(a.pt[3], b.pt[3]),
         ),
     )
-    return RoomLabel(box, f"Кв {num}", "", int(num), False)
+
+
+def _apt_word_label(a: Word, b: Word, num: str) -> RoomLabel:
+    return RoomLabel(_union_word(a, b), f"Кв {num}", "", int(num), False)
 
 
 def parse_apartment_words(words: list[Word], params: Params) -> list[RoomLabel]:
@@ -275,6 +278,71 @@ def parse_mop_explication(words: list[Word], params: Params) -> dict[str, str]:
     return {k: r.name for k, r in parse_mop_expl_rows(words, params).items()}
 
 
+def _numbered_mark_words(words: list[Word], params: Params) -> list[tuple[Word, Word, str]]:
+    """Слова-марки «№1.12» (слитно или «№» + «1.12» рядом): (начало, конец, «1.12»)."""
+    mark_re = re.compile(params.text("apartment_numbered_mark_regex"))
+    dot_re = re.compile(params.text("apartment_dot_mark_regex"))
+    max_gap = params.num("apartment_word_gap_pt")
+    line_tol = params.num("expl_row_y_tol_pt")
+    out: list[tuple[Word, Word, str]] = []
+    for w in words:
+        m = mark_re.match(w.text)
+        if m:
+            out.append((w, w, m.group(1)))
+        elif w.text == "№":
+            nxt = [
+                n
+                for n in words
+                if n is not w
+                and dot_re.match(n.text)
+                and abs(_yc(n) - _yc(w)) < line_tol
+                and -1.0 <= n.pt[0] - w.pt[2] < max_gap
+            ]
+            if nxt:
+                n = min(nxt, key=lambda x: x.pt[0])
+                out.append((w, n, n.text))
+    return out
+
+
+def numbered_mark_ids(words: list[Word], params: Params) -> set[str]:
+    """Номера «1.12» всех марок «№1.12» среди слов (лист целиком или его часть)."""
+    return {num for _a, _b, num in _numbered_mark_words(words, params)}
+
+
+def parse_apartment_numbered_marks(words: list[Word], params: Params) -> list[RoomLabel]:
+    """Метки квартир «№1.12» с необязательным типом («3К», «Ст») под номером или правее.
+
+    Префикс «№» — сильный признак квартиры. Тип входит в рамку метки, если он найден рядом.
+    """
+    type_re = re.compile(params.text("apartment_type_regex"))
+    max_gap = params.num("apartment_word_gap_pt")
+    line_tol = params.num("expl_row_y_tol_pt")
+    max_dx = params.num("apartment_type_dx_pt")
+    max_dy = params.num("apartment_type_dy_pt")
+    out: list[RoomLabel] = []
+    for first, last, num in _numbered_mark_words(words, params):
+        mark = _union_word(first, last) if first is not last else first
+        cx = (mark.pt[0] + mark.pt[2]) / 2
+        best: tuple[float, Word] | None = None
+        for t in words:
+            if t is first or t is last or not type_re.match(t.text):
+                continue
+            gap_right = t.pt[0] - mark.pt[2]
+            below = t.pt[1] - mark.pt[3]
+            if abs(_yc(t) - _yc(mark)) < line_tol and -1.0 <= gap_right < max_gap:
+                dist = gap_right
+            elif abs((t.pt[0] + t.pt[2]) / 2 - cx) <= max_dx and -2.0 <= below <= max_dy:
+                dist = max(below, 0.0)
+            else:
+                continue
+            if best is None or dist < best[0]:
+                best = (dist, t)
+        box = _union_word(mark, best[1]) if best else mark
+        sec_s, k_s = num.split(".", 1)
+        out.append(RoomLabel(box, f"Кв {num}", "", int(sec_s) * 100 + int(k_s), False))
+    return out
+
+
 def parse_apartment_dot_marks(words: list[Word], params: Params) -> list[RoomLabel]:
     """Метки квартир вида «1.1», «2.4» (секция.квартира без ведущего нуля)."""
     mark_re = re.compile(params.text("apartment_dot_mark_regex"))
@@ -290,12 +358,15 @@ def parse_apartment_dot_marks(words: list[Word], params: Params) -> list[RoomLab
 def fallback_room_labels(
     plan_words: list[Word], expl_words: list[Word], params: Params
 ) -> list[RoomLabel]:
-    """Метки квартир («Квартира №14» или «1.1» с таблицей экспликации) и МОП.
+    """Метки квартир («Квартира №14», «№1.12 3К» или «1.1» с таблицей экспликации) и МОП.
 
     Размерные и уклонные числа без строки в экспликации метками не становятся.
     """
     out = parse_apartment_words(plan_words, params)
-    if not out:
+    if not out and numbered_mark_ids([*plan_words, *expl_words], params):
+        # «№1.12»: сильный признак; голые «N.M» на листе — площади, квартирами не считаются
+        out = parse_apartment_numbered_marks(plan_words, params)
+    elif not out:
         apt_expl = parse_apartment_explication(expl_words, params)
         known_apts = {rid.split("/", 1)[0] for rid in apt_expl}
         if known_apts:
@@ -336,19 +407,70 @@ def parse_room_circles(words: list[Word], params: Params) -> list[RoomCircle]:
     return out
 
 
-def parse_apartment_explication(words: list[Word], params: Params) -> dict[str, ExplRow]:
+def parse_apartment_table_heads(
+    words: list[Word], params: Params, plan_ids: set[str]
+) -> list[RoomLabel]:
+    """Заголовки таблиц квартир «1.12» формата «№N.M»: номер марки «№N.M» листа либо ячейка таблицы.
+
+    Площади «8.00», «42.10» устроены так же, как «N.M», но стоят в строке с названием помещения.
+    Совпавшее с маркой слово — заголовок; иначе слово должно быть одиноким в строке своей таблицы
+    (окно `apt_expl_row_max_dx_pt` вправо: соседние таблицы стоят на тех же строках) и стоять над
+    строкой помещения «1 Прихожая…» (номер строки в столбце заголовка, ближе `apt_expl_head_dy_pt`).
+    """
+    dot_re = re.compile(params.text("apartment_dot_mark_regex"))
+    num_re = re.compile(params.text("room_number_regex"))
+    y_tol = params.num("expl_row_y_tol_pt")
+    col_tol = params.num("expl_col_tol_pt")
+    head_dx = params.num("apt_expl_head_dx_pt")
+    head_dy = params.num("apt_expl_head_dy_pt")
+    win = params.num("apt_expl_row_max_dx_pt")
+    out: list[RoomLabel] = []
+    for w in words:
+        if not dot_re.match(w.text):
+            continue
+        if w.text not in plan_ids:
+            alone = not any(
+                o is not w
+                and abs(_yc(o) - _yc(w)) < y_tol
+                and w.pt[0] - col_tol <= o.pt[0] < w.pt[0] + win
+                for o in words
+            )
+            above_row = any(
+                num_re.match(n.text)
+                and -col_tol <= n.pt[0] - w.pt[0] <= head_dx
+                and -y_tol <= n.pt[1] - w.pt[3] <= head_dy
+                for n in words
+            )
+            if not (alone and above_row):
+                continue
+        sec_s, k_s = w.text.split(".", 1)
+        out.append(RoomLabel(w, f"Кв {w.text}", "", int(sec_s) * 100 + int(k_s), False))
+    return out
+
+
+def parse_apartment_explication(
+    words: list[Word], params: Params, numbered_ids: set[str] | None = None
+) -> dict[str, ExplRow]:
     """Таблица «Квартира №14» + строки «1 Кухня 19,1»: ключ «14/1».
 
     Строка принадлежит ближайшему заголовку выше в том же столбце; «Итого» и общие площади
-    (без номера в начале строки) пропускаются.
+    (без номера в начале строки) пропускаются. `numbered_ids` — номера марок «№N.M» листа: если
+    они есть, заголовок квартиры — «N.M» отдельной ячейкой слева от номеров строк (формат
+    «№1.12 3К»), а голые «N.M» в строках с названием — площади.
     """
     num_re = re.compile(params.text("room_number_regex"))
     area_re = re.compile(params.text("room_area_regex"))
     y_tol = params.num("expl_row_y_tol_pt")
     col_tol = params.num("expl_col_tol_pt")
     max_dx = params.num("apt_expl_row_max_dx_pt")
+    head_dx = params.num("apt_expl_head_dx_pt")
     heads = parse_apartment_words(words, params)
-    if not heads:
+    ids = numbered_ids if numbered_ids is not None else numbered_mark_ids(words, params)
+    table_heads = False
+    if not heads and ids:
+        heads = parse_apartment_table_heads(words, params, ids)
+        table_heads = True
+    elif not heads:
         heads = parse_apartment_dot_marks(words, params)
     rows: dict[str, ExplRow] = {}
     for nw in words:
@@ -357,7 +479,12 @@ def parse_apartment_explication(words: list[Word], params: Params) -> dict[str, 
         above = [
             h
             for h in heads
-            if abs(h.word.pt[0] - nw.pt[0]) <= col_tol and h.word.pt[3] <= nw.pt[1] + y_tol
+            if (
+                -col_tol <= nw.pt[0] - h.word.pt[0] <= head_dx
+                if table_heads
+                else abs(h.word.pt[0] - nw.pt[0]) <= col_tol
+            )
+            and h.word.pt[3] <= nw.pt[1] + y_tol
         ]
         if not above:
             continue
@@ -387,6 +514,14 @@ def parse_apartment_explication(words: list[Word], params: Params) -> dict[str, 
     return rows
 
 
-def fallback_explication(words: list[Word], params: Params) -> dict[str, ExplRow]:
-    """Экспликация резервного режима: комнаты квартир «14/1» и помещения МОП «2501»."""
-    return {**parse_apartment_explication(words, params), **parse_mop_expl_rows(words, params)}
+def fallback_explication(
+    words: list[Word], params: Params, numbered_ids: set[str] | None = None
+) -> dict[str, ExplRow]:
+    """Экспликация резервного режима: комнаты квартир «14/1» и помещения МОП «2501».
+
+    `numbered_ids` — номера марок «№N.M» всего листа (марки вне рамки плана в `words` не входят).
+    """
+    return {
+        **parse_apartment_explication(words, params, numbered_ids),
+        **parse_mop_expl_rows(words, params),
+    }
