@@ -22,6 +22,7 @@ import architecture_pass as arch
 import architecture_audit as audit
 import full_plan_pass as fp
 import scale_validation as sv
+import axis_scale
 import pdf_finish_engine
 import convert_hints
 from PIL import Image
@@ -657,7 +658,18 @@ def run_view(page,drawings,record,region,view,run,root):
                           scale_rules_sha256=p.digest(CODE/'scale_validation.py'),
                           coordinate_source='native_pdf_vector_strokes_and_native_text_quads')
             scale,basis,status=choose_scale(report,record['scale_labels'])
-            if not run.get('operator_scales',{}).get(record['pdf_page']):report['source']='dimension_chains'
+            if not exception:
+                # Scale cascade (ADR-0057): the dimension chains stay first; the axis grid is the second source.
+                try:grid=axis_scale.read_axis_grid(page,drawings,scale_crop,record['scale_labels'],panel='scale_crop' in region)
+                except Exception as error:
+                    grid={'rules_revision':axis_scale.AXIS_RULES_REVISION,'source':'axis_grid','accepted':False,
+                        'reason':f'axis_grid_error: {type(error).__name__}','mm_per_pdf_point':None}
+                grid['rules_sha256']=p.digest(CODE/'axis_scale.py')
+                # Only the plain automatic branch takes the grid as a source; with an operator calibration, a fixed source
+                # view or a baseline view the block is information.
+                merge=not(fixed or region.get('input_fixed_to_baseline')or run.get('operator_scales',{}).get(record['pdf_page']))
+                scale,basis,status=axis_scale.apply_to_report(report,grid,(scale,basis,status),merge)
+            if not run.get('operator_scales',{}).get(record['pdf_page']):report['source']='axis_grid'if basis=='axis_grid'else'dimension_chains'
             p.write_json(folder/'Масштаб.json',report)
             if region.get('input_fixed_to_baseline')and report.get('existing_cad_scale_validated'):
                 scale=region['validated_scale'];basis='reference_source_scale_revalidated_by_dimensions';status='dimension_checks_passed'

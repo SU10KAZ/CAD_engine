@@ -39,13 +39,18 @@ def _positive(value: object) -> float | None:
     return float(value) if value > 0 and math.isfinite(value) else None
 
 
+# Источники масштаба движка без калибровки человека (статус dimension_checks_passed).
+AUTO_SCALE_SOURCES = frozenset({"dimension_chains", "axis_grid"})
+
+
 def read_scale_source(path: Path) -> tuple[float, str]:
     """Масштаб вида (мм на пт PDF) и поле scale.json, из которого он взят.
 
     `scale_used_for_geometry` движок пишет при калибровке человеком и при повторе с прежним
     масштабом. Масштаб, определённый движком по размерным цепочкам (ADR-0045 Quantor), остаётся в
-    `mm_per_pdf_point_fitted`: им построена геометрия DXF, когда `source = dimension_chains` и
-    проверки размеров прошли (`status = dimension_checks_passed`). Других запасных путей нет.
+    `mm_per_pdf_point_fitted`: им построена геометрия DXF, когда `source` — `dimension_chains` или
+    `axis_grid` (сетка осей, ADR-0057 Quantor) и проверки прошли
+    (`status = dimension_checks_passed`). Других запасных путей нет.
     """
     raw = read_json(path, "scale_invalid")
     data = raw if isinstance(raw, dict) else {}
@@ -55,7 +60,7 @@ def read_scale_source(path: Path) -> tuple[float, str]:
     fitted = _positive(data.get("mm_per_pdf_point_fitted"))
     if (
         fitted is not None
-        and data.get("source") == "dimension_chains"
+        and data.get("source") in AUTO_SCALE_SOURCES
         and data.get("status") == "dimension_checks_passed"
     ):
         return fitted, "mm_per_pdf_point_fitted"

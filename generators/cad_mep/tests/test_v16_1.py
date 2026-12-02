@@ -45,6 +45,18 @@ def test_dimension_chain_scale_is_used_when_checks_passed(tmp_path: Path) -> Non
     assert read_scale(path) == FITTED
 
 
+def test_fitted_scale_of_the_axis_grid_is_accepted(tmp_path: Path) -> None:
+    path = _scale(
+        tmp_path,
+        {
+            "source": "axis_grid",
+            "status": "dimension_checks_passed",
+            "mm_per_pdf_point_fitted": FITTED,
+        },
+    )
+    assert read_scale_source(path) == (FITTED, "mm_per_pdf_point_fitted")
+
+
 PASSED = {"source": "dimension_chains", "status": "dimension_checks_passed"}
 
 
@@ -53,6 +65,12 @@ PASSED = {"source": "dimension_chains", "status": "dimension_checks_passed"}
     [
         # проверки размеров не прошли: масштаб цепочек геометрию не строил
         {**PASSED, "status": "needs_review", "mm_per_pdf_point_fitted": FITTED},
+        {
+            **PASSED,
+            "source": "axis_grid",
+            "status": "needs_review",
+            "mm_per_pdf_point_fitted": FITTED,
+        },
         # другой источник без scale_used_for_geometry
         {**PASSED, "source": "printed_scale_only", "mm_per_pdf_point_fitted": FITTED},
         # нет числа или оно не положительное
