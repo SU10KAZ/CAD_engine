@@ -117,6 +117,130 @@ def _morph_close(mask: np.ndarray, size: int) -> np.ndarray:
     return _morph_erode(_morph_dilate(mask, size), size)
 
 
+def _flood_fill_exterior(barrier: np.ndarray) -> np.ndarray:
+    """Возвращает True для всех пикселей `~barrier`, достижимых с границы (4-связность)."""
+    h, w = barrier.shape
+    vis = np.zeros((h, w), dtype=bool)
+    free = ~barrier
+    q: collections.deque[tuple[int, int]] = collections.deque()
+    for x in range(w):
+        if free[0, x]:
+            vis[0, x] = True
+            q.append((0, x))
+        if free[h - 1, x] and not vis[h - 1, x]:
+            vis[h - 1, x] = True
+            q.append((h - 1, x))
+    for y in range(h):
+        if free[y, 0] and not vis[y, 0]:
+            vis[y, 0] = True
+            q.append((y, 0))
+        if free[y, w - 1] and not vis[y, w - 1]:
+            vis[y, w - 1] = True
+            q.append((y, w - 1))
+    while q:
+        y, x = q.popleft()
+        if y > 0 and free[y - 1, x] and not vis[y - 1, x]:
+            vis[y - 1, x] = True
+            q.append((y - 1, x))
+        if y + 1 < h and free[y + 1, x] and not vis[y + 1, x]:
+            vis[y + 1, x] = True
+            q.append((y + 1, x))
+        if x > 0 and free[y, x - 1] and not vis[y, x - 1]:
+            vis[y, x - 1] = True
+            q.append((y, x - 1))
+        if x + 1 < w and free[y, x + 1] and not vis[y, x + 1]:
+            vis[y, x + 1] = True
+            q.append((y, x + 1))
+    return vis
+
+
+def _label_components_area(mask: np.ndarray) -> tuple[np.ndarray, list[int]]:
+    """Быстрая маркировка 4-связных компонент через runs + массив площадей в пикселях."""
+    h, w = mask.shape
+    runs_by_row: list[list[tuple[int, int]]] = []
+    for y in range(h):
+        row = mask[y]
+        if not row.any():
+            runs_by_row.append([])
+            continue
+        padded = np.empty(w + 2, dtype=np.uint8)
+        padded[0] = 0
+        padded[1:-1] = row
+        padded[-1] = 0
+        diff = np.diff(padded.astype(np.int8))
+        starts = np.nonzero(diff == 1)[0]
+        ends = np.nonzero(diff == -1)[0]
+        runs_by_row.append(list(zip(starts.tolist(), ends.tolist(), strict=False)))
+
+    parent: list[int] = []
+    run_info: list[tuple[int, int, int]] = []
+    row_run_ids: list[list[int]] = []
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for y, runs in enumerate(runs_by_row):
+        ids: list[int] = []
+        for x0, x1 in runs:
+            rid = len(parent)
+            parent.append(rid)
+            run_info.append((y, x0, x1))
+            ids.append(rid)
+        row_run_ids.append(ids)
+        if y > 0 and ids and row_run_ids[y - 1]:
+            prev_ids = row_run_ids[y - 1]
+            pi = 0
+            for rid in ids:
+                _, x0, x1 = run_info[rid]
+                while pi < len(prev_ids) and run_info[prev_ids[pi]][2] <= x0:
+                    pi += 1
+                pj = pi
+                while pj < len(prev_ids) and run_info[prev_ids[pj]][1] < x1:
+                    union(rid, prev_ids[pj])
+                    pj += 1
+
+    root_to_idx: dict[int, int] = {}
+    areas: list[int] = [0]
+    labels = np.zeros((h, w), dtype=np.int32)
+    for rid, (y, x0, x1) in enumerate(run_info):
+        root = find(rid)
+        idx = root_to_idx.get(root)
+        if idx is None:
+            idx = len(areas)
+            root_to_idx[root] = idx
+            areas.append(0)
+        areas[idx] += x1 - x0
+        labels[y, x0:x1] = idx
+    return labels, areas
+
+
+def _extract_vertical_mask_closed_hatch(
+    gray: np.ndarray, k: float, scale_px: float
+) -> np.ndarray:
+    """Извлекает вертикали через замкнутые ячейки штриховки 45° внутри чёрного контура."""
+    barrier = _morph_close(gray < 140, 3)
+    ext = _flood_fill_exterior(barrier)
+    enclosed = (~barrier) & (~ext)
+    max_cell_px = int(2.2 * 1e6 / (k * k) * scale_px * scale_px)
+    lbl, areas = _label_components_area(enclosed)
+    keep_lut = np.zeros(len(areas), dtype=bool)
+    for idx in range(1, len(areas)):
+        if areas[idx] <= max_cell_px:
+            keep_lut[idx] = True
+    hatch_cells = keep_lut[lbl]
+    border_of_cells = _morph_dilate(hatch_cells, 5) & barrier
+    solid_vert = hatch_cells | border_of_cells
+    return _morph_open(_morph_close(solid_vert, 3), 3)
+
+
 def _morph_open(mask: np.ndarray, size: int) -> np.ndarray:
     return _morph_dilate(_morph_erode(mask, size), size)
 
@@ -266,7 +390,7 @@ def extract_raster_tiles(
     p: Params,
     *,
     rot90: bool,
-    px_per_pt: float = 1.5,
+    px_per_pt: float = 2.0,
 ) -> tuple[list[El], list[El], dict[str, Any]]:
     """Извлекает элементы монолита из чистых растровых тайлов Revit на странице PDF."""
     arr, wx0, wy0, scale_px = _assemble_clean_raster(doc, page, win, px_per_pt=px_per_pt)
@@ -407,13 +531,11 @@ def extract_raster_tiles(
                 elements.append(El(f"rs{si}", cls_out, sp, det, {"t_mm": t_mm, "elev": elev}))
 
     if kind in ("vertical", "combined"):
-        dark = gray < 165
-        close_k = 9 if k < 50 else 7
-        open_k = 3
-        v_mask = _morph_open(_morph_close(dark, close_k), open_k)
+        dark = gray < 140
+        v_mask = _extract_vertical_mask_closed_hatch(gray, k, scale_px)
         min_v_px = max(12, int(0.08 * 1e6 / (k * k) * scale_px * scale_px))
         v_polys = _mask_to_polygons(
-            v_mask, wx0, wy0, scale_px, min_px=min_v_px, simplify_pt=0.6
+            v_mask, wx0, wy0, scale_px, min_px=min_v_px, simplify_pt=0.4
         )
         slab_gate = (
             slab_union_geom.buffer(4.0)
