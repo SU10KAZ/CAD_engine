@@ -1,0 +1,547 @@
+"""Сборка monolith_pages.json: страницы → тип листа → оси и окно плана → элементы монолита.
+
+Номера страниц в файле и в аргументах — с единицы. Размеры в мм и м² появляются только при
+масштабе, подтверждённом движком (файл `Масштаб.json` или координатная база `axis_grid`
+по ADR-0057): без него страница получает `scale_unconfirmed`, геометрия остаётся в пунктах PDF,
+мм и м² в записи нет (не 0, а отсутствие). Результат — кандидат, в расчёт после проверки человеком.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, Final
+
+import pymupdf
+from shapely.errors import ShapelyError
+
+from cad_monolith.axes import Axes, Frame, PlanNotFoundError, locate_plan, make_frame, snap_axes
+from cad_monolith.context import Ctx
+from cad_monolith.coord_base import CoordinateBase, load_coord_base
+from cad_monolith.elements import SLAB_HOLE, El
+from cad_monolith.errors import MonolithError
+from cad_monolith.foundation import run_foundation
+from cad_monolith.params import Params, load_params
+from cad_monolith.profile import apply_profile
+from cad_monolith.raster_tiles import extract_raster_tiles, has_revit_raster_tiles
+from cad_monolith.scale import ScaleInfo, load_scale, printed_scale_check
+from cad_monolith.slab import run_slab
+from cad_monolith.version import GENERATOR_VERSION, SCHEMA
+from cad_monolith.vertical import extract_vertical, find_legend
+
+OUT_NAME = "monolith_pages.json"
+STATUS_OK = "ok"
+STATUS_SCALE_UNCONFIRMED = "scale_unconfirmed"
+STATUS_NO_PLAN = "no_plan"
+STATUS_KIND_UNKNOWN = "sheet_kind_unknown"
+STATUS_ERROR = "error"
+
+_COMBINED_TITLE_RE: Final = re.compile(
+    r"План\s+пл[иа]ты\s+и\s+(?:схема\s+)?вертикальных\s+элементов", re.IGNORECASE
+)
+_FALLBACK_TITLES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
+    (re.compile(r"План\s+фундамент?ной\s+плиты", re.IGNORECASE), "foundation"),
+    (re.compile(r"План\s+фундаметной\s+плиты", re.IGNORECASE), "foundation"),
+    (
+        re.compile(r"Схема\s+(?:расположения\s+)?вертикальных\s+элементов", re.IGNORECASE),
+        "vertical",
+    ),
+    (
+        re.compile(
+            r"План\s+пл[иа]ты\s+(?:перекрытия|покрытия|антресольного|кровли)", re.IGNORECASE
+        ),
+        "horizontal",
+    ),
+)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
+    """Тип листа по названию: vertical / horizontal / foundation / combined / None."""
+    rx = re.compile(p.text("title_regex"))
+    kinds = p.mapping("title_kind")
+    cands: list[tuple[float, str, str]] = []
+    combined_cands: list[tuple[float, str]] = []
+    fallback_cands: list[tuple[float, str, str]] = []
+
+    for b in page.get_text("dict")["blocks"]:
+        for line in b.get("lines", []):
+            spans = line["spans"]
+            if not spans:
+                continue
+            t = "".join(s["text"] for s in spans).strip()
+            size = max(s["size"] for s in spans)
+            if _COMBINED_TITLE_RE.search(t):
+                combined_cands.append((size, t))
+                continue
+            m = rx.search(t)
+            if m:
+                cands.append((size, t, m.group(1)))
+                continue
+            for frx, fkind in _FALLBACK_TITLES:
+                if frx.search(t):
+                    fallback_cands.append((size, t, fkind))
+                    break
+
+    if combined_cands:
+        _, title = max(combined_cands)
+        return "combined", title
+    if cands:
+        _, title, word = max(cands)
+        return kinds.get(word), title
+    if fallback_cands:
+        _, title, fkind = max(fallback_cands)
+        return fkind, title
+    return None, None
+
+
+def title_elevations(title: str | None, p: Params) -> list[dict[str, Any]]:
+    """Отметки из названия листа («на отм. +3.000»): текст и значение в метрах."""
+    found = re.findall(p.text("title_elev_regex"), title or "")
+    out: list[dict[str, Any]] = []
+    for text in dict.fromkeys(found):
+        out.append({"text": text, "value_m": float(text.replace(",", "."))})
+    return out
+
+
+def _totals(elements: list[El], k: float | None) -> dict[str, dict[str, Any]]:
+    acc: dict[str, dict[str, Any]] = {}
+    for e in elements:
+        s = acc.setdefault(e.cls, {"n": 0, "area_pt2": 0.0})
+        s["n"] += 1
+        s["area_pt2"] += e.area_pt2
+    out: dict[str, dict[str, Any]] = {}
+    for cls in sorted(acc):
+        rec: dict[str, Any] = {"n": acc[cls]["n"], "area_pt2": round(acc[cls]["area_pt2"], 2)}
+        if k is not None:
+            rec["area_m2"] = round(acc[cls]["area_pt2"] * k * k / 1e6, 3)
+        out[cls] = rec
+    return out
+
+
+def _assumptions(ctx: Ctx, elements: list[El], holes: list[El]) -> list[dict[str, Any]]:
+    """Правила, подобранные на одном объекте и применённые на странице: допущения со статусом."""
+    log = ctx.log
+    counts = {
+        "class_by_mark": log.get("class_changed_by_mark", 0),
+        "wall_stub_by_collinear_rule": log.get("wall_stubs_by_collinear_rule", 0),
+        "core_by_geometry": log.get("core_elements", 0),
+        "post_split_from_wall_by_marks": log.get("post_split_from_wall_by_marks", 0),
+        "legend_piece_thickness_split": log.get("thick_pieces", 0),
+        "unhatched_walls_recovered": log.get("unhatched_walls_recovered", 0),
+        "unfilled_foundation_zones": log.get("unfilled_foundation_zones", 0),
+        "slab_zone_unlabeled_faces_flood": sum(
+            max(0, int(e.details.get("faces_in_zone", 1)) - 1) for e in elements if e.cls == "slab"
+        ),
+        "slab_face_claimed_twice_to_larger_zone": len(log.get("faces_claimed_twice_pt", [])),
+        "slab_local_thickening_from_dashes": sum(
+            len(e.details.get("local_thickenings", [])) for e in elements if e.cls == "slab"
+        ),
+        "beam_edge_pending_vertical_check": sum(1 for e in elements if e.cls == "beam"),
+        "slab_hole_class_undetermined": sum(
+            1 for h in holes if h.details.get("sheet_class") == "undetermined"
+        ),
+        "slab_gap_bridged": len(log.get("outline_gap_bridges", [])),
+    }
+    return [
+        {"code": code, "status": "assumption", "count": n}
+        for code, n in sorted(counts.items())
+        if n
+    ]
+
+
+def _pt_axes(
+    ax_x: Mapping[int, float],
+    ax_y: Mapping[str, float],
+    frame: Frame | None,
+    k: float | None,
+    ax: Axes | None = None,
+) -> dict[str, Any]:
+    def _xlbl(n: int) -> str:
+        return ax.digit_label(n) if ax is not None else str(n)
+
+    def _ylbl(lt: str) -> str:
+        return ax.letter_label(lt) if ax is not None else lt
+
+    out: dict[str, Any] = {
+        "x_pt": {_xlbl(n): round(v, 3) for n, v in sorted(ax_x.items())},
+        "y_pt": {_ylbl(lt): round(v, 3) for lt, v in sorted(ax_y.items())},
+    }
+    if frame is not None:
+        out["origin"] = {"x_axis": frame.x_label, "y_axis": frame.y_label}
+        if frame.rotation_deg:
+            out["rotation_deg"] = frame.rotation_deg
+        if k is not None:
+            out["x_mm"] = {
+                _xlbl(n): round(frame.sx * (v - frame.x0) * k, 1) for n, v in sorted(ax_x.items())
+            }
+            out["y_mm"] = {
+                _ylbl(lt): round(frame.sy * (v - frame.y0) * k, 1) for lt, v in sorted(ax_y.items())
+            }
+    return out
+
+
+def process_page(
+    doc: pymupdf.Document,
+    number: int,
+    scale_path: Path | None,
+    p: Params,
+    *,
+    coord_base: CoordinateBase | None = None,
+    coord_volume: str | None = None,
+) -> dict[str, Any]:
+    """Разбор одной страницы (`number` с единицы)."""
+    page = doc[number - 1]
+    cb_bind = (
+        coord_base.bind_page(page, coord_volume, number)
+        if coord_base is not None and coord_volume is not None
+        else None
+    )
+    if scale_path is not None:
+        scale: ScaleInfo = load_scale(scale_path, p)
+    elif cb_bind is not None:
+        scale = cb_bind.scale
+    else:
+        scale = load_scale(None, p)
+
+    rec: dict[str, Any] = {
+        "page": number,
+        "status": STATUS_OK,
+        "sheet": {"kind": None, "mode": None, "title": None, "title_elevations": []},
+        "scale": scale.out() | {"printed_scale_check": printed_scale_check(page, scale, p)},
+        "axes": None,
+        "elements": [],
+        "totals": {},
+        "assumptions": [],
+        "diagnostics": {},
+    }
+    kind, title = sheet_kind(page, p)
+    rec["sheet"] = {
+        "kind": kind,
+        "mode": None,
+        "title": title,
+        "title_elevations": title_elevations(title, p),
+    }
+    if kind is None:
+        rec["status"] = STATUS_KIND_UNKNOWN
+        return rec
+    drawings = page.get_drawings(extended=True)
+    mode = {
+        "vertical": None,
+        "horizontal": "slab",
+        "foundation": "fillzones",
+        "combined": "combined",
+    }[kind]
+    ctx_probe = Ctx(page, p, drawings, (0.0, 0.0, 0.0, 0.0), None, None)
+    v_mode = "hatch"
+    if kind in ("vertical", "combined"):
+        v_mode = "legend" if find_legend(ctx_probe) else "hatch"
+        if kind == "vertical":
+            mode = v_mode
+    if mode != "legend" and v_mode != "legend":
+        drawings = [d for d in drawings if d["type"] != "clip"]
+    rec["sheet"]["mode"] = mode
+
+    k = scale.mm_per_pt if scale.confirmed else None
+    if cb_bind is not None:
+        ax = cb_bind.axes
+        win = cb_bind.window
+        ax_x = dict(ax.x_by_num)
+        ax_y = dict(ax.y_by_let)
+        frame = (
+            cb_bind.frame
+            if scale_path is None
+            else Frame(
+                x_label=cb_bind.frame.x_label,
+                y_label=cb_bind.frame.y_label,
+                x0=cb_bind.frame.x0,
+                y0=cb_bind.frame.y0,
+                k=k,
+                rotation_deg=cb_bind.frame.rotation_deg,
+                sx=cb_bind.frame.sx,
+                sy=cb_bind.frame.sy,
+            )
+        )
+        plan_info: dict[str, Any] = {
+            "plans": 1,
+            "source": "coord_base",
+            "volume": cb_bind.volume,
+            "primary_building": cb_bind.primary_building,
+            "buildings": list(cb_bind.buildings),
+            "rotation_deg": cb_bind.rotation_deg,
+        }
+    else:
+        try:
+            ax, win, plan_info = locate_plan(page, p)
+        except PlanNotFoundError as exc:
+            rec["status"] = STATUS_NO_PLAN
+            rec["diagnostics"] = {"reason": str(exc)}
+            return rec
+        ax_x, ax_y = snap_axes(ax, drawings, p)
+        frame = make_frame(
+            ax_x,
+            ax_y,
+            k,
+            p,
+            rotation_deg=ax.rotation_deg,
+            x_labels=ax.x_labels or None,
+            y_labels=ax.y_labels or None,
+        )
+
+    ctx = Ctx(page, p, drawings, win, k, frame, {}, title)
+    ctx.log.update(
+        {
+            "rotation": page.rotation,
+            "page_size_pt": [round(page.rect.width, 2), round(page.rect.height, 2)],
+            "window_pt": [round(v, 1) for v in win],
+            "plan": plan_info,
+        }
+    )
+    holes: list[El] = []
+    if k is not None and has_revit_raster_tiles(page, win):
+        elements, holes, r_diag = extract_raster_tiles(
+            doc, page, kind, win, k, p, rot90=(ax.rotation_deg == 90)
+        )
+        rec["sheet"]["mode"] = "revit_raster_tiles"
+        ctx.log.update(r_diag)
+    elif kind == "vertical":
+        elements = extract_vertical(ctx, mode or "hatch")
+    elif kind == "horizontal":
+        elements, holes, pending = run_slab(ctx)
+        ctx.log["deferred"] = pending
+    elif kind == "combined":
+        drawings_no_clip = [d for d in drawings if d["type"] != "clip"]
+        ctx_v = Ctx(
+            page,
+            p,
+            drawings if v_mode == "legend" else drawings_no_clip,
+            win,
+            k,
+            frame,
+            {},
+            title,
+        )
+        ctx_s = Ctx(page, p, drawings_no_clip, win, k, frame, {}, title)
+        v_els = extract_vertical(ctx_v, v_mode)
+        s_els, holes, pending = run_slab(ctx_s)
+        elements = v_els + s_els
+        ctx.log["vertical"] = ctx_v.log
+        ctx.log["slab"] = ctx_s.log
+        ctx.log["deferred"] = pending
+        # Пробрасываем ключевые счётчики допущений наверх для `_assumptions`
+        for key in (
+            "class_changed_by_mark",
+            "wall_stubs_by_collinear_rule",
+            "core_elements",
+            "post_split_from_wall_by_marks",
+            "thick_pieces",
+            "unhatched_walls_recovered",
+        ):
+            if key in ctx_v.log:
+                ctx.log[key] = ctx_v.log[key]
+        for key in ("faces_claimed_twice_pt", "outline_gap_bridges"):
+            if key in ctx_s.log:
+                ctx.log[key] = ctx_s.log[key]
+    else:
+        elements = run_foundation(ctx)
+
+    to_mm = frame.to_mm if frame is not None and k is not None else None
+    axes_out = _pt_axes(ax_x, ax_y, frame, k, ax)
+    if cb_bind is not None:
+        axes_out["coord_base"] = {
+            "primary_building": cb_bind.primary_building,
+            "buildings": cb_bind.buildings_meta,
+        }
+    rec["axes"] = axes_out
+    rec["elements"] = [e.out(to_mm, k) for e in elements] + [
+        h.out(to_mm, k) for h in holes if h.cls == SLAB_HOLE
+    ]
+    rec["totals"] = _totals(elements + holes, k)
+    rec["assumptions"] = _assumptions(ctx, elements, holes)
+    rec["diagnostics"] = ctx.log
+    if not scale.confirmed:
+        rec["status"] = STATUS_SCALE_UNCONFIRMED
+        rec["diagnostics"]["scale_note"] = (
+            "масштаб не подтверждён движком: геометрия в пунктах PDF, классы по форме, толщины и "
+            "площади в м² не определяются"
+        )
+    return rec
+
+
+def _safe_page(
+    doc: pymupdf.Document,
+    number: int,
+    scale_path: Path | None,
+    p: Params,
+    *,
+    coord_base: CoordinateBase | None = None,
+    coord_volume: str | None = None,
+) -> dict[str, Any]:
+    """Ошибка разбора листа — статус страницы `error`, остальные страницы разбираются."""
+    try:
+        return process_page(
+            doc, number, scale_path, p, coord_base=coord_base, coord_volume=coord_volume
+        )
+    except (ArithmeticError, LookupError, RuntimeError, TypeError, ValueError, ShapelyError) as exc:
+        return {
+            "page": number,
+            "status": STATUS_ERROR,
+            "sheet": {"kind": None, "mode": None, "title": None, "title_elevations": []},
+            "scale": None,
+            "axes": None,
+            "elements": [],
+            "totals": {},
+            "assumptions": [],
+            "diagnostics": {"error": f"{type(exc).__name__}: {exc}"},
+        }
+
+
+def extract_pages(
+    pdf: Path,
+    pages: Sequence[int] | None,
+    scale_files: Mapping[int, Path],
+    params_path: Path | None,
+    profile_path: Path | None = None,
+    coord_base_path: Path | None = None,
+) -> dict[str, Any]:
+    base_params = load_params(params_path)
+    p, profile_meta = apply_profile(base_params, profile_path)
+    cb = load_coord_base(coord_base_path)
+    try:
+        doc = pymupdf.open(str(pdf))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise MonolithError("pdf_unreadable", f"PDF не открывается: {exc}") from exc
+    coord_vol = cb.match_volume(pdf, doc.page_count) if cb is not None else None
+    try:
+        if pages is None:
+            wanted = [
+                n for n in range(1, doc.page_count + 1) if sheet_kind(doc[n - 1], p)[0] is not None
+            ]
+        else:
+            bad = [n for n in pages if not 1 <= n <= doc.page_count]
+            if bad:
+                raise MonolithError(
+                    "bad_page", f"в PDF нет страниц с номерами {bad} (нумерация с 1)"
+                )
+            wanted = list(dict.fromkeys(pages))
+        stray = sorted(set(scale_files) - set(wanted))
+        if stray:
+            raise MonolithError(
+                "bad_scale_page", f"масштаб передан для страниц вне разбора: {stray}"
+            )
+        out_pages = [
+            _safe_page(doc, n, scale_files.get(n), p, coord_base=cb, coord_volume=coord_vol)
+            for n in wanted
+        ]
+    finally:
+        doc.close()
+    result: dict[str, Any] = {
+        "schema": SCHEMA,
+        "generator_version": GENERATOR_VERSION,
+        "params": {"version": p.version, "sha256": p.sha256},
+        "params_assumptions": [a["param"] for a in p.assumptions()],
+        "source": {"pdf_sha256": sha256_file(pdf), "pages": wanted},
+        "pages": out_pages,
+    }
+    if profile_meta is not None:
+        result["volume_profile"] = profile_meta.out()
+    if cb is not None:
+        result["coord_base"] = {
+            "schema": cb.schema,
+            "project": cb.project,
+            "project_id": cb.project_id,
+            "volume": coord_vol,
+        }
+    return result
+
+
+def extract_plan_windows(
+    pdf: Path,
+    pages: Sequence[int] | None,
+    params_path: Path | None = None,
+    profile_path: Path | None = None,
+    coord_base_path: Path | None = None,
+) -> dict[str, Any]:
+    """Быстрая выгрузка окон планов и печатных масштабов для подачи в `axis_scale` / `convert`."""
+    base_params = load_params(params_path)
+    p, profile_meta = apply_profile(base_params, profile_path)
+    cb = load_coord_base(coord_base_path)
+    try:
+        doc = pymupdf.open(str(pdf))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise MonolithError("pdf_unreadable", f"PDF не открывается: {exc}") from exc
+    coord_vol = cb.match_volume(pdf, doc.page_count) if cb is not None else None
+    windows: dict[str, dict[str, Any]] = {}
+    try:
+        if pages is None:
+            wanted = [
+                n for n in range(1, doc.page_count + 1) if sheet_kind(doc[n - 1], p)[0] is not None
+            ]
+        else:
+            bad = [n for n in pages if not 1 <= n <= doc.page_count]
+            if bad:
+                raise MonolithError(
+                    "bad_page", f"в PDF нет страниц с номерами {bad} (нумерация с 1)"
+                )
+            wanted = list(dict.fromkeys(pages))
+        dummy_scale = ScaleInfo(False, None, None, None, "probe")
+        for n in wanted:
+            page = doc[n - 1]
+            kind, title = sheet_kind(page, p)
+            printed = printed_scale_check(page, dummy_scale, p)
+            bind = cb.bind_page(page, coord_vol, n) if cb is not None and coord_vol else None
+            if bind is not None:
+                windows[str(n)] = {
+                    "kind": kind,
+                    "title": title,
+                    "window_pt": [round(v, 2) for v in bind.window],
+                    "printed_denominators": printed["printed_denominators"],
+                    "plan": {
+                        "source": "coord_base",
+                        "primary_building": bind.primary_building,
+                        "buildings": list(bind.buildings),
+                        "rotation_deg": bind.rotation_deg,
+                    },
+                }
+                continue
+            try:
+                _, win, info = locate_plan(page, p)
+                windows[str(n)] = {
+                    "kind": kind,
+                    "title": title,
+                    "window_pt": [round(v, 2) for v in win],
+                    "printed_denominators": printed["printed_denominators"],
+                    "plan": info,
+                }
+            except PlanNotFoundError as exc:
+                windows[str(n)] = {
+                    "kind": kind,
+                    "title": title,
+                    "window_pt": None,
+                    "printed_denominators": printed["printed_denominators"],
+                    "reason": str(exc),
+                }
+    finally:
+        doc.close()
+    out: dict[str, Any] = {
+        "schema": "cad_monolith.windows.v1",
+        "pdf_sha256": sha256_file(pdf),
+        "windows": windows,
+    }
+    if profile_meta is not None:
+        out["volume_profile"] = profile_meta.out()
+    return out
+
+
+def write_pages(out: Path, data: dict[str, Any]) -> None:
+    out.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")

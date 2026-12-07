@@ -1,0 +1,448 @@
+"""Детерминированный экстрактор монолита для листов КР с растровыми тайлами Revit.
+
+Использует только встроенные растровые тайлы вида в окне плана (без векторных размерных цепочек,
+осей и текста), а привязку координат, масштаб и подписи толщин/отметок берёт из вектора PDF.
+Поддерживает:
+- извлечение плит и проёмов по светло-серой заливке Revit;
+- разбиение фундаментных плит по зонам толщин (линии раздела + Вороной по подписям);
+- извлечение вертикальных элементов (колонны, пилоны, стены, ядра) по штриховке 45°;
+- отсечение наружных металлоконструкций/решёток террас вне контура монолитной плиты.
+"""
+
+from __future__ import annotations
+
+import collections
+import math
+import re
+from typing import Any
+
+import numpy as np
+import pymupdf
+from PIL import Image, ImageFilter
+from shapely.geometry import MultiPoint, Point, Polygon
+from shapely.ops import unary_union, voronoi_diagram
+
+from cad_monolith.classify import classify_shape
+from cad_monolith.elements import CORE, FOUNDATION, SLAB, SLAB_HOLE, WALL, El
+from cad_monolith.geom import parts_of
+from cad_monolith.params import Params
+
+_MULTILINE_SLAB_T_RE = re.compile(
+    r"(?:толщ\.|тщ\.)\s*плиты\s*(\d{2,4})(?:\s*мм)?", re.IGNORECASE
+)
+_ELEV_RE = re.compile(r"^[+-]\d+\.\d{3}$")
+
+
+def has_revit_raster_tiles(
+    page: pymupdf.Page, win: tuple[float, float, float, float]
+) -> bool:
+    """Проверяет, есть ли в окне плана крупные встроенные растровые тайлы Revit (>= 25%)."""
+    wx0, wy0, wx1, wy1 = win
+    win_area = max(1.0, (wx1 - wx0) * (wy1 - wy0))
+    tile_count = 0
+    covered_area = 0.0
+    for info in page.get_image_info(xrefs=True):
+        bx0, by0, bx1, by1 = info["bbox"]
+        if (bx1 - bx0) < 60.0 or (by1 - by0) < 60.0:
+            continue
+        ix0, iy0 = max(bx0, wx0), max(by0, wy0)
+        ix1, iy1 = min(bx1, wx1), min(by1, wy1)
+        if ix1 <= ix0 or iy1 <= iy0:
+            continue
+        tile_count += 1
+        covered_area += (ix1 - ix0) * (iy1 - iy0)
+    return tile_count >= 2 and (covered_area / win_area) >= 0.25
+
+
+def _assemble_clean_raster(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+    win: tuple[float, float, float, float],
+    px_per_pt: float = 1.5,
+) -> tuple[np.ndarray, float, float, float]:
+    """Склеивает только встроенные растровые тайлы вида в окне `win` в координатах MediaBox."""
+    wx0, wy0, wx1, wy1 = win
+    cw = max(1, math.ceil((wx1 - wx0) * px_per_pt))
+    ch = max(1, math.ceil((wy1 - wy0) * px_per_pt))
+    canvas = Image.new("RGB", (cw, ch), (255, 255, 255))
+
+    for info in page.get_image_info(xrefs=True):
+        bx0, by0, bx1, by1 = info["bbox"]
+        if (bx1 - bx0) < 60.0 or (by1 - by0) < 60.0:
+            continue
+        if bx1 < wx0 or bx0 > wx1 or by1 < wy0 or by0 > wy1:
+            continue
+        pix = pymupdf.Pixmap(doc, info["xref"])
+        if pix.n > 3:
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+        a, b, c, d, _e, _f = info["transform"]
+        if abs(a) < 1e-3 and abs(d) < 1e-3:
+            if b < 0 and c > 0:
+                im = im.transpose(Image.Transpose.ROTATE_90)
+            elif b > 0 and c < 0:
+                im = im.transpose(Image.Transpose.ROTATE_270)
+            elif b > 0 and c > 0:
+                im = im.transpose(Image.Transpose.TRANSPOSE)
+            else:
+                im = im.transpose(Image.Transpose.TRANSVERSE)
+        else:
+            if a < 0:
+                im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            if d < 0:
+                im = im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+
+        tw = max(1, round((bx1 - bx0) * px_per_pt))
+        th = max(1, round((by1 - by0) * px_per_pt))
+        im_r = im.resize((tw, th), Image.Resampling.NEAREST)
+        ox = round((bx0 - wx0) * px_per_pt)
+        oy = round((by0 - wy0) * px_per_pt)
+        canvas.paste(im_r, (ox, oy))
+
+    return np.asarray(canvas), wx0, wy0, px_per_pt
+
+
+def _morph_dilate(mask: np.ndarray, size: int) -> np.ndarray:
+    im = Image.fromarray(mask.astype(np.uint8) * 255)
+    return np.asarray(im.filter(ImageFilter.MaxFilter(size))) > 127
+
+
+def _morph_erode(mask: np.ndarray, size: int) -> np.ndarray:
+    im = Image.fromarray(mask.astype(np.uint8) * 255)
+    return np.asarray(im.filter(ImageFilter.MinFilter(size))) > 127
+
+
+def _morph_close(mask: np.ndarray, size: int) -> np.ndarray:
+    return _morph_erode(_morph_dilate(mask, size), size)
+
+
+def _morph_open(mask: np.ndarray, size: int) -> np.ndarray:
+    return _morph_dilate(_morph_erode(mask, size), size)
+
+
+def _mask_to_polygons(
+    mask: np.ndarray,
+    wx0: float,
+    wy0: float,
+    px_per_pt: float,
+    min_px: int = 30,
+    simplify_pt: float = 0.8,
+) -> list[Polygon]:
+    """Преобразует бинарную маску в список `shapely.Polygon` (с отверстиями) без OpenCV."""
+    h, w = mask.shape
+    runs_by_row: list[list[tuple[int, int]]] = []
+    for y in range(h):
+        row = mask[y]
+        if not row.any():
+            runs_by_row.append([])
+            continue
+        padded = np.empty(w + 2, dtype=np.uint8)
+        padded[0] = 0
+        padded[1:-1] = row
+        padded[-1] = 0
+        diff = np.diff(padded.astype(np.int8))
+        starts = np.nonzero(diff == 1)[0]
+        ends = np.nonzero(diff == -1)[0]
+        runs_by_row.append(list(zip(starts.tolist(), ends.tolist(), strict=False)))
+
+    parent: list[int] = []
+    run_info: list[tuple[int, int, int]] = []
+    row_run_ids: list[list[int]] = []
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for y, runs in enumerate(runs_by_row):
+        ids: list[int] = []
+        for x0, x1 in runs:
+            rid = len(parent)
+            parent.append(rid)
+            run_info.append((y, x0, x1))
+            ids.append(rid)
+        row_run_ids.append(ids)
+        if y > 0 and ids and row_run_ids[y - 1]:
+            prev_ids = row_run_ids[y - 1]
+            pi = 0
+            for rid in ids:
+                _, x0, x1 = run_info[rid]
+                while pi < len(prev_ids) and run_info[prev_ids[pi]][2] <= x0:
+                    pi += 1
+                pj = pi
+                while pj < len(prev_ids) and run_info[prev_ids[pj]][1] < x1:
+                    union(rid, prev_ids[pj])
+                    pj += 1
+
+    comps: dict[int, list[tuple[int, int, int]]] = collections.defaultdict(list)
+    comp_px: dict[int, int] = collections.defaultdict(int)
+    for rid, (y, x0, x1) in enumerate(run_info):
+        root = find(rid)
+        comps[root].append((y, x0, x1))
+        comp_px[root] += x1 - x0
+
+    inv = 1.0 / px_per_pt
+    polys: list[Polygon] = []
+    for root, rlist in comps.items():
+        if comp_px[root] < min_px:
+            continue
+        rects: list[Polygon] = []
+        rlist.sort(key=lambda t: (t[1], t[2], t[0]))
+        i = 0
+        n = len(rlist)
+        while i < n:
+            y0, x0, x1 = rlist[i]
+            y1 = y0 + 1
+            while (
+                i + 1 < n
+                and rlist[i + 1][1] == x0
+                and rlist[i + 1][2] == x1
+                and rlist[i + 1][0] == y1
+            ):
+                y1 += 1
+                i += 1
+            px0, py0 = wx0 + x0 * inv, wy0 + y0 * inv
+            px1, py1 = wx0 + x1 * inv, wy0 + y1 * inv
+            rects.append(Polygon([(px0, py0), (px1, py0), (px1, py1), (px0, py1)]))
+            i += 1
+        u = unary_union(rects)
+        for part in parts_of(u):
+            if isinstance(part, Polygon) and not part.is_empty:
+                sp = part.simplify(simplify_pt, preserve_topology=True)
+                if isinstance(sp, Polygon) and not sp.is_empty:
+                    polys.append(sp)
+    return polys
+
+
+def _find_vector_slab_labels(
+    page: pymupdf.Page, win: tuple[float, float, float, float], rot90: bool
+) -> list[dict[str, Any]]:
+    ws = [(w[0], w[1], w[2], w[3], str(w[4])) for w in page.get_text("words")]
+
+    def nearest_elev(cx: float, cy: float) -> str | None:
+        hits = []
+        for e in ws:
+            if not _ELEV_RE.fullmatch(e[4]):
+                continue
+            ex, ey = (e[0] + e[2]) / 2, (e[1] + e[3]) / 2
+            if rot90:
+                if abs(ey - cy) < 35 and 0 < cx - ex < 35:
+                    hits.append((abs(cx - ex) + abs(ey - cy), e[4]))
+            else:
+                if abs(ex - cx) < 35 and 0 < cy - ey < 35:
+                    hits.append((abs(cy - ey) + abs(ex - cx), e[4]))
+        return min(hits)[1] if hits else None
+
+    out = []
+    for b in page.get_text("dict")["blocks"]:
+        for line in b.get("lines", []):
+            spans = line.get("spans") or []
+            if not spans:
+                continue
+            text = "".join(s["text"] for s in spans).strip()
+            m = _MULTILINE_SLAB_T_RE.search(text)
+            if not m:
+                continue
+            bb = line["bbox"]
+            cx, cy = (bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2
+            if win[0] <= cx <= win[2] and win[1] <= cy <= win[3]:
+                out.append({"t_mm": int(m.group(1)), "elev": nearest_elev(cx, cy), "pt": (cx, cy)})
+    return out
+
+
+def extract_raster_tiles(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+    kind: str,
+    win: tuple[float, float, float, float],
+    k: float,
+    p: Params,
+    *,
+    rot90: bool,
+    px_per_pt: float = 1.5,
+) -> tuple[list[El], list[El], dict[str, Any]]:
+    """Извлекает элементы монолита из чистых растровых тайлов Revit на странице PDF."""
+    arr, wx0, wy0, scale_px = _assemble_clean_raster(doc, page, win, px_per_pt=px_per_pt)
+    r = arr[:, :, 0].astype(np.int16)
+    g = arr[:, :, 1].astype(np.int16)
+    b = arr[:, :, 2].astype(np.int16)
+    max_c = np.maximum(np.maximum(r, g), b)
+    min_c = np.minimum(np.minimum(r, g), b)
+    gray = ((r + g + b) // 3).astype(np.uint8)
+
+    elements: list[El] = []
+    holes: list[El] = []
+    labels = _find_vector_slab_labels(page, win, rot90)
+
+    def m2(a_pt2: float) -> float:
+        return a_pt2 * k * k / 1e6
+
+    slab_union_geom: Any = None
+    total_slab_area_m2 = 0.0
+    if kind in ("horizontal", "combined", "foundation"):
+        gray_slab = (max_c - min_c <= 10) & (gray >= 205) & (gray <= 243)
+        closed_slab = _morph_open(_morph_close(gray_slab, 7), 5)
+        slab_polys = _mask_to_polygons(
+            closed_slab,
+            wx0,
+            wy0,
+            scale_px,
+            min_px=int(4.0 * 1e6 / (k * k) * scale_px * scale_px),
+            simplify_pt=1.0,
+        )
+        valid_slabs = [sp for sp in slab_polys if m2(sp.area) >= 5.0]
+        if valid_slabs:
+            slab_union_geom = unary_union(valid_slabs)
+            total_slab_area_m2 = m2(slab_union_geom.area)
+        cls_out = FOUNDATION if kind == "foundation" else SLAB
+
+        distinct_label_t = sorted({int(lb["t_mm"]) for lb in labels if lb.get("t_mm")})
+        if kind == "foundation" and slab_union_geom is not None and len(distinct_label_t) > 1:
+            dark_sep = _morph_dilate(_morph_close(gray < 195, 7), 3)
+            zones_mask = _morph_open(gray_slab & (~dark_sep), 3)
+            z_min_px = max(30, int(8.0 * 1e6 / (k * k) * scale_px * scale_px))
+            z_polys = _mask_to_polygons(
+                zones_mask, wx0, wy0, scale_px, min_px=z_min_px, simplify_pt=1.0
+            )
+            by_t_polys: dict[int, list[Any]] = {}
+            for zp in z_polys:
+                inside_z = [lb for lb in labels if zp.contains(Point(*lb["pt"]))]
+                dt = sorted({int(lb["t_mm"]) for lb in inside_z if lb.get("t_mm")})
+                if len(dt) == 1:
+                    by_t_polys.setdefault(dt[0], []).append(zp)
+                elif len(dt) > 1:
+                    mp = MultiPoint([Point(*lb["pt"]) for lb in inside_z])
+                    vd = voronoi_diagram(mp, envelope=zp.envelope.buffer(50.0))
+                    for cell in vd.geoms:
+                        inter = zp.intersection(cell)
+                        if inter.is_empty:
+                            continue
+                        owner = next(
+                            (lb for lb in inside_z if cell.contains(Point(*lb["pt"]))), None
+                        )
+                        if owner is None:
+                            owner = min(inside_z, key=lambda lb: inter.distance(Point(*lb["pt"])))
+                        by_t_polys.setdefault(int(owner["t_mm"]), []).append(inter)
+                elif labels:
+                    nearest_z = min(labels, key=lambda lb: zp.distance(Point(*lb["pt"])))
+                    by_t_polys.setdefault(int(nearest_z["t_mm"]), []).append(zp)
+
+            claimed = Polygon()
+            final_by_t: dict[int, Any] = {}
+            for t_val in sorted(by_t_polys.keys()):
+                u = unary_union(by_t_polys[t_val]).intersection(slab_union_geom)
+                final_by_t[t_val] = u
+                claimed = unary_union([claimed, u])
+            rem = slab_union_geom.difference(claimed)
+            for buf_pt in (4.0, 12.0, 30.0, 80.0, 200.0):
+                if rem.is_empty or m2(rem.area) < 0.2:
+                    break
+                for t_val in sorted(final_by_t.keys()):
+                    add = rem.intersection(final_by_t[t_val].buffer(buf_pt))
+                    if not add.is_empty:
+                        final_by_t[t_val] = unary_union([final_by_t[t_val], add])
+                        rem = rem.difference(add)
+
+            elev_all = collections.Counter(lb["elev"] for lb in labels if lb.get("elev"))
+            elev_def = elev_all.most_common(1)[0][0] if elev_all else None
+            zi = 0
+            for t_val, geom in sorted(final_by_t.items()):
+                for part in parts_of(geom):
+                    if not isinstance(part, Polygon) or part.is_empty or m2(part.area) < 2.0:
+                        continue
+                    part_s = part.simplify(1.0, preserve_topology=True)
+                    if not isinstance(part_s, Polygon) or part_s.is_empty:
+                        continue
+                    area_m2 = m2(part_s.area)
+                    det_z: dict[str, Any] = {
+                        "elevation": elev_def,
+                        "t_mm": t_val,
+                        "openings_n": 0,
+                        "area_gross_m2": round(m2(Polygon(part_s.exterior).area), 3),
+                        "area_net_m2": round(area_m2, 3),
+                        "zone_split": True,
+                        "source": "revit_clean_raster_tiles",
+                    }
+                    elements.append(
+                        El(f"rf{zi}", FOUNDATION, part_s, det_z, {"t_mm": t_val, "elev": elev_def})
+                    )
+                    zi += 1
+        else:
+            for si, sp in enumerate(valid_slabs):
+                area_m2 = m2(sp.area)
+                inside = [lb for lb in labels if sp.contains(Point(*lb["pt"]))]
+                if not inside and labels:
+                    nearest = min(labels, key=lambda lb: sp.distance(Point(*lb["pt"])))
+                    if sp.distance(Point(*nearest["pt"])) < 80.0:
+                        inside = [nearest]
+                tc = collections.Counter(lb["t_mm"] for lb in inside)
+                t_mm = tc.most_common(1)[0][0] if tc else None
+                elv = collections.Counter(lb["elev"] for lb in inside if lb["elev"])
+                elev = elv.most_common(1)[0][0] if elv else None
+                ring_poly = Polygon(sp.exterior)
+                hole_n = 0
+                for ir in sp.interiors:
+                    hp = Polygon(ir)
+                    if m2(hp.area) >= 0.35:
+                        holes.append(
+                            El(f"o{len(holes)}", SLAB_HOLE, hp, {"kind": "hole", "zone": f"rs{si}"})
+                        )
+                        hole_n += 1
+                det: dict[str, Any] = {
+                    "elevation": elev,
+                    "t_mm": t_mm,
+                    "openings_n": hole_n,
+                    "area_gross_m2": round(m2(ring_poly.area), 3),
+                    "area_net_m2": round(area_m2, 3),
+                    "labels_inside": {str(kk): vv for kk, vv in tc.items()},
+                    "source": "revit_clean_raster_tiles",
+                }
+                elements.append(El(f"rs{si}", cls_out, sp, det, {"t_mm": t_mm, "elev": elev}))
+
+    if kind in ("vertical", "combined"):
+        dark = gray < 165
+        close_k = 9 if k < 50 else 7
+        open_k = 3
+        v_mask = _morph_open(_morph_close(dark, close_k), open_k)
+        min_v_px = max(12, int(0.08 * 1e6 / (k * k) * scale_px * scale_px))
+        v_polys = _mask_to_polygons(
+            v_mask, wx0, wy0, scale_px, min_px=min_v_px, simplify_pt=0.6
+        )
+        slab_gate = (
+            slab_union_geom.buffer(4.0)
+            if (kind == "combined" and slab_union_geom is not None and total_slab_area_m2 >= 400.0)
+            else None
+        )
+        for vi, vp in enumerate(v_polys):
+            area_m2 = m2(vp.area)
+            if area_m2 < 0.08 or area_m2 > 180.0:
+                continue
+            if slab_gate is not None:
+                ov_slab = vp.intersection(slab_gate).area / max(1e-6, vp.area)
+                if ov_slab < 0.18:
+                    continue
+            bx0, by0, bx1, by1 = vp.bounds
+            ix0 = max(0, int((bx0 - wx0) * scale_px))
+            iy0 = max(0, int((by0 - wy0) * scale_px))
+            ix1 = min(dark.shape[1], math.ceil((bx1 - wx0) * scale_px))
+            iy1 = min(dark.shape[0], math.ceil((by1 - wy0) * scale_px))
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            if float(dark[iy0:iy1, ix0:ix1].mean()) < 0.08:
+                continue
+            cls, info = classify_shape(vp, k, p, with_thickness=True)
+            w_m = (bx1 - bx0) * k / 1000.0
+            h_m = (by1 - by0) * k / 1000.0
+            if cls == WALL and max(w_m, h_m) >= 5.0 and min(w_m, h_m) >= 2.0 and area_m2 >= 2.0:
+                cls = CORE
+            info["source"] = "revit_clean_raster_tiles"
+            elements.append(El(f"rv{vi}", cls, vp, info, {}))
+
+    return elements, holes, {"labels": labels, "px_per_pt": px_per_pt}

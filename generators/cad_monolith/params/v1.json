@@ -1,0 +1,1071 @@
+{
+ "axis_letters": {
+  "value": "АБВГДЕЖИ",
+  "unit": "символы",
+  "source": "observed",
+  "status": "assumption",
+  "note": "буквы осей снизу вверх; на других объектах алфавит осей может отличаться"
+ },
+ "axis_digit_max": {
+  "value": 20,
+  "unit": "номер",
+  "source": "observed",
+  "status": "assumption",
+  "note": "цифровая ось — число от 1 до этого значения"
+ },
+ "axis_digit_row_min": {
+  "value": 8,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "ряд меток осей — не меньше стольких разных цифр"
+ },
+ "axis_digit_row_slack": {
+  "value": 2,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "ряды цифр с числом цифр не меньше лучшего минус это значение считаются осевыми"
+ },
+ "axis_row_bin_pt": {
+  "value": 3,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "ширина корзины по высоте при группировке меток в ряд"
+ },
+ "axis_letter_cluster_gap_pt": {
+  "value": 4,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "метки букв в колонке: зазор по X не больше этого"
+ },
+ "axis_letter_col_min": {
+  "value": 7,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "колонка букв осей — не меньше стольких разных букв"
+ },
+ "plan_window_left_pt": {
+  "value": 60,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "окно плана: отступ влево от колонки букв"
+ },
+ "plan_window_right_letters_pt": {
+  "value": 40,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "окно плана: отступ вправо от колонки букв, если она правее цифр"
+ },
+ "plan_window_right_digits_pt": {
+  "value": 110,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "окно плана: отступ вправо от последней цифровой оси"
+ },
+ "plan_window_bottom_pt": {
+  "value": 18,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "окно плана: отступ вниз от нижнего ряда цифр"
+ },
+ "plan_letters_right_gap_pt": {
+  "value": 20,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "колонка букв считается правой, если правее последней цифровой оси больше чем на это"
+ },
+ "two_plans_gap_pt": {
+  "value": 600,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "два ряда цифр дальше друг от друга — два плана на листе, берётся нижний"
+ },
+ "two_plans_offset_pt": {
+  "value": 40,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "отступ от верхнего ряда цифр до начала нижнего плана"
+ },
+ "axis_snap_pen_max": {
+  "value": 0.6,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "штрихпунктирная линия оси — перо не толще"
+ },
+ "axis_snap_min_len_pt": {
+  "value": 15,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "линии оси короче не берутся"
+ },
+ "axis_snap_straight_tol_pt": {
+  "value": 0.05,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "допуск вертикали и горизонтали линии оси"
+ },
+ "axis_snap_round_div": {
+  "value": 4,
+  "unit": "делитель",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "положение линии оси округляется до 1/делитель pt"
+ },
+ "axis_snap_total_min_pt": {
+  "value": 400,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "суммарная длина линий на одной координате, чтобы считаться осью"
+ },
+ "axis_pick_tol_pt": {
+  "value": 3.0,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "линия оси ищется не дальше этого от центра метки"
+ },
+ "axis_pick_near_frac": {
+  "value": 0.6,
+  "unit": "доля",
+  "source": "observed",
+  "status": "assumption",
+  "note": "ближайшая к метке линия оси предпочитается, если её длина не меньше доли самой длинной"
+ },
+ "scale_accepted_sources": {
+  "value": [
+   "dimension_chains",
+   "axis_grid"
+  ],
+  "unit": "список",
+  "source": "standard",
+  "status": "confirmed",
+  "note": "источники масштаба движка (размерные цепочки, сетка осей), ADR-0045 и ADR-0057"
+ },
+ "scale_accepted_status": {
+  "value": "dimension_checks_passed",
+  "unit": "статус",
+  "source": "standard",
+  "status": "confirmed",
+  "note": "статус масштаба движка, при котором он принимается"
+ },
+ "printed_scale_regex": {
+  "value": "(?:М|M)\\s*1\\s*:\\s*(\\d{2,4})",
+  "unit": "regex",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "подпись «М 1:NN» листа — только поле проверки, не источник масштаба"
+ },
+ "printed_scale_tolerance": {
+  "value": 0.005,
+  "unit": "доля",
+  "source": "standard",
+  "status": "confirmed",
+  "note": "допуск совпадения знаменателя масштаба движка с подписью листа"
+ },
+ "title_regex": {
+  "value": "(?:Схема расположения|план)\\s+(вертикальных|горизонтальных|фундаментной плиты|конструкций кровли)",
+  "unit": "regex",
+  "source": "observed",
+  "status": "assumption",
+  "note": "название схемы конструкций; крупнейший по кеглю заголовок выбирает тип листа"
+ },
+ "title_kind": {
+  "value": {
+   "вертикальных": "vertical",
+   "горизонтальных": "horizontal",
+   "конструкций кровли": "horizontal",
+   "фундаментной плиты": "foundation"
+  },
+  "unit": "словарь",
+  "source": "observed",
+  "status": "assumption",
+  "note": "слово названия → тип листа"
+ },
+ "title_elev_regex": {
+  "value": "[+-]\\d+[.,]\\d{3}",
+  "unit": "regex",
+  "source": "observed",
+  "status": "assumption",
+  "note": "отметки в названии листа"
+ },
+ "rect_fill_min": {
+  "value": 0.85,
+  "unit": "доля",
+  "source": "algorithm",
+  "status": "assumption",
+  "note": "кусок — прямоугольник, если заполняет минимальный повёрнутый прямоугольник не меньше"
+ },
+ "column_ratio_max": {
+  "value": 4.0,
+  "unit": "отношение",
+  "source": "standard",
+  "status": "confirmed",
+  "note": "СП 63: отношение сторон не больше 4 — колонна"
+ },
+ "pillar_ratio_max": {
+  "value": 7.0,
+  "unit": "отношение",
+  "source": "standard",
+  "status": "confirmed",
+  "note": "СП 63: от 4 до 7 — пилон, больше — стена"
+ },
+ "thick_piece_mm": {
+  "value": 350,
+  "unit": "мм",
+  "source": "observed",
+  "status": "assumption",
+  "note": "режим легенды: прямоугольный кусок с короткой стороной больше — колонна (цвет бетона общий у стен и колонн)"
+ },
+ "noise_area_m2": {
+  "value": 0.03,
+  "unit": "м2",
+  "source": "assumed",
+  "status": "assumption",
+  "note": "компонента меньше — шум линий («other»)"
+ },
+ "thickness_nominals_mm": {
+  "value": [
+   100,
+   120,
+   150,
+   160,
+   180,
+   200,
+   250,
+   300,
+   350,
+   400,
+   450,
+   500,
+   600,
+   700,
+   800,
+   900,
+   1000
+  ],
+  "unit": "мм",
+  "source": "observed",
+  "status": "assumption",
+  "note": "номиналы толщины стен, к ближайшему приводится измеренная"
+ },
+ "thickness_raster_px_per_pt": {
+  "value": 1.5,
+  "unit": "px/pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "растр собственного многоугольника для гребня расстояний (не страницы)"
+ },
+ "thickness_raster_coarse_px_per_pt": {
+  "value": 0.75,
+  "unit": "px/pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "растр для очень больших многоугольников"
+ },
+ "thickness_raster_max_px": {
+  "value": 40000000,
+  "unit": "px",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "предел размера растра многоугольника"
+ },
+ "thickness_ridge_min_px": {
+  "value": 1.5,
+  "unit": "px",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "гребень — точки с расстоянием до границы больше этого"
+ },
+ "hatch_len_max_pt": {
+  "value": 15,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "штрих штриховки монолита короче"
+ },
+ "hatch_pen_max": {
+  "value": 1.0,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "перо штриховки тоньше (метки осей толще)"
+ },
+ "hatch_angle_tol_deg": {
+  "value": 1.0,
+  "unit": "град",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "допуск угла штриха относительно сигнатуры"
+ },
+ "hatch_end_snap_pt": {
+  "value": 0.5,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "конец штриха лежит на линии контура, если ближе этого"
+ },
+ "outline_pen_min_share": {
+  "value": 0.03,
+  "unit": "доля",
+  "source": "observed",
+  "status": "assumption",
+  "note": "перо контура берётся, если на нём стоит не меньше доли концов штрихов"
+ },
+ "hatch_snap_precision_pt": {
+  "value": 0.02,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "привязка концов линий при построении граней контура"
+ },
+ "hatch_face_min_strokes": {
+  "value": 5,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "грань учитывается в медиане покрытия, если в ней не меньше штрихов"
+ },
+ "hatch_cover_min_rel": {
+  "value": 0.5,
+  "unit": "доля",
+  "source": "observed",
+  "status": "assumption",
+  "note": "грань — монолит, если покрытие штрихами не меньше этой доли медианы"
+ },
+ "component_merge_tol_pt": {
+  "value": 0.03,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "слияние касающихся граней в компоненту"
+ },
+ "legend_header_prefix": {
+  "value": "Условные",
+  "unit": "текст",
+  "source": "observed",
+  "status": "assumption",
+  "note": "начало заголовка «Условные обозначения»"
+ },
+ "legend_left_tol_pt": {
+  "value": 5,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "строки легенды — правее левого края заголовка минус это"
+ },
+ "legend_rows_height_pt": {
+  "value": 220,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "строки легенды — не ниже заголовка больше чем на это"
+ },
+ "legend_row_bin_pt": {
+  "value": 4,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "ширина корзины при группировке слов в строки легенды"
+ },
+ "legend_row_dashes": {
+  "value": [
+   "-",
+   "–",
+   "—"
+  ],
+  "unit": "символы",
+  "source": "observed",
+  "status": "assumption",
+  "note": "строка легенды начинается с тире"
+ },
+ "legend_row_min_words": {
+  "value": 3,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "строка без тире — если слов больше этого"
+ },
+ "legend_swatch_min_w_pt": {
+  "value": 30,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "образец цвета легенды: ширина больше"
+ },
+ "legend_swatch_min_h_pt": {
+  "value": 8,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "образец цвета легенды: высота больше"
+ },
+ "legend_swatch_max_h_pt": {
+  "value": 40,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "образец цвета легенды: высота меньше"
+ },
+ "legend_swatch_height_pt": {
+  "value": 260,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "образцы — не ниже заголовка больше чем на это"
+ },
+ "legend_swatch_right_pt": {
+  "value": 30,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "образцы — левее заголовка плюс это"
+ },
+ "legend_piece_min_area_pt2": {
+  "value": 0.001,
+  "unit": "pt2",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "кусок заливки меньше отбрасывается"
+ },
+ "mark_regex": {
+  "value": "^(Пм|Км|Стм|Cтм)([\\w]*?)-([\\d.]+(?:-[\\d.]+){0,2})$",
+  "unit": "regex",
+  "source": "observed",
+  "status": "assumption",
+  "note": "марка: Пм (пилон), Км (колонна), Стм (стена); латинская C в «Cтм» встречается в листах"
+ },
+ "mark_prefix_normalize": {
+  "value": {
+   "Cтм": "Стм"
+  },
+  "unit": "словарь",
+  "source": "observed",
+  "status": "assumption",
+  "note": "префикс с латинской C приводится к кириллице"
+ },
+ "mark_prefix_class": {
+  "value": {
+   "Пм": "pillar",
+   "Км": "column",
+   "Стм": "wall"
+  },
+  "unit": "словарь",
+  "source": "observed",
+  "status": "assumption",
+  "note": "класс элемента по префиксу марки"
+ },
+ "mark_wall_prefix": {
+  "value": "Стм",
+  "unit": "текст",
+  "source": "observed",
+  "status": "assumption",
+  "note": "префикс стеновых марок"
+ },
+ "mark_tol_thickness_mm": {
+  "value": 30,
+  "unit": "мм",
+  "source": "observed",
+  "status": "assumption",
+  "note": "допуск совпадения толщины марки с элементом (минимум)"
+ },
+ "mark_tol_length_mm": {
+  "value": 60,
+  "unit": "мм",
+  "source": "observed",
+  "status": "assumption",
+  "note": "допуск совпадения длины марки с элементом (минимум)"
+ },
+ "mark_tol_rel": {
+  "value": 0.12,
+  "unit": "доля",
+  "source": "observed",
+  "status": "assumption",
+  "note": "относительный допуск совпадения размера марки с элементом"
+ },
+ "mark_max_dist_pt": {
+  "value": 400,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "подпись марки не дальше этого от контура элемента"
+ },
+ "mark_wall_min_length_mm": {
+  "value": 1400,
+  "unit": "мм",
+  "source": "observed",
+  "status": "assumption",
+  "note": "марка стены без ширины привязывается к элементам не короче"
+ },
+ "split_remainder_min_rel": {
+  "value": 0.1,
+  "unit": "доля",
+  "source": "algorithm",
+  "status": "assumption",
+  "note": "остаток стены после выделения колонны сохраняется, если не меньше доли порога шума"
+ },
+ "stub_min_ratio": {
+  "value": 2.5,
+  "unit": "отношение",
+  "source": "observed",
+  "status": "assumption",
+  "note": "простенок: отношение сторон не меньше"
+ },
+ "stub_max_length_mm": {
+  "value": 1000,
+  "unit": "мм",
+  "source": "observed",
+  "status": "assumption",
+  "note": "простенок: длина не больше"
+ },
+ "stub_reach_mm": {
+  "value": 1500,
+  "unit": "мм",
+  "source": "observed",
+  "status": "assumption",
+  "note": "простенок: ось продолжается стеной в пределах этого расстояния"
+ },
+ "stub_thickness_tol_mm": {
+  "value": 50,
+  "unit": "мм",
+  "source": "observed",
+  "status": "assumption",
+  "note": "простенок: толщина равна толщине стен с допуском"
+ },
+ "stub_ray_start_pt": {
+  "value": 0.5,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "луч продолжения оси простенка начинается за торцом на это расстояние"
+ },
+ "stub_ray_hit_pt": {
+  "value": 0.3,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "луч продолжения попал в стену, если ближе этого"
+ },
+ "core_side_min_m": {
+  "value": 5.0,
+  "unit": "м",
+  "source": "assumed",
+  "status": "assumption",
+  "note": "ядро лестницы или лифта: большая сторона габарита не меньше"
+ },
+ "core_side_max_m": {
+  "value": 12.0,
+  "unit": "м",
+  "source": "assumed",
+  "status": "assumption",
+  "note": "ядро лестницы или лифта: большая сторона габарита не больше"
+ },
+ "core_area_min_m2": {
+  "value": 2.0,
+  "unit": "м2",
+  "source": "assumed",
+  "status": "assumption",
+  "note": "ядро лестницы или лифта: площадь не меньше"
+ },
+ "slab_pens_primary": {
+  "value": [
+   0.51,
+   1.42
+  ],
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "перья контура плиты (основной стиль листов)"
+ },
+ "slab_pens_secondary": {
+  "value": [
+   1.32,
+   2.76
+  ],
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "перья контура плиты, если основного пера нет"
+ },
+ "slab_pen_probe_len_pt": {
+  "value": 1000,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "основной стиль, если длина линий его толстого пера больше этого"
+ },
+ "slab_snap_precision_pt": {
+  "value": 0.05,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "привязка концов линий контура плиты"
+ },
+ "gap_line_min_pt": {
+  "value": 50,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "разрыв контура мостится у цепочки не короче (штрихи пунктира короче)"
+ },
+ "gap_close_min_pt": {
+  "value": 20,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "разрыв контура мостится, если зазор не меньше"
+ },
+ "gap_close_max_pt": {
+  "value": 150,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "разрыв контура мостится, если зазор не больше"
+ },
+ "gap_align_tol_pt": {
+  "value": 0.3,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "концы разрыва лежат на одной вертикали или горизонтали с допуском"
+ },
+ "label_t_regex": {
+  "value": "t=(\\d+)",
+  "unit": "regex",
+  "source": "observed",
+  "status": "assumption",
+  "note": "подпись толщины плиты «t=NNN»"
+ },
+ "label_elev_regex_slab": {
+  "value": "[+-]\\d+\\.\\d{3}",
+  "unit": "regex",
+  "source": "observed",
+  "status": "assumption",
+  "note": "отметка над подписью толщины на листе плит"
+ },
+ "label_elev_regex_foundation": {
+  "value": "-\\d+\\.\\d{3}",
+  "unit": "regex",
+  "source": "observed",
+  "status": "assumption",
+  "note": "отметка над подписью толщины на листе фундамента"
+ },
+ "label_concrete_regex": {
+  "value": "B\\d{2}",
+  "unit": "regex",
+  "source": "observed",
+  "status": "assumption",
+  "note": "класс бетона под подписью толщины"
+ },
+ "label_elev_dx_pt": {
+  "value": 20,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "отметка над подписью: смещение по X не больше"
+ },
+ "label_elev_dy_pt": {
+  "value": 22,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "отметка над подписью: расстояние по Y не больше"
+ },
+ "label_conc_dx_pt": {
+  "value": 40,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "класс бетона: смещение по X не больше"
+ },
+ "label_conc_dy_pt": {
+  "value": 30,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "класс бетона: расстояние по Y не больше"
+ },
+ "label_frame_shift_pt": {
+  "value": 6,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "центр рамки подписи выше центра слова t= на это"
+ },
+ "flood_min_face_m2": {
+  "value": 20,
+  "unit": "м2",
+  "source": "observed",
+  "status": "assumption",
+  "note": "безметочные грани меньше к зоне плиты не присоединяются"
+ },
+ "flood_min_shared_pt": {
+  "value": 100,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "безметочная грань присоединяется при общей границе не короче"
+ },
+ "zone_merge_tol_pt": {
+  "value": 0.05,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "слияние граней зоны плиты"
+ },
+ "opening_min_m2": {
+  "value": 0.1,
+  "unit": "м2",
+  "source": "observed",
+  "status": "assumption",
+  "note": "вырез контура плиты учитывается, если не меньше"
+ },
+ "sign_gray_range": {
+  "value": [
+   0.25,
+   0.8
+  ],
+  "unit": "яркость",
+  "source": "observed",
+  "status": "assumption",
+  "note": "серая заливка знака отверстия"
+ },
+ "sign_gray_tol": {
+  "value": 0.02,
+  "unit": "доля",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "допуск равенства каналов серого"
+ },
+ "sign_red_min": {
+  "value": 0.9,
+  "unit": "доля",
+  "source": "observed",
+  "status": "assumption",
+  "note": "красный знак отверстия: красный канал не меньше"
+ },
+ "sign_red_max": {
+  "value": 0.1,
+  "unit": "доля",
+  "source": "observed",
+  "status": "assumption",
+  "note": "красный знак отверстия: прочие каналы не больше"
+ },
+ "sign_gray_items_min": {
+  "value": 3,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "серый знак отверстия: сегментов не меньше"
+ },
+ "sign_red_items_min": {
+  "value": 1,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "красный знак отверстия: сегментов не меньше"
+ },
+ "sign_items_max": {
+  "value": 6,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "знак отверстия: сегментов не больше"
+ },
+ "sign_inside_tol_pt": {
+  "value": 0.3,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "знак внутри контура отверстия с допуском"
+ },
+ "hole_text_prefix": {
+  "value": "отв",
+  "unit": "текст",
+  "source": "observed",
+  "status": "assumption",
+  "note": "слово-признак отверстия на листе"
+ },
+ "hole_text_reach_pt": {
+  "value": 5,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "слово «отв» относится к отверстию, если внутри контура с запасом"
+ },
+ "hole_zone_overlap_min": {
+  "value": 0.8,
+  "unit": "доля",
+  "source": "observed",
+  "status": "assumption",
+  "note": "отверстие совпадает с другой зоной листа при перекрытии не меньше"
+ },
+ "dash_pen_max": {
+  "value": 0.6,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "пунктир рамки утолщения — перо не толще"
+ },
+ "dash_len_min_pt": {
+  "value": 3,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "штрих пунктира длиннее"
+ },
+ "dash_len_max_pt": {
+  "value": 12,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "штрих пунктира не длиннее"
+ },
+ "dash_min_count": {
+  "value": 150,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "пунктир признаётся, если самых частых штрихов не меньше"
+ },
+ "dash_len_tol_pt": {
+  "value": 0.15,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "допуск длины штриха относительно самого частого"
+ },
+ "dash_gap_ratio": {
+  "value": 0.77,
+  "unit": "доля длины штриха",
+  "source": "observed",
+  "status": "assumption",
+  "note": "штрихи одной линии склеиваются при зазоре не больше"
+ },
+ "dash_ext_ratio": {
+  "value": 1.9,
+  "unit": "доля длины штриха",
+  "source": "observed",
+  "status": "assumption",
+  "note": "склеенная прямая продлевается, чтобы стороны рамки пересеклись"
+ },
+ "dash_run_min": {
+  "value": 3,
+  "unit": "шт",
+  "source": "observed",
+  "status": "assumption",
+  "note": "прямая из пунктира — не меньше штрихов"
+ },
+ "dash_snap_precision_pt": {
+  "value": 0.3,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "привязка прямых пунктира"
+ },
+ "local_area_m2": {
+  "value": [
+   3.0,
+   80.0
+  ],
+  "unit": "м2",
+  "source": "observed",
+  "status": "assumption",
+  "note": "рамка утолщения: площадь в этих пределах"
+ },
+ "local_rect_fill_min": {
+  "value": 0.9,
+  "unit": "доля",
+  "source": "observed",
+  "status": "assumption",
+  "note": "рамка утолщения — прямоугольник с заполнением не меньше"
+ },
+ "local_label_max_pt": {
+  "value": 60,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "подпись t= относится к рамке не дальше этого"
+ },
+ "beam_label_regex": {
+  "value": "(\\d+)[xх](\\d+)\\(h\\)",
+  "unit": "regex",
+  "source": "observed",
+  "status": "assumption",
+  "note": "подпись сечения балки «bxh(h)»"
+ },
+ "beam_series_prefix": {
+  "value": "Бм",
+  "unit": "текст",
+  "source": "observed",
+  "status": "assumption",
+  "note": "серия балок над подписью сечения"
+ },
+ "beam_series_dx_pt": {
+  "value": 40,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "серия над подписью: смещение по X не больше"
+ },
+ "beam_series_dy_pt": {
+  "value": 22,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "серия над подписью: расстояние по Y не больше"
+ },
+ "beam_cover_min": {
+  "value": 0.8,
+  "unit": "доля",
+  "source": "observed",
+  "status": "assumption",
+  "note": "ребро — балка, если внешняя линия на ширине балки закрывает не меньше доли длины"
+ },
+ "beam_edge_min_pt": {
+  "value": 20,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "рёбра короче — зубцы контура, не балки"
+ },
+ "beam_label_near_pt": {
+  "value": 120,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "подписи дальше от ребра в разбиение по высоте не входят"
+ },
+ "beam_line_tol_pt": {
+  "value": 0.35,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "допуск совпадения линии со сдвинутым ребром"
+ },
+ "beam_corner_sin_min": {
+  "value": 0.5,
+  "unit": "синус",
+  "source": "algorithm",
+  "status": "assumption",
+  "note": "угол контура выпуклый, если синус поворота не меньше"
+ },
+ "beam_corner_node_tol_pt": {
+  "value": 0.6,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "ребро подходит к вершине, если конец ближе этого"
+ },
+ "beam_parallel_cos_min": {
+  "value": 0.99,
+  "unit": "косинус",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "ребро лежит на стороне угла при косинусе не меньше"
+ },
+ "foundation_gray_range": {
+  "value": [
+   0.5,
+   0.9
+  ],
+  "unit": "яркость",
+  "source": "observed",
+  "status": "assumption",
+  "note": "серая заливка зоны фундаментной плиты"
+ },
+ "foundation_gray_tol": {
+  "value": 0.01,
+  "unit": "доля",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "допуск равенства каналов серого"
+ },
+ "foundation_fill_min_m2": {
+  "value": 1.5,
+  "unit": "м2",
+  "source": "observed",
+  "status": "assumption",
+  "note": "заливка и зона меньше не берутся"
+ },
+ "foundation_win_slack_pt": {
+  "value": 5,
+  "unit": "pt",
+  "source": "observed",
+  "status": "assumption",
+  "note": "запас окна плана для заливок"
+ },
+ "white_fill_min": {
+  "value": 0.99,
+  "unit": "доля",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "белая заливка: каждый канал не меньше"
+ },
+ "thickness_refine_steps": {
+  "value": 5,
+  "unit": "шт",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "гребень уточняется по сетке смещений n×n в пределах пикселя растра"
+ },
+ "thickness_ridge_sample_max": {
+  "value": 1500,
+  "unit": "шт",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "не больше стольких точек гребня участвует в медиане толщины (равномерная выборка)"
+ },
+ "mark_post_prefixes": {
+  "value": [
+   "Пм",
+   "Км"
+  ],
+  "unit": "список",
+  "source": "observed",
+  "status": "assumption",
+  "note": "префиксы марок пилонов и колонн (толщина-ширина-высота), остальные — стеновые"
+ },
+ "flood_neighbour_buffer_pt": {
+  "value": 0.2,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "поиск соседних граней зоны плиты: запас вокруг грани"
+ },
+ "flood_shared_buffer_pt": {
+  "value": 0.1,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "длина общей границы граней измеряется с таким запасом"
+ },
+ "dash_straight_tol_pt": {
+  "value": 0.05,
+  "unit": "pt",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "штрих пунктира горизонтален или вертикален с допуском"
+ },
+ "split_remainder_face_share": {
+  "value": 0.5,
+  "unit": "доля",
+  "source": "algorithm",
+  "status": "confirmed",
+  "note": "грань контура принадлежит остатку стены, если не менее этой доли её площади лежит в остатке"
+ }
+}
