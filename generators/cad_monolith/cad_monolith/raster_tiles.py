@@ -531,7 +531,6 @@ def extract_raster_tiles(
                 elements.append(El(f"rs{si}", cls_out, sp, det, {"t_mm": t_mm, "elev": elev}))
 
     if kind in ("vertical", "combined"):
-        dark = gray < 140
         v_mask = _extract_vertical_mask_closed_hatch(gray, k, scale_px)
         min_v_px = max(12, int(0.08 * 1e6 / (k * k) * scale_px * scale_px))
         v_polys = _mask_to_polygons(
@@ -544,21 +543,13 @@ def extract_raster_tiles(
         )
         for vi, vp in enumerate(v_polys):
             area_m2 = m2(vp.area)
-            if area_m2 < 0.08 or area_m2 > 180.0:
+            if area_m2 < 0.08 or area_m2 > 350.0:
                 continue
             if slab_gate is not None:
                 ov_slab = vp.intersection(slab_gate).area / max(1e-6, vp.area)
                 if ov_slab < 0.18:
                     continue
             bx0, by0, bx1, by1 = vp.bounds
-            ix0 = max(0, int((bx0 - wx0) * scale_px))
-            iy0 = max(0, int((by0 - wy0) * scale_px))
-            ix1 = min(dark.shape[1], math.ceil((bx1 - wx0) * scale_px))
-            iy1 = min(dark.shape[0], math.ceil((by1 - wy0) * scale_px))
-            if ix1 <= ix0 or iy1 <= iy0:
-                continue
-            if float(dark[iy0:iy1, ix0:ix1].mean()) < 0.08:
-                continue
             cls, info = classify_shape(vp, k, p, with_thickness=True)
             w_m = (bx1 - bx0) * k / 1000.0
             h_m = (by1 - by0) * k / 1000.0
