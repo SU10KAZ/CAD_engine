@@ -223,6 +223,18 @@ def _label_components_area(mask: np.ndarray) -> tuple[np.ndarray, list[int]]:
     return labels, areas
 
 
+def _detect_45deg_hatch_pixels(dark: np.ndarray) -> np.ndarray:
+    """Возвращает пиксели тонких диагональных штрихов ±45° (длина 3 px, без линий 0°/90°)."""
+    h, w = dark.shape
+    pad = np.pad(dark, 1, mode="constant", constant_values=False)
+    c = pad[1 : h + 1, 1 : w + 1]
+    d_slash = c & pad[0:h, 2 : w + 2] & pad[2 : h + 2, 0:w]
+    d_bslash = c & pad[0:h, 0:w] & pad[2 : h + 2, 2 : w + 2]
+    h_line = c & pad[1 : h + 1, 0:w] & pad[1 : h + 1, 2 : w + 2]
+    v_line = c & pad[0:h, 1 : w + 1] & pad[2 : h + 2, 1 : w + 1]
+    return (d_slash | d_bslash) & (~(h_line | v_line))
+
+
 def _extract_vertical_mask_closed_hatch(
     gray: np.ndarray,
     k: float,
@@ -232,10 +244,12 @@ def _extract_vertical_mask_closed_hatch(
     wy0: float,
     hints: SheetHints | None = None,
 ) -> np.ndarray:
-    """Извлекает вертикали через замкнутые ячейки штриховки 45° внутри чёрного контура."""
+    """Извлекает вертикали через замкнутые ячейки штриховки ±45° внутри чёрного контура."""
     gap_px = hints.close_gap_px if (hints is not None and hints.close_gap_px) else 3
     max_cell_m2 = hints.max_cell_m2 if (hints is not None and hints.max_cell_m2) else 2.2
-    barrier = _morph_close(gray < 140, gap_px)
+    dark = gray < 140
+    diag45_near = _morph_dilate(_detect_45deg_hatch_pixels(gray < 200), 5)
+    barrier = _morph_close(dark, gap_px)
     # Локальное усиление замыкания контура в проблемных рамках от ИИ-правщика (дырки в стенах/ядрах)
     if hints is not None and hints.missing_wall_bboxes_pt:
         h_img, w_img = gray.shape
@@ -252,9 +266,13 @@ def _extract_vertical_mask_closed_hatch(
     enclosed = (~barrier) & (~ext)
     max_cell_px = int(max_cell_m2 * 1e6 / (k * k) * scale_px * scale_px)
     lbl, areas = _label_components_area(enclosed)
-    keep_lut = np.zeros(len(areas), dtype=bool)
-    for idx in range(1, len(areas)):
-        if areas[idx] <= max_cell_px:
+    n_labels = len(areas)
+    diag_hits = np.bincount(lbl[diag45_near], minlength=n_labels)
+    keep_lut = np.zeros(n_labels, dtype=bool)
+    for idx in range(1, n_labels):
+        if areas[idx] > max_cell_px:
+            continue
+        if diag_hits[idx] >= 4 or (areas[idx] > 0 and diag_hits[idx] / areas[idx] >= 0.12):
             keep_lut[idx] = True
     hatch_cells = keep_lut[lbl]
     border_of_cells = _morph_dilate(hatch_cells, 5) & barrier
