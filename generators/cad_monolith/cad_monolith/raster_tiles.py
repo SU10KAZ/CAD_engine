@@ -25,6 +25,7 @@ from shapely.ops import unary_union, voronoi_diagram
 from cad_monolith.classify import classify_shape
 from cad_monolith.elements import CORE, FOUNDATION, SLAB, SLAB_HOLE, WALL, El
 from cad_monolith.geom import parts_of
+from cad_monolith.hints import SheetHints
 from cad_monolith.params import Params
 
 _MULTILINE_SLAB_T_RE = re.compile(
@@ -223,13 +224,33 @@ def _label_components_area(mask: np.ndarray) -> tuple[np.ndarray, list[int]]:
 
 
 def _extract_vertical_mask_closed_hatch(
-    gray: np.ndarray, k: float, scale_px: float
+    gray: np.ndarray,
+    k: float,
+    scale_px: float,
+    *,
+    wx0: float,
+    wy0: float,
+    hints: SheetHints | None = None,
 ) -> np.ndarray:
     """Извлекает вертикали через замкнутые ячейки штриховки 45° внутри чёрного контура."""
-    barrier = _morph_close(gray < 140, 3)
+    gap_px = hints.close_gap_px if (hints is not None and hints.close_gap_px) else 3
+    max_cell_m2 = hints.max_cell_m2 if (hints is not None and hints.max_cell_m2) else 2.2
+    barrier = _morph_close(gray < 140, gap_px)
+    # Локальное усиление замыкания контура в проблемных рамках от ИИ-правщика (дырки в стенах/ядрах)
+    if hints is not None and hints.missing_wall_bboxes_pt:
+        h_img, w_img = gray.shape
+        for bx0, by0, bx1, by1 in hints.missing_wall_bboxes_pt:
+            ix0 = max(0, int((bx0 - wx0) * scale_px))
+            iy0 = max(0, int((by0 - wy0) * scale_px))
+            ix1 = min(w_img, math.ceil((bx1 - wx0) * scale_px))
+            iy1 = min(h_img, math.ceil((by1 - wy0) * scale_px))
+            if ix1 - ix0 < 4 or iy1 - iy0 < 4:
+                continue
+            roi = _morph_close(gray[iy0:iy1, ix0:ix1] < 175, 9)
+            barrier[iy0:iy1, ix0:ix1] |= roi
     ext = _flood_fill_exterior(barrier)
     enclosed = (~barrier) & (~ext)
-    max_cell_px = int(2.2 * 1e6 / (k * k) * scale_px * scale_px)
+    max_cell_px = int(max_cell_m2 * 1e6 / (k * k) * scale_px * scale_px)
     lbl, areas = _label_components_area(enclosed)
     keep_lut = np.zeros(len(areas), dtype=bool)
     for idx in range(1, len(areas)):
@@ -391,6 +412,7 @@ def extract_raster_tiles(
     *,
     rot90: bool,
     px_per_pt: float = 2.0,
+    hints: SheetHints | None = None,
 ) -> tuple[list[El], list[El], dict[str, Any]]:
     """Извлекает элементы монолита из чистых растровых тайлов Revit на странице PDF."""
     arr, wx0, wy0, scale_px = _assemble_clean_raster(doc, page, win, px_per_pt=px_per_pt)
@@ -531,7 +553,9 @@ def extract_raster_tiles(
                 elements.append(El(f"rs{si}", cls_out, sp, det, {"t_mm": t_mm, "elev": elev}))
 
     if kind in ("vertical", "combined"):
-        v_mask = _extract_vertical_mask_closed_hatch(gray, k, scale_px)
+        v_mask = _extract_vertical_mask_closed_hatch(
+            gray, k, scale_px, wx0=wx0, wy0=wy0, hints=hints
+        )
         min_v_px = max(12, int(0.08 * 1e6 / (k * k) * scale_px * scale_px))
         v_polys = _mask_to_polygons(
             v_mask, wx0, wy0, scale_px, min_px=min_v_px, simplify_pt=0.4

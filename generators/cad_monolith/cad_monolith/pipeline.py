@@ -17,6 +17,7 @@ from typing import Any, Final
 
 import pymupdf
 from shapely.errors import ShapelyError
+from shapely.geometry import box as shapely_box
 
 from cad_monolith.axes import Axes, Frame, PlanNotFoundError, locate_plan, make_frame, snap_axes
 from cad_monolith.context import Ctx
@@ -24,6 +25,7 @@ from cad_monolith.coord_base import CoordinateBase, load_coord_base
 from cad_monolith.elements import SLAB_HOLE, El
 from cad_monolith.errors import MonolithError
 from cad_monolith.foundation import run_foundation
+from cad_monolith.hints import SheetHints, load_hints, render_sheet_overlay
 from cad_monolith.params import Params, load_params
 from cad_monolith.profile import apply_profile
 from cad_monolith.raster_tiles import extract_raster_tiles, has_revit_raster_tiles
@@ -199,6 +201,7 @@ def process_page(
     *,
     coord_base: CoordinateBase | None = None,
     coord_volume: str | None = None,
+    hints: SheetHints | None = None,
 ) -> dict[str, Any]:
     """Разбор одной страницы (`number` с единицы)."""
     page = doc[number - 1]
@@ -310,7 +313,7 @@ def process_page(
     holes: list[El] = []
     if k is not None and has_revit_raster_tiles(page, win):
         elements, holes, r_diag = extract_raster_tiles(
-            doc, page, kind, win, k, p, rot90=(ax.rotation_deg == 90)
+            doc, page, kind, win, k, p, rot90=(ax.rotation_deg == 90), hints=hints
         )
         rec["sheet"]["mode"] = "revit_raster_tiles"
         ctx.log.update(r_diag)
@@ -355,6 +358,15 @@ def process_page(
     else:
         elements = run_foundation(ctx)
 
+    if hints is not None and hints.exclude_bboxes_pt:
+        excl = [shapely_box(*b) for b in hints.exclude_bboxes_pt]
+        def _kept(el: El) -> bool:
+            if el.geom.is_empty or el.geom.area <= 0:
+                return True
+            return not any(
+                el.geom.intersection(eb).area / el.geom.area > 0.5 for eb in excl
+            )
+        elements = [el for el in elements if _kept(el)]
     to_mm = frame.to_mm if frame is not None and k is not None else None
     axes_out = _pt_axes(ax_x, ax_y, frame, k, ax)
     if cb_bind is not None:
@@ -386,11 +398,18 @@ def _safe_page(
     *,
     coord_base: CoordinateBase | None = None,
     coord_volume: str | None = None,
+    hints: SheetHints | None = None,
 ) -> dict[str, Any]:
     """Ошибка разбора листа — статус страницы `error`, остальные страницы разбираются."""
     try:
         return process_page(
-            doc, number, scale_path, p, coord_base=coord_base, coord_volume=coord_volume
+            doc,
+            number,
+            scale_path,
+            p,
+            coord_base=coord_base,
+            coord_volume=coord_volume,
+            hints=hints,
         )
     except (ArithmeticError, LookupError, RuntimeError, TypeError, ValueError, ShapelyError) as exc:
         return {
@@ -413,6 +432,8 @@ def extract_pages(
     params_path: Path | None,
     profile_path: Path | None = None,
     coord_base_path: Path | None = None,
+    hints_path: Path | None = None,
+    render_overlay_dir: Path | None = None,
 ) -> dict[str, Any]:
     base_params = load_params(params_path)
     p, profile_meta = apply_profile(base_params, profile_path)
@@ -439,10 +460,22 @@ def extract_pages(
             raise MonolithError(
                 "bad_scale_page", f"масштаб передан для страниц вне разбора: {stray}"
             )
+        hints = load_hints(hints_path)
         out_pages = [
-            _safe_page(doc, n, scale_files.get(n), p, coord_base=cb, coord_volume=coord_vol)
+            _safe_page(
+                doc,
+                n,
+                scale_files.get(n),
+                p,
+                coord_base=cb,
+                coord_volume=coord_vol,
+                hints=hints,
+            )
             for n in wanted
         ]
+        if render_overlay_dir is not None:
+            for rec in out_pages:
+                render_sheet_overlay(doc, rec, render_overlay_dir)
     finally:
         doc.close()
     result: dict[str, Any] = {

@@ -69,6 +69,18 @@ def _parser() -> argparse.ArgumentParser:
         help="профиль стиля тома КР (volume_profile.v1 JSON) поверх базовых params",
     )
     p.add_argument(
+        "--hints",
+        type=Path,
+        default=None,
+        help="подсказки полистовой ИИ-петли (sheet_hints.v1 JSON)",
+    )
+    p.add_argument(
+        "--render-overlay",
+        type=Path,
+        default=None,
+        help="каталог для сохранения pXXXX_clean.png и pXXXX_overlay.png",
+    )
+    p.add_argument(
         "--coord-base",
         type=Path,
         default=None,
@@ -163,7 +175,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     out: Path = ns.out / OUT_NAME if ns.out.is_dir() else ns.out
     try:
         data = extract_pages(
-            ns.pdf, ns.pages, _scale_files(ns.scale), ns.params, ns.profile, ns.coord_base
+            ns.pdf,
+            ns.pages,
+            _scale_files(ns.scale),
+            ns.params,
+            ns.profile,
+            ns.coord_base,
+            hints_path=ns.hints,
+            render_overlay_dir=ns.render_overlay,
         )
         write_pages(out, data)
         if ns.emit_windows is not None:
