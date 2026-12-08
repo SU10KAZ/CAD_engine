@@ -68,7 +68,7 @@ def load_hints(path: Path | None) -> SheetHints:
             close_gap += 1
     max_cell = data.get("max_cell_m2")
     if max_cell is not None:
-        max_cell = max(0.3, min(12.0, float(max_cell)))
+        max_cell = max(0.3, min(30.0, float(max_cell)))
     return SheetHints(
         exclude_bboxes_pt=_parse_bboxes(data.get("exclude_bboxes_pt"), "exclude_bboxes_pt"),
         missing_wall_bboxes_pt=_parse_bboxes(
@@ -142,12 +142,21 @@ def render_sheet_overlay(
             if not poly:
                 continue
             ext = xform(poly[0])
-            if len(ext) >= 3:
+            if len(ext) < 3:
+                continue
+            if len(poly) == 1:
                 dr.polygon(ext, fill=colors[cls], outline=outline[cls])
+                continue
+            # Полигон с вырезами: дыры прозрачны, не закрашивают нижние слои (`slab_hole`).
+            layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
+            ldr = ImageDraw.Draw(layer, "RGBA")
+            ldr.polygon(ext, fill=colors[cls], outline=outline[cls])
             for hole in poly[1:]:
                 hr = xform(hole)
                 if len(hr) >= 3:
-                    dr.polygon(hr, fill=(255, 255, 255, 170), outline=(234, 88, 12, 255))
+                    ldr.polygon(hr, fill=(0, 0, 0, 0), outline=outline[cls])
+            ov = Image.alpha_composite(ov, layer)
+            dr = ImageDraw.Draw(ov, "RGBA")
 
     overlay_path = out_dir / f"p{pno:04d}_overlay.png"
     Image.alpha_composite(base.convert("RGBA"), ov).convert("RGB").save(overlay_path)

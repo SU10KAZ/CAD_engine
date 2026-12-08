@@ -246,7 +246,7 @@ def _extract_vertical_mask_closed_hatch(
 ) -> np.ndarray:
     """Извлекает вертикали через замкнутые ячейки штриховки ±45° внутри чёрного контура."""
     gap_px = hints.close_gap_px if (hints is not None and hints.close_gap_px) else 3
-    max_cell_m2 = hints.max_cell_m2 if (hints is not None and hints.max_cell_m2) else 2.2
+    max_cell_m2 = hints.max_cell_m2 if (hints is not None and hints.max_cell_m2) else 15.0
     dark = gray < 140
     diag45_near = _morph_dilate(_detect_45deg_hatch_pixels(gray < 200), 5)
     barrier = _morph_close(dark, gap_px)
@@ -270,9 +270,9 @@ def _extract_vertical_mask_closed_hatch(
     diag_hits = np.bincount(lbl[diag45_near], minlength=n_labels)
     keep_lut = np.zeros(n_labels, dtype=bool)
     for idx in range(1, n_labels):
-        if areas[idx] > max_cell_px:
+        if areas[idx] == 0 or areas[idx] > max_cell_px:
             continue
-        if diag_hits[idx] >= 4 or (areas[idx] > 0 and diag_hits[idx] / areas[idx] >= 0.12):
+        if diag_hits[idx] >= 4 and (diag_hits[idx] / areas[idx]) >= 0.12:
             keep_lut[idx] = True
     hatch_cells = keep_lut[lbl]
     border_of_cells = _morph_dilate(hatch_cells, 5) & barrier
