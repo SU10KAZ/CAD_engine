@@ -246,9 +246,9 @@ def _extract_vertical_mask_closed_hatch(
 ) -> np.ndarray:
     """Извлекает вертикали через замкнутые ячейки штриховки ±45° внутри чёрного контура."""
     gap_px = hints.close_gap_px if (hints is not None and hints.close_gap_px) else 3
-    max_cell_m2 = hints.max_cell_m2 if (hints is not None and hints.max_cell_m2) else 15.0
+    max_cell_m2 = hints.max_cell_m2 if (hints is not None and hints.max_cell_m2) else 2.2
     dark = gray < 140
-    diag45_near = _morph_dilate(_detect_45deg_hatch_pixels(gray < 200), 5)
+    diag45_near = _morph_dilate(_detect_45deg_hatch_pixels(gray < 200), 3)
     barrier = _morph_close(dark, gap_px)
     # Локальное усиление замыкания контура в проблемных рамках от ИИ-правщика (дырки в стенах/ядрах)
     if hints is not None and hints.missing_wall_bboxes_pt:
@@ -270,9 +270,10 @@ def _extract_vertical_mask_closed_hatch(
     diag_hits = np.bincount(lbl[diag45_near], minlength=n_labels)
     keep_lut = np.zeros(n_labels, dtype=bool)
     for idx in range(1, n_labels):
-        if areas[idx] == 0 or areas[idx] > max_cell_px:
+        if areas[idx] > max_cell_px or areas[idx] <= 0:
             continue
-        if diag_hits[idx] >= 4 and (diag_hits[idx] / areas[idx]) >= 0.12:
+        ratio = diag_hits[idx] / areas[idx]
+        if (diag_hits[idx] >= 4 and ratio >= 0.06) or ratio >= 0.12:
             keep_lut[idx] = True
     hatch_cells = keep_lut[lbl]
     border_of_cells = _morph_dilate(hatch_cells, 5) & barrier
@@ -583,21 +584,32 @@ def extract_raster_tiles(
             if (kind == "combined" and slab_union_geom is not None and total_slab_area_m2 >= 400.0)
             else None
         )
-        for vi, vp in enumerate(v_polys):
-            area_m2 = m2(vp.area)
-            if area_m2 < 0.08 or area_m2 > 350.0:
-                continue
-            if slab_gate is not None:
-                ov_slab = vp.intersection(slab_gate).area / max(1e-6, vp.area)
-                if ov_slab < 0.18:
+        holes_union = (
+            unary_union([h.geom for h in holes if not h.geom.is_empty])
+            if (kind == "combined" and holes)
+            else None
+        )
+        v_idx = 0
+        for raw_vp in v_polys:
+            geom_v = raw_vp.difference(holes_union) if holes_union is not None else raw_vp
+            for vp in parts_of(geom_v):
+                if not isinstance(vp, Polygon) or vp.is_empty:
                     continue
-            bx0, by0, bx1, by1 = vp.bounds
-            cls, info = classify_shape(vp, k, p, with_thickness=True)
-            w_m = (bx1 - bx0) * k / 1000.0
-            h_m = (by1 - by0) * k / 1000.0
-            if cls == WALL and max(w_m, h_m) >= 5.0 and min(w_m, h_m) >= 2.0 and area_m2 >= 2.0:
-                cls = CORE
-            info["source"] = "revit_clean_raster_tiles"
-            elements.append(El(f"rv{vi}", cls, vp, info, {}))
+                area_m2 = m2(vp.area)
+                if area_m2 < 0.08 or area_m2 > 350.0:
+                    continue
+                if slab_gate is not None:
+                    ov_slab = vp.intersection(slab_gate).area / max(1e-6, vp.area)
+                    if ov_slab < 0.18:
+                        continue
+                bx0, by0, bx1, by1 = vp.bounds
+                cls, info = classify_shape(vp, k, p, with_thickness=True)
+                w_m = (bx1 - bx0) * k / 1000.0
+                h_m = (by1 - by0) * k / 1000.0
+                if cls == WALL and max(w_m, h_m) >= 5.0 and min(w_m, h_m) >= 2.0 and area_m2 >= 2.0:
+                    cls = CORE
+                info["source"] = "revit_clean_raster_tiles"
+                elements.append(El(f"rv{v_idx}", cls, vp, info, {}))
+                v_idx += 1
 
     return elements, holes, {"labels": labels, "px_per_pt": px_per_pt}
