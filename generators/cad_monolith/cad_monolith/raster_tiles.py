@@ -55,6 +55,35 @@ def has_revit_raster_tiles(
     return tile_count >= 2 and (covered_area / win_area) >= 0.25
 
 
+def _native_tile_px_per_pt(
+    page: pymupdf.Page,
+    win: tuple[float, float, float, float],
+    default: float = 2.0,
+    max_px_per_pt: float = 4.5,
+) -> float:
+    """Вычисляет нативное разрешение (px/pt) крупных растровых тайлов Revit в окне `win`."""
+    wx0, wy0, wx1, wy1 = win
+    rates: list[float] = []
+    for info in page.get_image_info(xrefs=True):
+        bx0, by0, bx1, by1 = info["bbox"]
+        w_pt = bx1 - bx0
+        h_pt = by1 - by0
+        if w_pt < 60.0 or h_pt < 60.0:
+            continue
+        if bx1 < wx0 or bx0 > wx1 or by1 < wy0 or by0 > wy1:
+            continue
+        a, _b, _c, d, _e, _f = info["transform"]
+        pw, ph = float(info["width"]), float(info["height"])
+        if abs(a) < 1e-3 and abs(d) < 1e-3:
+            rates.extend([ph / w_pt, pw / h_pt])
+        else:
+            rates.extend([pw / w_pt, ph / h_pt])
+    if not rates:
+        return default
+    med = float(np.median(rates))
+    return max(default, min(max_px_per_pt, med))
+
+
 def _assemble_clean_raster(
     doc: pymupdf.Document,
     page: pymupdf.Page,
@@ -96,7 +125,12 @@ def _assemble_clean_raster(
 
         tw = max(1, round((bx1 - bx0) * px_per_pt))
         th = max(1, round((by1 - by0) * px_per_pt))
-        im_r = im.resize((tw, th), Image.Resampling.NEAREST)
+        if im.size == (tw, th):
+            im_r = im
+        elif im.width > tw * 1.2 or im.height > th * 1.2:
+            im_r = im.resize((tw, th), Image.Resampling.BILINEAR)
+        else:
+            im_r = im.resize((tw, th), Image.Resampling.NEAREST)
         ox = round((bx0 - wx0) * px_per_pt)
         oy = round((by0 - wy0) * px_per_pt)
         canvas.paste(im_r, (ox, oy))
@@ -279,6 +313,85 @@ def _extract_vertical_mask_closed_hatch(
     border_of_cells = _morph_dilate(hatch_cells, 5) & barrier
     solid_vert = hatch_cells | border_of_cells
     return _morph_open(_morph_close(solid_vert, 3), 3)
+
+
+def _extract_vertical_mask_thick_contour(
+    gray: np.ndarray,
+    k: float,
+    scale_px: float,
+    *,
+    wx0: float,
+    wy0: float,
+    hints: SheetHints | None = None,
+) -> tuple[np.ndarray, int]:
+    """Извлекает вертикали по толстым контурам (>= 2 px) и строгой 45° штриховке (1 px).
+
+    Работает на нативном разрешении тайлов: осевые/пунктирные/лестничные линии шириной 1 px
+    не попадают в барьер и не режут стены и ядра жёсткости на обрывки.
+    """
+    h, w = gray.shape
+    if h < 4 or w < 4:
+        return np.zeros_like(gray, dtype=bool), 0
+
+    black = gray < 140
+    er2 = black[:-1, :-1] & black[:-1, 1:] & black[1:, :-1] & black[1:, 1:]
+    thick = np.zeros_like(black)
+    thick[:-1, :-1] |= er2
+    thick[:-1, 1:] |= er2
+    thick[1:, :-1] |= er2
+    thick[1:, 1:] |= er2
+    thin_hatch = (gray < 200) & (~thick)
+
+    if int(thick.sum()) < max(50, int(0.15 * int(black.sum()))):
+        return np.zeros_like(gray, dtype=bool), 0
+
+    gap_px = hints.close_gap_px if (hints is not None and hints.close_gap_px) else 3
+    barrier = _morph_close(thick, gap_px)
+    if hints is not None and hints.missing_wall_bboxes_pt:
+        for bx0, by0, bx1, by1 in hints.missing_wall_bboxes_pt:
+            ix0 = max(0, int((bx0 - wx0) * scale_px))
+            iy0 = max(0, int((by0 - wy0) * scale_px))
+            ix1 = min(w, math.ceil((bx1 - wx0) * scale_px))
+            iy1 = min(h, math.ceil((by1 - wy0) * scale_px))
+            if ix1 - ix0 < 4 or iy1 - iy0 < 4:
+                continue
+            barrier[iy0:iy1, ix0:ix1] |= _morph_close(gray[iy0:iy1, ix0:ix1] < 175, 9)
+
+    lbl, areas = _label_components_area(~barrier)
+    border_labels = (
+        set(np.unique(lbl[0, :]).tolist())
+        | set(np.unique(lbl[-1, :]).tolist())
+        | set(np.unique(lbl[:, 0]).tolist())
+        | set(np.unique(lbl[:, -1]).tolist())
+    )
+    border_labels.discard(0)
+
+    diag45 = _detect_45deg_hatch_pixels(thin_hatch)
+    n_labels = len(areas)
+    diag_hits = np.bincount(lbl[diag45], minlength=n_labels)
+
+    min_area_px = max(40, int(0.04 * 1e6 / (k * k) * scale_px * scale_px))
+    max_area_px = int(350.0 * 1e6 / (k * k) * scale_px * scale_px)
+    keep_lut = np.zeros(n_labels, dtype=bool)
+    kept_count = 0
+    for idx in range(1, n_labels):
+        if idx in border_labels:
+            continue
+        area_px = areas[idx]
+        if area_px < min_area_px or area_px > max_area_px:
+            continue
+        dh = int(diag_hits[idx])
+        if dh >= 8 and (dh / area_px) >= 0.012:
+            keep_lut[idx] = True
+            kept_count += 1
+
+    if kept_count == 0:
+        return np.zeros_like(gray, dtype=bool), 0
+
+    border_k = max(5, round(scale_px * 2.2) | 1)
+    mask_in = keep_lut[lbl]
+    mask_border = _morph_dilate(mask_in, border_k) & barrier
+    return _morph_close(mask_in | mask_border, 3), kept_count
 
 
 def _morph_open(mask: np.ndarray, size: int) -> np.ndarray:
@@ -572,12 +685,29 @@ def extract_raster_tiles(
                 elements.append(El(f"rs{si}", cls_out, sp, det, {"t_mm": t_mm, "elev": elev}))
 
     if kind in ("vertical", "combined"):
-        v_mask = _extract_vertical_mask_closed_hatch(
-            gray, k, scale_px, wx0=wx0, wy0=wy0, hints=hints
+        v_px_per_pt = _native_tile_px_per_pt(page, win, default=px_per_pt)
+        if v_px_per_pt > px_per_pt + 0.15:
+            v_arr, v_wx0, v_wy0, v_scale_px = _assemble_clean_raster(
+                doc, page, win, px_per_pt=v_px_per_pt
+            )
+            v_gray = v_arr.mean(axis=2).astype(np.uint8)
+        else:
+            v_gray, v_wx0, v_wy0, v_scale_px = gray, wx0, wy0, scale_px
+
+        v_mask, kept_count = _extract_vertical_mask_thick_contour(
+            v_gray, k, v_scale_px, wx0=v_wx0, wy0=v_wy0, hints=hints
         )
-        min_v_px = max(12, int(0.08 * 1e6 / (k * k) * scale_px * scale_px))
+        if kept_count == 0:
+            v_mask = _extract_vertical_mask_closed_hatch(
+                gray, k, scale_px, wx0=wx0, wy0=wy0, hints=hints
+            )
+            p_wx0, p_wy0, p_scale_px = wx0, wy0, scale_px
+        else:
+            p_wx0, p_wy0, p_scale_px = v_wx0, v_wy0, v_scale_px
+
+        min_v_px = max(12, int(0.08 * 1e6 / (k * k) * p_scale_px * p_scale_px))
         v_polys = _mask_to_polygons(
-            v_mask, wx0, wy0, scale_px, min_px=min_v_px, simplify_pt=0.4
+            v_mask, p_wx0, p_wy0, p_scale_px, min_px=min_v_px, simplify_pt=0.4
         )
         slab_gate = (
             slab_union_geom.buffer(4.0)
