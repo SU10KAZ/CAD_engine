@@ -1,8 +1,25 @@
 from itertools import pairwise
 
+import pymupdf
 from shapely.geometry import LineString, box
 
 from cad_monolith.line_plans import stable_outline
+from cad_monolith.params import load_params
+from cad_monolith.pipeline import sheet_kind
+
+
+def test_fragment_title_not_in_drawing_directory() -> None:
+    params = load_params()
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_font(fontname="cyr", fontbuffer=pymupdf.Font("cjk").buffer)
+        title = "Фрагмент фундаментной плиты в осях А-Б"
+        page.insert_text((20, 70), title, fontname="cyr")
+        assert sheet_kind(page, params) == ("foundation", title)
+        page.insert_text((20, 30), "Ведомость графической части", fontname="cyr")
+        page.insert_text((20, 90), "Плита перекрытия в осях 1-4", fontname="cyr")
+        page.insert_text((20, 110), "Фрагмент плиты покрытия в осях А-Б", fontname="cyr")
+        assert sheet_kind(page, params) == (None, None)
 
 
 def test_outline_requires_closed_linework_and_vertical_support() -> None:

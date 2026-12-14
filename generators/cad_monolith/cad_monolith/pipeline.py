@@ -19,7 +19,7 @@ import pymupdf
 from shapely.errors import ShapelyError
 from shapely.geometry import box as shapely_box
 
-from cad_monolith import axis_markers, line_plans
+from cad_monolith import axis_markers, line_plans, plan_masks
 from cad_monolith.axes import (
     Axes,
     DashTracks,
@@ -33,7 +33,7 @@ from cad_monolith.axes import (
 )
 from cad_monolith.context import Ctx
 from cad_monolith.coord_base import CoordinateBase, load_coord_base
-from cad_monolith.elements import SLAB_HOLE, El
+from cad_monolith.elements import FOUNDATION, SLAB, SLAB_HOLE, El
 from cad_monolith.errors import MonolithError
 from cad_monolith.foundation import run_foundation
 from cad_monolith.geom import poly_rings
@@ -81,6 +81,27 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_FRAGMENT_TITLES = (
+    (re.compile(r"^Фрагмент\s+фундаментной\s+плиты\s+в\s+осях\b", re.I), "foundation"),
+    (
+        re.compile(
+            r"^Фрагмент\s+схемы\s+расположения\s+вертикальных\s+несущих\s+конструкций\b",
+            re.I,
+        ),
+        "vertical",
+    ),
+    (
+        re.compile(
+            r"^(?:Фрагмент\s+плиты\s+покрытия|Плита\s+перекрытия\s+в\s+осях"
+            r"|Схема\s+расположения\s+плиты\s+покрытия\s+и\s+парапетов)\b",
+            re.I,
+        ),
+        "horizontal",
+    ),
+)
+_INDEX_TITLE = re.compile(r"^Ведомость\s+(?:графической\s+части|рабочих\s+чертежей)\b", re.I)
+
+
 def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
     """Тип листа по названию: vertical / horizontal / foundation / combined / None."""
     rx = re.compile(p.text("title_regex"))
@@ -88,6 +109,8 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
     cands: list[tuple[float, str, str]] = []
     combined_cands: list[tuple[float, str]] = []
     fallback_cands: list[tuple[float, str, str]] = []
+    fragments: list[tuple[float, str, str]] = []
+    index = False
 
     flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
     for b in page.get_text("dict", flags=flags)["blocks"]:
@@ -97,6 +120,12 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
                 continue
             t = "".join(s["text"] for s in spans).strip()
             size = max(s["size"] for s in spans)
+            if _INDEX_TITLE.match(t):
+                index = True
+            for pattern, kind in _FRAGMENT_TITLES:
+                if pattern.match(t):
+                    fragments.append((size, t, kind))
+                    break
             if _COMBINED_TITLE_RE.search(t):
                 combined_cands.append((size, t))
                 continue
@@ -109,6 +138,8 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
                     fallback_cands.append((size, t, fkind))
                     break
 
+    if index and len(combined_cands) + len(cands) + len(fallback_cands) + len(fragments) >= 3:
+        return None, None
     if combined_cands:
         _, title = max(combined_cands)
         return "combined", title
@@ -118,10 +149,27 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
     if fallback_cands:
         _, title, fkind = max(fallback_cands)
         return fkind, title
+    if fragments:
+        _, title, kind = max(fragments)
+        return kind, title
     if line_plans.is_line_plan(page):
         return "combined", next((t for t in page.get_text().splitlines()
                                  if line_plans.TITLE.search(t)), None)
     return None, None
+
+
+def _mask_items(items: Sequence[El]) -> list[dict[str, object]]:
+    # Не округлять узкие перешейки до 0.001 pt: это меняет топологию.
+    return [
+        {
+            "id": e.id,
+            "class": e.cls,
+            "details": e.details,
+            "area_pt2": e.area_pt2,
+            "polygons_pt": [poly_rings(e.geom)],
+        }
+        for e in items
+    ]
 
 
 def title_elevations(title: str | None, p: Params) -> list[dict[str, Any]]:
@@ -300,12 +348,7 @@ def process_page(
             rec["sheet"]["mode"] = "vector_hatch"
             line_ctx = Ctx(page, p, page.get_drawings(), plan.window, k, None)
             items = line_plans.extract(line_ctx, plan, k)
-            # Не округлять узкие перешейки до 0.001 pt: это меняет топологию.
-            rec["elements"] = [
-                {"id": e.id, "class": e.cls, "details": e.details,
-                 "area_pt2": e.area_pt2, "polygons_pt": [poly_rings(e.geom)]}
-                for e in items
-            ]
+            rec["elements"] = _mask_items(items)
             rec["totals"] = _totals(items, None)
             page_diag.update(line_ctx.log)
             if not items:
@@ -349,6 +392,7 @@ def process_page(
             ax, win, plan_info = locate_plan(page, p)
         except PlanNotFoundError as exc:
             rec["status"] = STATUS_NO_PLAN
+            rec["diagnostics"].update(page_diag)
             rec["diagnostics"]["reason"] = str(exc)
             return rec
         if axes_only:
@@ -377,6 +421,41 @@ def process_page(
         if not scale.confirmed:
             rec["status"] = STATUS_SCALE_UNCONFIRMED
             rec["diagnostics"]["scale_note"] = scale.reason
+        return rec
+
+    if title and any(pattern.match(title) for pattern, _ in _FRAGMENT_TITLES):
+        # На фрагментах ряд марок нередко сверху, а граница плиты выходит за
+        # последнюю ось. Окно поиска осей не должно становиться срезом плиты.
+        rec["diagnostics"] = page_diag
+        page_diag["line_warning"] = "fragment_plan"
+        if k is None:
+            rec["status"] = STATUS_SCALE_UNCONFIRMED
+            return rec
+        x, y = list(ax_x.values()), list(ax_y.values())
+        if ax.rotation_deg == 90:
+            x, y = y, x
+        grid = (min(x), min(y), max(x), max(y))
+        rect = page.rect * page.derotation_matrix
+        bounds = (rect.x0, rect.y0, rect.x1, rect.y1)
+        page_diag["window_pt"] = list(grid)
+        layers = plan_masks.extract(
+            doc, page, bounds, hints.exclude_bboxes_pt if hints else [],
+            [grid], [scale], kind, p, plan_masks.MaskProfile(),
+        )
+        page_diag["fragment_notes"] = layers.notes
+        if layers.notes:
+            rec["status"] = "no_elements"
+            return rec
+        cls = FOUNDATION if kind == "foundation" else SLAB
+        items = [El(f"s{i}", cls, shape) for i, shape in enumerate(layers.slab, 1)]
+        items.extend(El(f"v{i}", "vertical", g) for i, g in enumerate(layers.vertical, 1))
+        items.extend(El(f"h{i}", SLAB_HOLE, g) for i, g in enumerate(layers.openings, 1))
+        items.extend(
+            El(f"r{i}", "review", f.shape, {"origin": f.origin, "reason": f.reason})
+            for i, f in enumerate(layers.review, 1)
+        )
+        rec["elements"] = _mask_items(items)
+        rec["totals"] = _totals(items, None)
         return rec
 
     ctx = Ctx(page, p, drawings, win, k, frame, {}, title)
