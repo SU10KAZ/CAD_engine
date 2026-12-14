@@ -253,9 +253,42 @@ def _vertical_samples(page: pymupdf.Page) -> tuple[set[int],list[Window]]:
     return shades,samples
 
 
+def roof_pair(page: pymupdf.Page, windows: list[Window]) -> tuple[Window,Window] | None:
+    """План покрытия и схема парапетов с повторным фоном той же плиты."""
+    if len(windows) != 2:
+        return None
+    slabs: set[Window] = set()
+    parapets: set[Window] = set()
+    for block in page.get_text("dict", flags=0)["blocks"]:
+        for line in block.get("lines", []):
+            text = " ".join(s["text"] for s in line["spans"]).strip().lower()
+            owners = [w for w in windows if pymupdf.Rect(line["bbox"]) in pymupdf.Rect(w)]
+            if re.match(r"^плита\s+покрытия\b", text):
+                slabs.update(owners)
+            elif re.match(r"^схема\s+\S+\s+парапетов\b", text):
+                parapets.update(owners)
+    if not parapets:
+        return None
+    # При пересечении рамок заголовок второй схемы может попасть и в первую.
+    if len(slabs) != 1 or len(parapets-slabs) != 1:
+        raise ValueError("ambiguous_roof")
+    return next(iter(slabs)), next(iter(parapets-slabs))
+
+
+def control_window(win: Window, neighbor: Window) -> Window:
+    """Для масштаба берём только полосу вне соседней схемы."""
+    x,y,u,v = win
+    a,b,c,d = neighbor
+    if min(u,c) <= max(x,a) or min(v,d) <= max(y,b):
+        return win
+    strips = [(x,y,a,v),(c,y,u,v),(x,y,u,b),(x,d,u,v)]
+    return max(strips, key=lambda w: (w[2]-w[0])*(w[3]-w[1]))
+
+
 def directed_layers(
     page: pymupdf.Page, win: Window, exclusions: Sequence[Window], support: Window,
     scale: ScaleInfo, kind: str, profile: MaskProfile,
+    *, neighbor: Window | None = None,
 ) -> tuple[Layers, list[int]]:
     """Векторная заливка без прямоугольной сетки. Опора — марки и размерные отрезки."""
     k = scale.mm_per_pt
@@ -265,7 +298,7 @@ def directed_layers(
         raise ValueError("unconfirmed_scale")
     if kind not in {"horizontal","foundation","vertical"}:
         raise ValueError("unknown_kind")
-    q = probe(page,win)
+    q = probe(page,win,neighbor=neighbor)
     if q.tile_count or q.unsupported or not q.paints:
         raise ValueError("unsupported_graphics")
     result = Layers("vector")

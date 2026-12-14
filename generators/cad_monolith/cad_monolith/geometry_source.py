@@ -79,7 +79,7 @@ def _clip(items: list[tuple[object, ...]], even_odd: bool) -> BaseGeometry | Non
     return _compound(rings, even_odd)
 
 
-def probe(page: pymupdf.Page, win: Window) -> Probe:
+def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) -> Probe:
     """Вход и выход — неповёрнутые PDF-пункты. Неизвестный клип не заменяем bbox."""
     region = box(*win)
     if win[0] >= win[2] or win[1] >= win[3]:
@@ -105,7 +105,12 @@ def probe(page: pymupdf.Page, win: Window) -> Probe:
         color = path.get("fill")
         if not color or max(color)-min(color) > .01 or not .2 < color[0] < .99:
             continue
-        bounds = box(*path["rect"]).intersection(region)
+        full = box(*path["rect"])
+        # Фон соседней схемы может заходить в ROI. Проверка ДО обрезки:
+        # исходная рамка заливки целиком в соседнем виде и не целиком в нашем.
+        if neighbor and box(*neighbor).covers(full) and not region.covers(full):
+            continue
+        bounds = full.intersection(region)
         if bounds.area <= 0:
             continue
         shape = _clip(path["items"], path.get("even_odd", False))

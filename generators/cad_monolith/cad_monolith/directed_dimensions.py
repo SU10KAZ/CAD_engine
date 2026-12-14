@@ -94,7 +94,52 @@ def _markers(
     return sorted(result)
 
 
-def inspect_view(page: pymupdf.Page, win: Window) -> tuple[list[Marker], list[Dimension]]:
+def _ticked_spans(
+    spans: set[Segment], halves: dict[Point, set[Point]], overrun: bool
+) -> set[Segment]:
+    """Линия может выходить за засечку. Измеряем между центрами, не концами пера."""
+    cells: dict[tuple[int, int], list[tuple[Point, Point]]] = defaultdict(list)
+    for p, vectors in halves.items():
+        for v in vectors:
+            if any(math.hypot(v[0] + w[0], v[1] + w[1]) < 0.05 for w in vectors):
+                length = math.hypot(*v)
+                cells[math.floor(p[0]/5), math.floor(p[1]/5)].append(
+                    (p, (v[0]/length, v[1]/length))
+                )
+
+    def center(a: Point, b: Point) -> Point | None:
+        x, y = math.floor(a[0]/5), math.floor(a[1]/5)
+        length = math.dist(a, b)
+        unit = ((b[0]-a[0])/length, (b[1]-a[1])/length)
+        matches = set()
+        for i in range(x-1, x+2):
+            for j in range(y-1, y+2):
+                for p, v in cells.get((i, j), []):
+                    delta = _delta(p, a)
+                    if (
+                        (overrun or p == a)
+                        and -0.01 <= _dot(delta, unit) <= 4.5
+                        and abs(delta[0]*unit[1]-delta[1]*unit[0]) <= 0.01
+                        and abs(abs(_dot(unit, v)) - math.sqrt(0.5)) < 0.01
+                    ):
+                        matches.add(p)
+        return matches.pop() if len(matches) == 1 else None
+
+    result: set[Segment] = set()
+    for a, b in spans:
+        start = center(a, b)
+        if start is None:
+            continue
+        end = center(b, a)
+        # Короткие выносные размеры деталей с продлением ненадёжны как опоры.
+        if end is not None and math.dist(start, end) >= (12 if (start,end)==(a,b) else 30):
+            result.add((start, end))
+    return result
+
+
+def inspect_view(
+    page: pymupdf.Page, win: Window, *, overrun: bool = False
+) -> tuple[list[Marker], list[Dimension]]:
     """Найти отрезки с двумя полными засечками ±45° и сонаправленной подписью."""
     clip = pymupdf.Rect(win)
     halves: dict[Point, set[Point]] = defaultdict(set)
@@ -132,23 +177,7 @@ def inspect_view(page: pymupdf.Page, win: Window) -> tuple[list[Marker], list[Di
     markers = _markers(words, rings, rays)
     if not markers:
         return [], []
-    ticks = {
-        p: [v for v in vs if any(math.hypot(v[0] + w[0], v[1] + w[1]) < 0.05 for w in vs)]
-        for p, vs in halves.items()
-    }
-    candidates: list[Segment] = []
-    for a, b in spans:
-        if a not in ticks or b not in ticks:
-            continue
-        d = _delta(a, b)
-        if all(
-            any(
-                abs(abs(_dot(d, v)) / (math.hypot(*d) * math.hypot(*v)) - math.sqrt(0.5)) < 0.01
-                for v in ticks[p]
-            )
-            for p in (a, b)
-        ):
-            candidates.append((a, b))
+    candidates = _ticked_spans(spans, halves, overrun)
     result = set()
     for block in page.get_text("dict", clip=clip, flags=0)["blocks"]:
         for line in block.get("lines", []):

@@ -5,7 +5,7 @@ import pytest
 from shapely.geometry import box
 
 from cad_monolith.directed_dimensions import Dimension, fit_dimensions, inspect_view
-from cad_monolith.plan_masks import MaskProfile, directed_layers
+from cad_monolith.plan_masks import MaskProfile, control_window, directed_layers, roof_pair
 from cad_monolith.scale import ScaleInfo
 
 WIN = (0.,0.,500.,500.)
@@ -30,16 +30,19 @@ def test_polygon_label_needs_radial_line_and_paired_ticks() -> None:
                                 for i in range(25)],fill=(1,1,1),color=None)
             page.insert_text((47,y+4),"2",fontsize=10)
         page.draw_line((60,50),(140,50),width=.3)
-        for y in (100,200):
-            page.draw_line((80,y),(180,y),width=.5)
-            for x in (80,180):
-                page.draw_line((x,y),(x+2,y-2),width=.8)
-                if y==100 or x==80:
-                    page.draw_line((x,y),(x-2,y+2),width=.8)
+        for y in (100,200,300,350,400):
+            extension = 4.25 if y >= 300 else 0
+            page.draw_line((80-extension,y),(180+extension,y),width=.5)
+            tick_y = y+1 if y == 400 else y
+            for x in ([78,80,180] if y == 350 else [80,180]):
+                page.draw_line((x,tick_y),(x+2,tick_y-2),width=.8)
+                if y!=200 or x==80:
+                    page.draw_line((x,tick_y),(x-2,tick_y+2),width=.8)
             page.insert_text((118.88,y-1),"5000",fontsize=10)
-        markers, spans = inspect_view(page,WIN)
+        assert inspect_view(page,WIN)[1] == [Dimension((80,100),(180,100),5000)]
+        markers, spans = inspect_view(page,WIN, overrun=True)
         assert [m.label for m in markers] == ["2"]
-        assert spans == [Dimension((80,100),(180,100),5000)]
+        assert spans == [Dimension((80,y),(180,y),5000) for y in (100,300)]
         assert inspect_view(page,(20.,80.,300.,250.)) == ([],[])
 
 
@@ -57,6 +60,28 @@ def test_legend_sample_inside_roi_is_not_concrete() -> None:
         assert len(layers.vertical) == 1
         assert layers.vertical[0].equals(box(220,190,230,220))
         assert not layers.review
+
+
+def test_overlapping_roof_views_use_one_fill_and_disjoint_controls() -> None:
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=500,height=500)
+        page.insert_font(fontname="synthetic",fontbuffer=pymupdf.Font("china-s").buffer)
+        page.insert_text((50,40),"Плита покрытия в осях",fontname="synthetic",fontsize=9)
+        page.insert_text((50,245),"Схема расположения парапетов",fontname="synthetic",fontsize=9)
+        page.draw_rect((60,65,390,220),color=None,fill=(.92,.92,.92))
+        page.draw_rect((60,270,390,425),color=None,fill=(.95,.95,.95))
+        roof = (0.,0.,500.,300.)
+        other = (0.,200.,500.,500.)
+        assert roof_pair(page,[other,roof]) == (roof,other)
+        assert control_window(roof,other) == (0.,0.,500.,200.)
+        layers,_ = directed_layers(
+            page,roof,[],roof,SCALE,"horizontal",MaskProfile(),neighbor=other
+        )
+        assert len(layers.slab) == 1
+        assert layers.slab[0].equals(box(60,65,390,220))
+        page.insert_text((50,485),"Плита покрытия",fontname="synthetic",fontsize=9)
+        with pytest.raises(ValueError,match="ambiguous_roof"):
+            roof_pair(page,[other,roof])
 
 
 def test_different_adjacent_gray_is_review_only_and_cut_edge_is_rejected() -> None:
