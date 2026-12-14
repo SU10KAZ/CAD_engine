@@ -19,6 +19,7 @@ from cad_monolith.context import Ctx
 from cad_monolith.geom import polygons_of
 from cad_monolith.geometry_source import probe
 from cad_monolith.key_plan import KeyCorner, key_corner
+from cad_monolith.legend_hatch import HatchMatch, match_hatch
 from cad_monolith.params import Params
 from cad_monolith.raster_tiles import (
     _assemble_clean_raster,
@@ -81,6 +82,7 @@ class Layers:
     notes: list[str] = field(default_factory=list)
     rings: int = 0
     key_corner: KeyCorner | None = None
+    hatch_match: HatchMatch | None = None
 
 
 def _slab_tiles(
@@ -228,11 +230,10 @@ def extract(
     return result
 
 
-def _vertical_samples(page: pymupdf.Page) -> tuple[set[int],list[Window]]:
+def _vertical_samples(page: pymupdf.Page) -> list[tuple[int,Window]]:
     """Образцы слева от явного описания вертикалей. ROI может задеть легенду."""
     paints = probe(page, tuple(page.rect * page.derotation_matrix)).paints
-    shades: set[int] = set()
-    samples: list[Window] = []
+    samples: list[tuple[int,Window]] = []
     for block in page.get_text("dict", flags=0)["blocks"]:
         for line in block.get("lines", []):
             text = " ".join(s["text"] for s in line["spans"]).strip().lower()
@@ -248,11 +249,10 @@ def _vertical_samples(page: pymupdf.Page) -> tuple[set[int],list[Window]]:
                         and 2*(d-b) <= c-a <= 8*h
                         and paint.shape.area >= .99*(c-a)*(d-b)):
                     matches.append(paint.gray)
-                    samples.append((a,b,c,d))
+                    samples.append((paint.gray,(a,b,c,d)))
             if len(matches) != 1:
                 raise ValueError("ambiguous_legend")
-            shades.update(matches)
-    return shades,samples
+    return samples
 
 
 def roof_pair(page: pymupdf.Page, windows: list[Window]) -> tuple[Window,Window] | None:
@@ -301,16 +301,26 @@ def directed_layers(
     if kind not in {"horizontal","foundation","vertical"}:
         raise ValueError("unknown_kind")
     q = probe(page,win,neighbor=neighbor)
-    if q.tile_count or q.unsupported or not q.paints:
+    if q.tile_count or (q.unsupported and kind != "vertical") or not q.paints:
         raise ValueError("unsupported_graphics")
     result = Layers("vector")
     vertical = kind == "vertical"
     if vertical:
-        shades,samples = _vertical_samples(page)
+        refs = _vertical_samples(page)
+        shades = {gray for gray,_ in refs}
+        samples = [bounds for _,bounds in refs]
+        if q.unsupported:
+            result.hatch_match = match_hatch(page, win, q, refs, profile.min_vertical_m2*1e6/k**2)
+            shades = {result.hatch_match.plan_gray}
     else:
         shades = {p.gray for p in q.paints if profile.gray_min <= p.gray <= profile.gray_max}
         samples = []
     allowed = box(*win).difference(unary_union([box(*w) for w in [*exclusions,*samples]]))
+    if result.hatch_match:
+        for paint in q.paints:
+            if paint.gray not in shades and paint.gray < 230:
+                for part in _parts(paint.shape.intersection(allowed)):
+                    result.review.append(Fragment("vertical","unconfirmed_hatch",part))
     if not shades:
         raise ValueError("missing_legend" if vertical else "missing_slab")
     shapes = [part for p in q.paints if p.gray in shades for part in _parts(p.shape)]

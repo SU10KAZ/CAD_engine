@@ -31,6 +31,7 @@ class Probe:
     tile_coverage: float
     paints: list[Paint]
     unsupported: int
+    invalid_light_fills: int = 0
 
     @property
     def source(self) -> str:
@@ -94,6 +95,7 @@ def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) ->
             tiles.append(tile)
     paints: list[Paint] = []
     unsupported = 0
+    invalid_light_fills = 0
     stack: list[tuple[int, BaseGeometry | None]] = []
     for path in page.get_drawings(extended=True):
         level = path["level"]
@@ -114,6 +116,13 @@ def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) ->
         if bounds.area <= 0:
             continue
         shape = _clip(path["items"], path.get("even_odd", False))
+        # Отдельный счётчик для диагностики вертикалей. Неизвестный clip,
+        # перо или тёмная заливка никогда не считаются ошибкой светлого фона.
+        if (shape is None and path["type"] == "f" and min(color) >= .9
+                and path.get("fill_opacity") == 1 and path.get("even_odd")
+                and all(item[0] == "l" for item in path["items"])
+                and all(clip is not None for _,clip in stack)):
+            invalid_light_fills += 1
         for _, clip in stack:
             if clip is None or shape is None:
                 shape = None
@@ -125,4 +134,5 @@ def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) ->
         shape = shape.intersection(region)
         if shape.area > 0:
             paints.append(Paint(round(color[0]*255), bounds, shape, bool(stack)))
-    return Probe(len(tiles), unary_union(tiles).area/region.area, paints, unsupported)
+    return Probe(len(tiles), unary_union(tiles).area/region.area, paints, unsupported,
+                 invalid_light_fills)
