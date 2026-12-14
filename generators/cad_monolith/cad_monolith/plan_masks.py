@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
@@ -223,3 +224,70 @@ def extract(
     if want_vertical and not result.vertical:
         result.notes.append("missing_vertical")
     return result
+
+
+def _vertical_samples(page: pymupdf.Page) -> tuple[set[int],list[Window]]:
+    """Образцы слева от явного описания вертикалей. ROI может задеть легенду."""
+    paints = probe(page, tuple(page.rect * page.derotation_matrix)).paints
+    shades: set[int] = set()
+    samples: list[Window] = []
+    for block in page.get_text("dict", flags=0)["blocks"]:
+        for line in block.get("lines", []):
+            text = " ".join(s["text"] for s in line["spans"]).strip().lower()
+            if not re.match(r"^[-–—]\s*монолитные\s+(?:железобетон+ые\s+)?"
+                            r"вертикальные\s+конструкции\b", text):
+                continue
+            x,y,_,v = line["bbox"]
+            h = v-y
+            matches = []
+            for paint in paints:
+                a,b,c,d = paint.shape.bounds
+                if (0 < x-c < 3*h and abs((b+d-y-v)/2) < .35*h and .5*h <= d-b <= 2*h
+                        and 2*(d-b) <= c-a <= 8*h
+                        and paint.shape.area >= .99*(c-a)*(d-b)):
+                    matches.append(paint.gray)
+                    samples.append((a,b,c,d))
+            if len(matches) != 1:
+                raise ValueError("ambiguous_legend")
+            shades.update(matches)
+    return shades,samples
+
+
+def directed_layers(
+    page: pymupdf.Page, win: Window, exclusions: Sequence[Window], support: Window,
+    scale: ScaleInfo, kind: str, profile: MaskProfile,
+) -> tuple[Layers, list[int]]:
+    """Векторная заливка без прямоугольной сетки. Опора — марки и размерные отрезки."""
+    k = scale.mm_per_pt
+    if (not scale.confirmed or k is None or not math.isfinite(k) or k <= 0
+            or scale.source != "dimension_chains"
+            or scale.engine_status != "dimension_checks_passed"):
+        raise ValueError("unconfirmed_scale")
+    if kind not in {"horizontal","foundation","vertical"}:
+        raise ValueError("unknown_kind")
+    q = probe(page,win)
+    if q.tile_count or q.unsupported or not q.paints:
+        raise ValueError("unsupported_graphics")
+    result = Layers("vector")
+    vertical = kind == "vertical"
+    if vertical:
+        shades,samples = _vertical_samples(page)
+    else:
+        shades = {p.gray for p in q.paints if profile.gray_min <= p.gray <= profile.gray_max}
+        samples = []
+    allowed = box(*win).difference(unary_union([box(*w) for w in [*exclusions,*samples]]))
+    if not shades:
+        raise ValueError("missing_legend" if vertical else "missing_slab")
+    shapes = [part for p in q.paints if p.gray in shades for part in _parts(p.shape)]
+    separate(result, [] if vertical else shapes, shapes if vertical else [],
+             allowed, box(*support), k, profile)
+    if not (result.slab or result.vertical) or result.notes:
+        raise ValueError("incomplete_layers")
+    if not vertical:
+        # Смежная заливка может быть перепадом с другой отметкой верха.
+        material = unary_union(result.slab)
+        other = unary_union([p.shape for p in q.paints if p.gray not in shades])
+        for pg in _parts(other.intersection(allowed).difference(material)):
+            if pg.area*k*k >= profile.min_slab_m2*1e6 and pg.distance(material) <= .25:
+                result.review.append(Fragment("slab","adjacent_fill",pg))
+    return result, sorted(shades)
