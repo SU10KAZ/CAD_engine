@@ -18,6 +18,7 @@ from cad_monolith.axes import Window
 from cad_monolith.context import Ctx
 from cad_monolith.geom import polygons_of
 from cad_monolith.geometry_source import probe
+from cad_monolith.key_plan import KeyCorner, key_corner
 from cad_monolith.params import Params
 from cad_monolith.raster_tiles import (
     _assemble_clean_raster,
@@ -79,6 +80,7 @@ class Layers:
     review: list[Fragment] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     rings: int = 0
+    key_corner: KeyCorner | None = None
 
 
 def _slab_tiles(
@@ -314,6 +316,17 @@ def directed_layers(
     shapes = [part for p in q.paints if p.gray in shades for part in _parts(p.shape)]
     separate(result, [] if vertical else shapes, shapes if vertical else [],
              allowed, box(*support), k, profile)
+    if (kind == "horizontal" and result.notes == ["edge_cut"] and len(shapes) == 1
+            and box(*win).contains_properly(shapes[0])):
+        # Возвращаем ровно угол единственной исходной заливки. Ни остальные
+        # исключения, ни область поиска смежных заливок не расширяются.
+        slab = shapes[0]
+        hits = [w for w in exclusions if slab.intersects(box(*w))]
+        if len(hits) == 1 and sum(p.shape.intersects(box(*hits[0])) for p in q.paints) == 1:
+            corner = key_corner(page, slab, hits[0])
+            if corner:
+                result = Layers("vector", key_corner=corner)
+                separate(result, [slab], [], box(*win), box(*support), k, profile)
     if not (result.slab or result.vertical) or result.notes:
         raise ValueError("incomplete_layers")
     if not vertical:
