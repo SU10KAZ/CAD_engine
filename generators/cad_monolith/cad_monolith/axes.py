@@ -25,6 +25,7 @@ from cad_monolith.params import Params
 
 Word = tuple[float, float, float, float, str]
 Window = tuple[float, float, float, float]
+DashTracks = dict[tuple[bool, float, float], set[tuple[float, float]]]
 
 # Полный алфавит буквенных осей по ГОСТ 21.101 (без Ё, З, Й, О, Х, Ц, Ч, Щ, Ъ, Ы, Ь) + латиница.
 GOST_AXIS_LETTERS: Final = "АБВГДЕЖИКЛМНПРСТУФШЭЮЯ"
@@ -88,6 +89,20 @@ def _cx(w: Word) -> float:
 
 def _cy(w: Word) -> float:
     return (w[1] + w[3]) / 2
+
+
+def plan_words(page: pymupdf.Page, region_norm: Window | None) -> list[Word]:
+    ws = words(page)
+    if region_norm is None:
+        return ws
+    left, top, right, bottom = region_norm
+    rect, matrix = page.rect, page.rotation_matrix
+    selected = []
+    for w in ws:
+        center = pymupdf.Point(_cx(w), _cy(w)) * matrix
+        if left <= center.x / rect.width <= right and top <= center.y / rect.height <= bottom:
+            selected.append(w)
+    return selected
 
 
 def _parse_digit_axis(text: str, p: Params, suffix: str | None = None) -> tuple[int, str] | None:
@@ -227,19 +242,19 @@ def _find_axes_with(
         cols.append(cur)
 
     letter_cols: list[tuple[float, list[tuple[Word, str, str]]]] = []
-    for v in cols:
-        if len({item[1] for item in v}) >= letter_min:
+    for letter_group in cols:
+        if len({item[1] for item in letter_group}) >= letter_min:
             pos = statistics.median(
-                (_cy(item[0]) if rotation_deg == 90 else _cx(item[0])) for item in v
+                (_cy(item[0]) if rotation_deg == 90 else _cx(item[0])) for item in letter_group
             )
-            letter_cols.append((pos, v))
+            letter_cols.append((pos, letter_group))
     letter_cols.sort(key=lambda t: t[0])
     if not letter_cols:
         raise PlanNotFoundError("не найдена колонка букв осей")
     y_acc: dict[str, list[float]] = {}
     y_labels: dict[str, str] = {}
-    for _, v in letter_cols:
-        for w, ch, lbl in v:
+    for _, letter_group in letter_cols:
+        for w, ch, lbl in letter_group:
             val_coord = _cx(w) if rotation_deg == 90 else _cy(w)
             y_acc.setdefault(ch, []).append(val_coord)
             y_labels[ch] = lbl
@@ -294,9 +309,12 @@ def find_axes_for_suffix(
     p: Params,
     suffix: str,
     ybox: tuple[float, float] | None = None,
+    *,
+    ws: list[Word] | None = None,
 ) -> Axes:
     """Поиск составных осей конкретного корпуса (`N/<suffix>`, `Буква/<suffix>`)."""
-    ws = words(page)
+    if ws is None:
+        ws = words(page)
     if ybox:
         ws = [w for w in ws if ybox[0] <= _cy(w) <= ybox[1]]
     expanded_letters = set(p.text("axis_letters")) | set(GOST_AXIS_LETTERS)
@@ -319,6 +337,8 @@ def find_axes(
     ybox: tuple[float, float] | None = None,
     *,
     adaptive: bool = True,
+    ws: list[Word] | None = None,
+    building_plans: list[tuple[str, Axes, Window]] | None = None,
 ) -> Axes:
     """Метки осей основного плана. `ybox=(y0, y1)` — только этот план листа.
 
@@ -326,7 +346,8 @@ def find_axes(
     Если он не нашёл оси, при `adaptive=True` включается универсальный поиск (от >=3 осей,
     полный алфавит ГОСТ 21.101, автоопределение поворота 0°/90° и составные оси `N/K`, `Буква/K`).
     """
-    ws = words(page)
+    if ws is None:
+        ws = words(page)
     if ybox:
         ws = [w for w in ws if ybox[0] <= _cy(w) <= ybox[1]]
     try:
@@ -348,7 +369,10 @@ def find_axes(
     prefer_rot90 = page.rotation in (90, 270)
 
     # Сначала пробуем составные оси корпусов (`1/1..5/1`, `А/1..Ж/1`), если они есть на листе.
-    suffixes = _composite_suffixes(ws, p, expanded_letters)
+    if building_plans:
+        return max((ax for _, ax, _ in building_plans),
+                   key=lambda ax: len(ax.x_by_num) + len(ax.y_by_let))
+    suffixes = _composite_suffixes(ws, p, expanded_letters) if building_plans is None else []
     best_comp: Axes | None = None
     for sfx in suffixes:
         try:
@@ -384,13 +408,15 @@ def find_axes(
 
 
 def digit_rows(
-    page: pymupdf.Page, p: Params, *, digit_min: int | None = None
+    page: pymupdf.Page, p: Params, *, digit_min: int | None = None, ws: list[Word] | None = None
 ) -> list[tuple[float, int, float, float]]:
     """Ряды цифр осей: [(y, число разных цифр, xmin, xmax)]."""
     min_n = p.count("axis_digit_row_min") if digit_min is None else digit_min
     bin_pt = p.num("axis_row_bin_pt")
     rows: dict[int, list[Word]] = defaultdict(list)
-    for w in words(page):
+    if ws is None:
+        ws = words(page)
+    for w in ws:
         if _is_digit_axis(w[4], p):
             rows[round(_cy(w) / bin_pt)].append(w)
     out = []
@@ -439,18 +465,21 @@ def plan_window(page: pymupdf.Page, ax: Axes, p: Params) -> Window:
     return (max(0.0, x0), 0.0, min(pw, x1), min(ph, y1))
 
 
-def locate_building_plans(page: pymupdf.Page, p: Params) -> list[tuple[str, Axes, Window]]:
+def locate_building_plans(
+    page: pymupdf.Page, p: Params, *, ws: list[Word] | None = None
+) -> list[tuple[str, Axes, Window]]:
     """Находит все корпуса с составными осями (`N/K`, `Буква/K`) на листе.
 
     Возвращает `[(suffix, Axes, Window), ...]`. Пустой список, если составных осей нет.
     """
-    ws = words(page)
+    if ws is None:
+        ws = words(page)
     expanded_letters = set(p.text("axis_letters")) | set(GOST_AXIS_LETTERS)
     suffixes = _composite_suffixes(ws, p, expanded_letters)
     found: list[tuple[str, Axes, Window]] = []
     for sfx in suffixes:
         try:
-            ax = find_axes_for_suffix(page, p, sfx)
+            ax = find_axes_for_suffix(page, p, sfx, ws=ws)
             win = plan_window(page, ax, p)
             found.append((sfx, ax, win))
         except PlanNotFoundError:
@@ -458,7 +487,9 @@ def locate_building_plans(page: pymupdf.Page, p: Params) -> list[tuple[str, Axes
     return found
 
 
-def locate_plan(page: pymupdf.Page, p: Params) -> tuple[Axes, Window, dict[str, Any]]:
+def locate_plan(
+    page: pymupdf.Page, p: Params, *, region_norm: tuple[float, float, float, float] | None = None
+) -> tuple[Axes, Window, dict[str, Any]]:
     """Окно основного плана.
 
     - Если на листе >= 2 корпусов с составными осями (стилобат К1+К2), возвращает оси первого
@@ -466,8 +497,12 @@ def locate_plan(page: pymupdf.Page, p: Params) -> tuple[Axes, Window, dict[str, 
     - Если два ряда цифр и колонки букв только слева (обычный лист) — два плана друг под другом:
       берётся нижний (маркировочный).
     - Иначе — единственный план листа.
+
+    region_norm ограничивает слова по центру в нормализованных визуальных координатах
+    (слева, сверху, справа, снизу). Оси и окно остаются в исходных координатах листа.
     """
-    buildings = locate_building_plans(page, p)
+    ws = plan_words(page, region_norm)
+    buildings = locate_building_plans(page, p, ws=ws)
     if len(buildings) >= 2:
         # Мультикорпусный лист (напр. стилобат К1 + К2): объединяем окна всех корпусов.
         ux0 = min(w[0] for _, _, w in buildings)
@@ -493,8 +528,13 @@ def locate_plan(page: pymupdf.Page, p: Params) -> tuple[Axes, Window, dict[str, 
         }
         return primary_ax, (ux0, uy0, ux1, uy1), info
 
-    ax = find_axes(page, p)
-    info = {
+    return _single_plan(page, p, ws, find_axes(page, p, ws=ws))
+
+
+def _single_plan(
+    page: pymupdf.Page, p: Params, ws: list[Word], ax: Axes,
+) -> tuple[Axes, Window, dict[str, object]]:
+    info: dict[str, object] = {
         "plans": 1,
         "adaptive_axes": ax.adaptive_fallback,
         "rotation_deg": ax.rotation_deg,
@@ -505,14 +545,14 @@ def locate_plan(page: pymupdf.Page, p: Params) -> tuple[Axes, Window, dict[str, 
 
     if ax.rotation_deg == 0:
         min_n = MIN_ADAPTIVE_AXES if ax.adaptive_fallback else p.count("axis_digit_row_min")
-        rows = digit_rows(page, p, digit_min=min_n)
+        rows = digit_rows(page, p, digit_min=min_n, ws=ws)
         if (
             len(rows) == 2
             and max(ax.col_xs) < min(r[2] for r in rows)
             and rows[1][0] - rows[0][0] > p.num("two_plans_gap_pt")
         ):
             yb = (rows[0][0] + p.num("two_plans_offset_pt"), float(page.rect.height))
-            ax = find_axes(page, p, yb)
+            ax = find_axes(page, p, yb, ws=ws)
             win = plan_window(page, ax, p)
             win = (win[0], yb[0], win[2], win[3])
             info = {
@@ -526,19 +566,55 @@ def locate_plan(page: pymupdf.Page, p: Params) -> tuple[Axes, Window, dict[str, 
     return ax, plan_window(page, ax, p), info
 
 
-def _pick_axis_line(totals: dict[float, float], pos: float, p: Params) -> float:
+def locate_region_axes(
+    page: pymupdf.Page, p: Params, *, region_norm: Window, ws: list[Word] | None = None,
+) -> tuple[Axes, dict[str, Axes]]:
+    """Основная сетка вида и все сетки с явным суффиксом в той же выборке слов."""
+    if ws is None:
+        ws = plan_words(page, region_norm)
+    buildings = locate_building_plans(page, p, ws=ws)
+    by_suffix = {suffix: ax for suffix, ax, _ in buildings}
+    if len(buildings) >= 2:
+        return buildings[0][1], by_suffix
+    ax = find_axes(page, p, ws=ws, building_plans=buildings)
+    primary, _, _ = _single_plan(page, p, ws, ax)
+    if primary.building_suffix is not None:
+        by_suffix[primary.building_suffix] = primary
+    return primary, by_suffix
+
+
+def _pick_axis_line(totals: dict[float, float], pos: float, p: Params) -> float | None:
     """Линия оси у метки: из линий в пределах допуска — ближайшая к центру метки, если её суммарная
     длина не меньше доли от наибольшей; иначе самая длинная."""
     c = [k for k in totals if abs(k - pos) < p.num("axis_pick_tol_pt")]
     if not c:
-        return pos
+        return None
     mx = max(totals[k] for k in c)
     ok = [k for k in c if totals[k] >= p.num("axis_pick_near_frac") * mx]
     return min(ok, key=lambda k: abs(k - pos))
 
 
+def _segment_interval(a: pymupdf.Point, b: pymupdf.Point, clip: Window) -> tuple[float, float]:
+    """Интервал t на отрезке a + t(b-a), попадающий в обе полосы прямоугольника."""
+    start, end = 0.0, 1.0
+    for pos, delta, low, high in (
+        (a.x, b.x - a.x, clip[0], clip[2]), (a.y, b.y - a.y, clip[1], clip[3]),
+    ):
+        if delta == 0:
+            if not low <= pos <= high:
+                return 0.0, 0.0
+            continue
+        t0, t1 = (low - pos) / delta, (high - pos) / delta
+        start, end = max(start, min(t0, t1)), min(end, max(t0, t1))
+        if end <= start:
+            return 0.0, 0.0
+    return start, end
+
+
 def snap_axes(
-    ax: Axes, drawings: list[dict[str, Any]], p: Params
+    ax: Axes, drawings: list[dict[str, Any]], p: Params, *, clip_pt: Window | None = None,
+    matched: set[str] | None = None,
+    tracks: DashTracks | None = None,
 ) -> tuple[dict[int, float], dict[str, float]]:
     """Уточнить положение осей по длинным штрихпунктирным линиям (с учётом поворота 0°/90°)."""
     vx: dict[float, list[float]] = defaultdict(list)
@@ -551,23 +627,47 @@ def snap_axes(
             if it[0] != "l":
                 continue
             a, b = it[1], it[2]
-            length = math.hypot(b.x - a.x, b.y - a.y)
+            dx, dy = b.x - a.x, b.y - a.y
+            length = math.hypot(dx, dy)
+            x, y = a.x, a.y
+            if clip_pt is not None:
+                start, end = _segment_interval(a, b, clip_pt)
+                if end <= start:
+                    continue
+                x += start * dx
+                y += start * dy
+                fraction = end - start
+                length *= fraction
+                dx *= fraction
+                dy *= fraction
             if length < p.num("axis_snap_min_len_pt"):
                 continue
             tol = p.num("axis_snap_straight_tol_pt")
-            if abs(a.x - b.x) < tol:
-                vx[round(a.x * q) / q].append(length)
-            elif abs(a.y - b.y) < tol:
-                hy[round(a.y * q) / q].append(length)
+            if abs(dx) < tol:
+                vx[round(x * q) / q].append(length)
+                if tracks is not None:
+                    tracks.setdefault((False, round(x*q)/q, d["width"]), set()).add(
+                        (min(y, y+dy), length))
+            elif abs(dy) < tol:
+                hy[round(y * q) / q].append(length)
+                if tracks is not None:
+                    tracks.setdefault((True, round(y*q)/q, d["width"]), set()).add(
+                        (min(x, x+dx), length))
     tmin = p.num("axis_snap_total_min_pt")
     vx_t = {k: sum(v) for k, v in vx.items() if sum(v) > tmin}
     hy_t = {k: sum(v) for k, v in hy.items() if sum(v) > tmin}
-    if ax.rotation_deg == 90:
-        out_x = {n: _pick_axis_line(hy_t, y, p) for n, y in ax.x_by_num.items()}
-        out_y = {lt: _pick_axis_line(vx_t, x, p) for lt, x in ax.y_by_let.items()}
-        return out_x, out_y
-    out_x = {n: _pick_axis_line(vx_t, x, p) for n, x in ax.x_by_num.items()}
-    out_y = {lt: _pick_axis_line(hy_t, y, p) for lt, y in ax.y_by_let.items()}
+
+    def pick(totals: dict[float, float], pos: float, label: str) -> float:
+        line = _pick_axis_line(totals, pos, p)
+        if line is None:
+            return pos
+        if matched is not None:
+            matched.add(label)
+        return line
+
+    tx, ty = (hy_t, vx_t) if ax.rotation_deg == 90 else (vx_t, hy_t)
+    out_x = {n: pick(tx, x, ax.digit_label(n)) for n, x in ax.x_by_num.items()}
+    out_y = {lt: pick(ty, y, ax.letter_label(lt)) for lt, y in ax.y_by_let.items()}
     return out_x, out_y
 
 

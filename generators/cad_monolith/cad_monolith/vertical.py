@@ -121,6 +121,7 @@ def run_hatch(ctx: Ctx) -> list[Comp]:
                 log["hatch_signature_matched_hint"] = True
                 break
     hw, hang, hcol = chosen
+    log["hatch_selected"] = {"pen": hw, "angle": hang, "color": list(hcol)}
     hat: list[Seg] = []
     other: list[Seg] = []
     ang_tol = p.num("hatch_angle_tol_deg")

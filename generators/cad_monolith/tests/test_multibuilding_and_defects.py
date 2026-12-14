@@ -226,6 +226,13 @@ def test_combined_sheet_and_coord_base_cli(tmp_path: Path) -> None:
     slab_el = next(el for el in pg["elements"] if el["class"] == "slab")
     assert slab_el["details"]["t_mm"] == 250
 
+    assert main(["--axes-only", "--pdf", str(pdf), "--coord-base", str(cb_path),
+                 "--out", str(out_json)]) == 0
+    (axes_page,) = json.loads(out_json.read_text(encoding="utf-8"))["pages"]
+    assert axes_page["axes"] == pg["axes"] and axes_page["scale"] == pg["scale"]
+    assert axes_page["diagnostics"]["window_pt"] == pg["diagnostics"]["window_pt"]
+    assert axes_page["elements"] == [] and axes_page["totals"] == {}
+
 
 def test_unhatched_double_contour_wall_recovered(tmp_path: Path) -> None:
     """Дефект 1: стена, нарисованная двойным контуром основного пера без косой штриховки,

@@ -28,7 +28,7 @@ from cad_monolith.profile import (
     PROFILE_SCHEMA,
     validate_profile,
 )
-from cad_monolith.scale import ScaleInfo, printed_scale_check
+from cad_monolith.scale import STATUS_UNCONFIRMED, ScaleInfo, printed_scale_check
 
 PROBE_SCHEMA: Final = "cad_monolith.volume_probe.v1"
 
@@ -107,7 +107,7 @@ def _select_sample_pages(doc: pymupdf.Document, p: Params, max_pages: int = 3) -
 
 def _probe_page(page: pymupdf.Page, number: int, p: Params) -> dict[str, Any]:
     kind, title, extra_phrase = _detect_kind_extended(page, p)
-    dummy_scale = ScaleInfo(False, None, None, None, "probe")
+    dummy_scale = ScaleInfo(STATUS_UNCONFIRMED, None, None, None, "probe")
     printed = printed_scale_check(page, dummy_scale, p)
 
     axes_info: dict[str, Any] = {"found": False}

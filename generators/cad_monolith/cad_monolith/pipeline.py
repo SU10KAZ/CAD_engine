@@ -19,7 +19,18 @@ import pymupdf
 from shapely.errors import ShapelyError
 from shapely.geometry import box as shapely_box
 
-from cad_monolith.axes import Axes, Frame, PlanNotFoundError, locate_plan, make_frame, snap_axes
+from cad_monolith import axis_markers
+from cad_monolith.axes import (
+    Axes,
+    DashTracks,
+    Frame,
+    PlanNotFoundError,
+    locate_plan,
+    locate_region_axes,
+    make_frame,
+    plan_words,
+    snap_axes,
+)
 from cad_monolith.context import Ctx
 from cad_monolith.coord_base import CoordinateBase, load_coord_base
 from cad_monolith.elements import SLAB_HOLE, El
@@ -27,9 +38,10 @@ from cad_monolith.errors import MonolithError
 from cad_monolith.foundation import run_foundation
 from cad_monolith.hints import SheetHints, load_hints, render_sheet_overlay
 from cad_monolith.params import Params, load_params
+from cad_monolith.plan_regions import Region, load_plan_regions
 from cad_monolith.profile import apply_profile
 from cad_monolith.raster_tiles import extract_raster_tiles, has_revit_raster_tiles
-from cad_monolith.scale import ScaleInfo, load_scale, printed_scale_check
+from cad_monolith.scale import STATUS_UNCONFIRMED, ScaleInfo, load_scale, printed_scale_check
 from cad_monolith.slab import run_slab
 from cad_monolith.version import GENERATOR_VERSION, SCHEMA
 from cad_monolith.vertical import extract_vertical, find_legend
@@ -76,7 +88,8 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
     combined_cands: list[tuple[float, str]] = []
     fallback_cands: list[tuple[float, str, str]] = []
 
-    for b in page.get_text("dict")["blocks"]:
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    for b in page.get_text("dict", flags=flags)["blocks"]:
         for line in b.get("lines", []):
             spans = line["spans"]
             if not spans:
@@ -202,11 +215,12 @@ def process_page(
     coord_base: CoordinateBase | None = None,
     coord_volume: str | None = None,
     hints: SheetHints | None = None,
+    axes_only: bool = False,
 ) -> dict[str, Any]:
     """Разбор одной страницы (`number` с единицы)."""
     page = doc[number - 1]
     cb_bind = (
-        coord_base.bind_page(page, coord_volume, number)
+        coord_base.bind_page(page, coord_volume, number, require_grid_axes=axes_only)
         if coord_base is not None and coord_volume is not None
         else None
     )
@@ -235,27 +249,37 @@ def process_page(
         "title": title,
         "title_elevations": title_elevations(title, p),
     }
-    if kind is None:
-        rec["status"] = STATUS_KIND_UNKNOWN
-        return rec
-    drawings = page.get_drawings(extended=True)
-    mode = {
-        "vertical": None,
-        "horizontal": "slab",
-        "foundation": "fillzones",
-        "combined": "combined",
-    }[kind]
-    ctx_probe = Ctx(page, p, drawings, (0.0, 0.0, 0.0, 0.0), None, None)
+    page_diag: dict[str, object] = {
+        "rotation": page.rotation,
+        "page_size_pt": [round(page.rect.width, 2), round(page.rect.height, 2)],
+    }
+    mode: str | None = None
     v_mode = "hatch"
-    if kind in ("vertical", "combined"):
-        v_mode = "legend" if find_legend(ctx_probe) else "hatch"
-        if kind == "vertical":
-            mode = v_mode
-    if mode != "legend" and v_mode != "legend":
-        drawings = [d for d in drawings if d["type"] != "clip"]
-    rec["sheet"]["mode"] = mode
+    if axes_only:
+        rec["sheet"]["mode"] = "axes_only"
+        rec["diagnostics"].update(page_diag)
+    else:
+        if kind is None:
+            rec["status"] = STATUS_KIND_UNKNOWN
+            return rec
+        drawings = page.get_drawings(extended=True)
+        mode = {
+            "vertical": None,
+            "horizontal": "slab",
+            "foundation": "fillzones",
+            "combined": "combined",
+        }[kind]
+        if kind in ("vertical", "combined"):
+            ctx_probe = Ctx(page, p, drawings, (0.0, 0.0, 0.0, 0.0), None, None)
+            v_mode = "legend" if find_legend(ctx_probe) else "hatch"
+            if kind == "vertical":
+                mode = v_mode
+        if mode != "legend" and v_mode != "legend":
+            drawings = [d for d in drawings if d["type"] != "clip"]
+        rec["sheet"]["mode"] = mode
 
     k = scale.mm_per_pt if scale.confirmed else None
+    frame: Frame | None
     if cb_bind is not None:
         ax = cb_bind.axes
         win = cb_bind.window
@@ -275,6 +299,11 @@ def process_page(
                 sy=cb_bind.frame.sy,
             )
         )
+        if axes_only and not (frame.x_label and frame.y_label):
+            frame = make_frame(
+                ax_x, ax_y, k, p, rotation_deg=ax.rotation_deg,
+                x_labels=ax.x_labels, y_labels=ax.y_labels,
+            )
         plan_info: dict[str, Any] = {
             "plans": 1,
             "source": "coord_base",
@@ -288,8 +317,10 @@ def process_page(
             ax, win, plan_info = locate_plan(page, p)
         except PlanNotFoundError as exc:
             rec["status"] = STATUS_NO_PLAN
-            rec["diagnostics"] = {"reason": str(exc)}
+            rec["diagnostics"]["reason"] = str(exc)
             return rec
+        if axes_only:
+            drawings = page.get_drawings(extended=True)
         ax_x, ax_y = snap_axes(ax, drawings, p)
         frame = make_frame(
             ax_x,
@@ -301,15 +332,23 @@ def process_page(
             y_labels=ax.y_labels or None,
         )
 
-    ctx = Ctx(page, p, drawings, win, k, frame, {}, title)
-    ctx.log.update(
-        {
-            "rotation": page.rotation,
-            "page_size_pt": [round(page.rect.width, 2), round(page.rect.height, 2)],
-            "window_pt": [round(v, 1) for v in win],
-            "plan": plan_info,
+    axes_out = _pt_axes(ax_x, ax_y, frame, k, ax)
+    if cb_bind is not None:
+        axes_out["coord_base"] = {
+            "primary_building": cb_bind.primary_building,
+            "buildings": cb_bind.buildings_meta,
         }
-    )
+    rec["axes"] = axes_out
+    page_diag.update({"window_pt": [round(v, 1) for v in win], "plan": plan_info})
+    if axes_only or kind is None:
+        rec["diagnostics"] = page_diag
+        if not scale.confirmed:
+            rec["status"] = STATUS_SCALE_UNCONFIRMED
+            rec["diagnostics"]["scale_note"] = scale.reason
+        return rec
+
+    ctx = Ctx(page, p, drawings, win, k, frame, {}, title)
+    ctx.log.update(page_diag)
     holes: list[El] = []
     if k is not None and has_revit_raster_tiles(page, win):
         elements, holes, r_diag = extract_raster_tiles(
@@ -368,13 +407,6 @@ def process_page(
             )
         elements = [el for el in elements if _kept(el)]
     to_mm = frame.to_mm if frame is not None and k is not None else None
-    axes_out = _pt_axes(ax_x, ax_y, frame, k, ax)
-    if cb_bind is not None:
-        axes_out["coord_base"] = {
-            "primary_building": cb_bind.primary_building,
-            "buildings": cb_bind.buildings_meta,
-        }
-    rec["axes"] = axes_out
     rec["elements"] = [e.out(to_mm, k) for e in elements] + [
         h.out(to_mm, k) for h in holes if h.cls == SLAB_HOLE
     ]
@@ -390,6 +422,91 @@ def process_page(
     return rec
 
 
+def _region_page(
+    page: pymupdf.Page, number: int, p: Params, regions: Sequence[Region],
+) -> dict[str, object]:
+    drawings = page.get_drawings(extended=True)
+    rings = axis_markers.circles(drawings)
+
+    def snapped(grid: Axes, clip_pt: Region, evidence: axis_markers.Evidence) -> dict[str, object]:
+        matched: set[str] = set()
+        tracks: DashTracks = {}
+        x, y = snap_axes(grid, drawings, p, clip_pt=clip_pt, matched=matched, tracks=tracks)
+        axis_markers.refine(grid, evidence, x, y, p, matched, tracks)
+        return _pt_axes(x, y, None, None, grid) | {"rotation_deg": grid.rotation_deg}
+
+    candidates: list[dict[str, object]] = []
+    for i, bounds in enumerate(regions, 1):
+        candidate: dict[str, object] = {
+            "roi": i, "bounds_norm": list(bounds), "axes": None, "building_axes": {},
+        }
+        left, top, right, bottom = bounds
+        rect = page.rect
+        visual = pymupdf.Rect(left * rect.width, top * rect.height,
+                              right * rect.width, bottom * rect.height)
+        clip = visual * page.derotation_matrix
+        clip_pt = (clip.x0, clip.y0, clip.x1, clip.y1)
+        ws = plan_words(page, bounds)
+        marks = axis_markers.region_marks(ws, rings, clip_pt)
+        evidence = axis_markers.Evidence(marks)
+        try:
+            ax, buildings = locate_region_axes(page, p, region_norm=bounds, ws=ws)
+        except PlanNotFoundError as exc:
+            rescued = axis_markers.recover(marks, p)
+            if rescued is None or rescued.building_suffix is None:
+                candidate["reason"] = str(exc)
+                candidates.append(candidate)
+                continue
+            ax = rescued
+            buildings = {rescued.building_suffix: rescued}
+            evidence.restored.extend(ax.y_labels.values())
+            candidate["recovered_grid"] = True
+        else:
+            for suffix, old in buildings.items():
+                grid = axis_markers.recover(marks, p, old)
+                if grid is not None and grid is not old:
+                    buildings[suffix] = grid
+                    evidence.restored.extend(grid.letter_label(k) for k in grid.y_by_let
+                                             if k not in old.y_by_let)
+        building_axes = {sfx: snapped(grid, clip_pt, evidence)
+                         for sfx, grid in buildings.items()}
+        if candidate.get("recovered_grid") and not evidence.confirmed.issuperset(evidence.restored):
+            del candidate["recovered_grid"]
+            candidate["reason"] = "Ступенчатый ряд букв не подтверждён линиями"
+            candidates.append(candidate)
+            continue
+        candidate["building_axes"] = building_axes
+        candidate["axes"] = (building_axes[ax.building_suffix] if ax.building_suffix is not None
+                             else snapped(ax, clip_pt, evidence))
+        candidate.update(evidence.diagnostics(ws))
+        if len(buildings) >= 2:
+            candidate.update(
+                multi_building=True,
+                primary_building=ax.building_suffix,
+                building_suffixes=list(buildings),
+                axes_scope="primary_building_only",
+            )
+        candidates.append(candidate)
+
+    kind, title = sheet_kind(page, p)
+    found = any(c["axes"] is not None for c in candidates)
+    single_grid = len(candidates) == 1 and not candidates[0].get("multi_building")
+    return {
+        "page": number,
+        "status": STATUS_SCALE_UNCONFIRMED if found else STATUS_NO_PLAN,
+        "sheet": {"kind": kind, "mode": "axes_only", "title": title,
+                  "title_elevations": title_elevations(title, p)},
+        "scale": load_scale(None, p).out(),
+        "axes": candidates[0]["axes"] if single_grid else None,
+        "elements": [], "totals": {}, "assumptions": [],
+        "diagnostics": {
+            "rotation": page.rotation,
+            "page_size_pt": [round(page.rect.width, 2), round(page.rect.height, 2)],
+            "region_candidates": candidates,
+        },
+    }
+
+
 def _safe_page(
     doc: pymupdf.Document,
     number: int,
@@ -399,9 +516,13 @@ def _safe_page(
     coord_base: CoordinateBase | None = None,
     coord_volume: str | None = None,
     hints: SheetHints | None = None,
+    axes_only: bool = False,
+    regions: Sequence[Region] | None = None,
 ) -> dict[str, Any]:
     """Ошибка разбора листа — статус страницы `error`, остальные страницы разбираются."""
     try:
+        if regions is not None:
+            return _region_page(doc[number - 1], number, p, regions)
         return process_page(
             doc,
             number,
@@ -410,6 +531,7 @@ def _safe_page(
             coord_base=coord_base,
             coord_volume=coord_volume,
             hints=hints,
+            axes_only=axes_only,
         )
     except (ArithmeticError, LookupError, RuntimeError, TypeError, ValueError, ShapelyError) as exc:
         return {
@@ -434,7 +556,20 @@ def extract_pages(
     coord_base_path: Path | None = None,
     hints_path: Path | None = None,
     render_overlay_dir: Path | None = None,
+    *,
+    axes_only: bool = False,
+    plan_regions_path: Path | None = None,
 ) -> dict[str, Any]:
+    regions = None
+    if plan_regions_path is not None:
+        if not axes_only or not pages or scale_files or coord_base_path is not None:
+            raise MonolithError(
+                "bad_arguments",
+                "--plan-regions требует --axes-only --pages без --scale/--coord-base",
+            )
+        regions = load_plan_regions(plan_regions_path, pages)
+    if axes_only and (render_overlay_dir is not None or hints_path is not None):
+        raise MonolithError("bad_arguments", "режим осей не использует overlay и hints")
     base_params = load_params(params_path)
     p, profile_meta = apply_profile(base_params, profile_path)
     cb = load_coord_base(coord_base_path)
@@ -470,6 +605,8 @@ def extract_pages(
                 coord_base=cb,
                 coord_volume=coord_vol,
                 hints=hints,
+                axes_only=axes_only,
+                regions=regions[n] if regions is not None else None,
             )
             for n in wanted
         ]
@@ -527,7 +664,7 @@ def extract_plan_windows(
                     "bad_page", f"в PDF нет страниц с номерами {bad} (нумерация с 1)"
                 )
             wanted = list(dict.fromkeys(pages))
-        dummy_scale = ScaleInfo(False, None, None, None, "probe")
+        dummy_scale = ScaleInfo(STATUS_UNCONFIRMED, None, None, None, "probe")
         for n in wanted:
             page = doc[n - 1]
             kind, title = sheet_kind(page, p)

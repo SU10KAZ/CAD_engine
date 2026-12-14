@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from cad_monolith.hints import SheetHints
 from cad_monolith.raster_tiles import _extract_vertical_mask_closed_hatch
 
 
@@ -45,3 +46,16 @@ def test_accepts_large_hatched_core_wall_above_2_2_m2() -> None:
     mask = _extract_vertical_mask_closed_hatch(gray, k=35.3, scale_px=2.0, wx0=0.0, wy0=0.0)
     coverage = float(mask[22:63, 22:275].mean())
     assert coverage > 0.90
+
+
+def test_large_cell_needs_dense_hatch_and_respects_explicit_cap() -> None:
+    gray = np.full((120, 320), 230, dtype=np.uint8)
+    _draw_box_outline(gray, 20, 20, 64, 276)
+    _draw_45_hatch(gray, 20, 20, 64, 276, step=24)
+    sparse = _extract_vertical_mask_closed_hatch(gray, 35.3, 2, wx0=0, wy0=0)
+    assert not sparse.any()
+    _draw_45_hatch(gray, 20, 20, 64, 276, step=8)
+    capped = _extract_vertical_mask_closed_hatch(
+        gray, 35.3, 2, wx0=0, wy0=0, hints=SheetHints(max_cell_m2=2.2)
+    )
+    assert not capped.any()

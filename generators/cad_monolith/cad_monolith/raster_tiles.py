@@ -266,7 +266,7 @@ def _detect_45deg_hatch_pixels(dark: np.ndarray) -> np.ndarray:
     d_bslash = c & pad[0:h, 0:w] & pad[2 : h + 2, 2 : w + 2]
     h_line = c & pad[1 : h + 1, 0:w] & pad[1 : h + 1, 2 : w + 2]
     v_line = c & pad[0:h, 1 : w + 1] & pad[2 : h + 2, 1 : w + 1]
-    return (d_slash | d_bslash) & (~(h_line | v_line))
+    return np.asarray((d_slash | d_bslash) & (~(h_line | v_line)), dtype=bool)
 
 
 def _extract_vertical_mask_closed_hatch(
@@ -304,9 +304,15 @@ def _extract_vertical_mask_closed_hatch(
     diag_hits = np.bincount(lbl[diag45_near], minlength=n_labels)
     keep_lut = np.zeros(n_labels, dtype=bool)
     for idx in range(1, n_labels):
-        if areas[idx] > max_cell_px or areas[idx] <= 0:
+        if areas[idx] <= 0:
             continue
         ratio = diag_hits[idx] / areas[idx]
+        if areas[idx] > max_cell_px:
+            # Большая ячейка допустима только при плотной штриховке и без
+            # явного ограничения профиля. Одиночная засечка шахты недостаточна.
+            if not (hints and hints.max_cell_m2) and ratio >= 0.30:
+                keep_lut[idx] = True
+            continue
         if (diag_hits[idx] >= 4 and ratio >= 0.06) or ratio >= 0.12:
             keep_lut[idx] = True
     hatch_cells = keep_lut[lbl]

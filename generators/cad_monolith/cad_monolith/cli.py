@@ -48,6 +48,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--pdf", type=Path, required=True)
     p.add_argument(
+        "--plan-regions", type=Path, metavar="FILE",
+        help="искать оси отдельно в заданных видах (JSON; только с --axes-only и --pages)",
+    )
+    p.add_argument(
+        "--axes-only", action="store_true", help="только оси, окно и масштаб, без разбора элементов"
+    )
+    p.add_argument(
         "--pages",
         type=int,
         nargs="+",
@@ -125,6 +132,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     ns = _parser().parse_args(argv)
     started = time.monotonic()
 
+    if ns.plan_regions is not None and (
+        not ns.axes_only or not ns.pages or ns.scale or ns.coord_base is not None
+    ):
+        _fail(
+            "bad_arguments", "--plan-regions требует --axes-only --pages без --scale/--coord-base"
+        )
+        return EXIT_INPUT
+
+    if ns.axes_only and any(
+        v is not None for v in (ns.calibrate, ns.emit_windows, ns.render_overlay, ns.hints)
+    ):
+        _fail("bad_arguments", "--axes-only несовместим с калибровкой, окнами, hints и overlay")
+        return EXIT_INPUT
+
     if ns.calibrate is not None:
         try:
             res = probe_volume(ns.pdf, ns.pages, ns.params, out_dir=ns.calibrate)
@@ -183,6 +204,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             ns.coord_base,
             hints_path=ns.hints,
             render_overlay_dir=ns.render_overlay,
+            axes_only=ns.axes_only,
+            plan_regions_path=ns.plan_regions,
         )
         write_pages(out, data)
         if ns.emit_windows is not None:

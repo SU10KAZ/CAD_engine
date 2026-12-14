@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from cad_monolith.version import GENERATOR_VERSION
 from tests import synth
 
 RUN = Path(__file__).resolve().parent.parent / "run_monolith.py"
@@ -33,7 +34,7 @@ def test_cli_writes_pages_json(tmp_path: Path) -> None:
     assert summary["ok"] is True and summary["pages"] == 1 and summary["by_status"] == {"ok": 1}
     data = json.loads((tmp_path / "monolith_pages.json").read_text(encoding="utf-8"))
     assert data["schema"] == "cad_monolith.pages.v1"
-    assert data["generator_version"] == "cad_monolith.v0.1"
+    assert data["generator_version"] == GENERATOR_VERSION
     assert set(data["params"]) == {"version", "sha256"} and len(data["params"]["sha256"]) == 64
     assert len(data["source"]["pdf_sha256"]) == 64 and data["source"]["pages"] == [1]
     assert str(tmp_path) not in json.dumps(data), "абсолютные пути в результате недопустимы"

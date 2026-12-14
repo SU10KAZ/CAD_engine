@@ -124,7 +124,7 @@ class CoordinateBase:
         if not vdata:
             return None
         for s in vdata.get("sheets", []):
-            if int(s.get("page", -1)) == page_number:
+            if isinstance(s, dict) and int(s.get("page", -1)) == page_number:
                 return s
         return None
 
@@ -162,7 +162,7 @@ class CoordinateBase:
         )
 
     def bind_page(
-        self, page: pymupdf.Page, volume: str, page_number: int
+        self, page: pymupdf.Page, volume: str, page_number: int, *, require_grid_axes: bool = False
     ) -> SheetCoordBind | None:
         """Строит полную привязку листа (Axes, Frame, Window, ScaleInfo) из базы."""
         entry = self.sheet_entry(volume, page_number)
@@ -204,6 +204,11 @@ class CoordinateBase:
             head, _ = _split_axis_label(lbl)
             y_by_let[head] = val
             y_labels[head] = lbl
+
+        if require_grid_axes and (
+            len(set(x_by_num.values())) < 2 or len(set(y_by_let.values())) < 2
+        ):
+            return None  # Неполная сетка: пусть вызывающий попробует метки самого листа.
 
         # Знаки направления роста осей и робастное начало координат (медиана по всем осям,
         # устойчивая к одиночным выбросам от мини-схемы на листе).
