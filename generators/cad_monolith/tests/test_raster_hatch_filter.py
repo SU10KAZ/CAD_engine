@@ -5,7 +5,18 @@ from __future__ import annotations
 import numpy as np
 
 from cad_monolith.hints import SheetHints
-from cad_monolith.raster_tiles import _extract_vertical_mask_closed_hatch
+from cad_monolith.raster_tiles import _extract_vertical_mask_closed_hatch, _morph_close, _morph_open
+
+
+def test_unit_kernel_preserves_gaps_and_returns_independent_mask() -> None:
+    mask = np.zeros((35, 40), dtype=bool)
+    mask[8:25, 10:30] = True
+    mask[8:25, 20] = False
+    for operation in (_morph_open, _morph_close):
+        result = operation(mask, 1)
+        assert np.array_equal(result, mask)
+        assert not np.shares_memory(result, mask)
+    assert _morph_close(mask, 3)[12, 20]
 
 
 def _draw_box_outline(gray: np.ndarray, y0: int, x0: int, y1: int, x1: int) -> None:

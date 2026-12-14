@@ -139,11 +139,16 @@ def _assemble_clean_raster(
 
 
 def _morph_dilate(mask: np.ndarray, size: int) -> np.ndarray:
+    # Ядро 1×1 тождественно; в Pillow 12.3 rank filter с ним вызывает SIGFPE.
+    if size == 1:
+        return mask.astype(bool, copy=True)
     im = Image.fromarray(mask.astype(np.uint8) * 255)
     return np.asarray(im.filter(ImageFilter.MaxFilter(size))) > 127
 
 
 def _morph_erode(mask: np.ndarray, size: int) -> np.ndarray:
+    if size == 1:
+        return mask.astype(bool, copy=True)
     im = Image.fromarray(mask.astype(np.uint8) * 255)
     return np.asarray(im.filter(ImageFilter.MinFilter(size))) > 127
 

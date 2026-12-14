@@ -19,7 +19,7 @@ import pymupdf
 from shapely.errors import ShapelyError
 from shapely.geometry import box as shapely_box
 
-from cad_monolith import axis_markers
+from cad_monolith import axis_markers, line_plans
 from cad_monolith.axes import (
     Axes,
     DashTracks,
@@ -36,6 +36,7 @@ from cad_monolith.coord_base import CoordinateBase, load_coord_base
 from cad_monolith.elements import SLAB_HOLE, El
 from cad_monolith.errors import MonolithError
 from cad_monolith.foundation import run_foundation
+from cad_monolith.geom import poly_rings
 from cad_monolith.hints import SheetHints, load_hints, render_sheet_overlay
 from cad_monolith.params import Params, load_params
 from cad_monolith.plan_regions import Region, load_plan_regions
@@ -117,6 +118,9 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
     if fallback_cands:
         _, title, fkind = max(fallback_cands)
         return fkind, title
+    if line_plans.is_line_plan(page):
+        return "combined", next((t for t in page.get_text().splitlines()
+                                 if line_plans.TITLE.search(t)), None)
     return None, None
 
 
@@ -216,6 +220,7 @@ def process_page(
     coord_volume: str | None = None,
     hints: SheetHints | None = None,
     axes_only: bool = False,
+    line_plans_by_page: Mapping[int, line_plans.Plan | None] | None = None,
 ) -> dict[str, Any]:
     """Разбор одной страницы (`number` с единицы)."""
     page = doc[number - 1]
@@ -258,7 +263,7 @@ def process_page(
     if axes_only:
         rec["sheet"]["mode"] = "axes_only"
         rec["diagnostics"].update(page_diag)
-    else:
+    elif not line_plans_by_page or number not in line_plans_by_page:
         if kind is None:
             rec["status"] = STATUS_KIND_UNKNOWN
             return rec
@@ -279,6 +284,33 @@ def process_page(
         rec["sheet"]["mode"] = mode
 
     k = scale.mm_per_pt if scale.confirmed else None
+    if line_plans_by_page and number in line_plans_by_page:
+        plan = line_plans_by_page[number]
+        rec["diagnostics"] = page_diag
+        if plan is None:
+            rec["status"] = STATUS_NO_PLAN
+            return rec
+        axes = plan.axes
+        rec["axes"] = _pt_axes(axes.x_by_num, axes.y_by_let, None, None, axes)
+        rec["axes"]["rotation_deg"] = axes.rotation_deg
+        page_diag["window_pt"] = list(plan.window)
+        if k is None:
+            rec["status"] = STATUS_SCALE_UNCONFIRMED
+        elif not axes_only:
+            rec["sheet"]["mode"] = "vector_hatch"
+            line_ctx = Ctx(page, p, page.get_drawings(), plan.window, k, None)
+            items = line_plans.extract(line_ctx, plan, k)
+            # Не округлять узкие перешейки до 0.001 pt: это меняет топологию.
+            rec["elements"] = [
+                {"id": e.id, "class": e.cls, "details": e.details,
+                 "area_pt2": e.area_pt2, "polygons_pt": [poly_rings(e.geom)]}
+                for e in items
+            ]
+            rec["totals"] = _totals(items, None)
+            page_diag.update(line_ctx.log)
+            if not items:
+                rec["status"] = "no_elements"
+        return rec
     frame: Frame | None
     if cb_bind is not None:
         ax = cb_bind.axes
@@ -518,6 +550,7 @@ def _safe_page(
     hints: SheetHints | None = None,
     axes_only: bool = False,
     regions: Sequence[Region] | None = None,
+    line_plans_by_page: Mapping[int, line_plans.Plan | None] | None = None,
 ) -> dict[str, Any]:
     """Ошибка разбора листа — статус страницы `error`, остальные страницы разбираются."""
     try:
@@ -532,6 +565,7 @@ def _safe_page(
             coord_volume=coord_volume,
             hints=hints,
             axes_only=axes_only,
+            line_plans_by_page=line_plans_by_page,
         )
     except (ArithmeticError, LookupError, RuntimeError, TypeError, ValueError, ShapelyError) as exc:
         return {
@@ -596,6 +630,9 @@ def extract_pages(
                 "bad_scale_page", f"масштаб передан для страниц вне разбора: {stray}"
             )
         hints = load_hints(hints_path)
+        linear: dict[int, line_plans.Plan | None] = {}
+        if regions is None and cb is None and hints_path is None:
+            linear = line_plans.prepare(doc, wanted, base_params, {} if axes_only else scale_files)
         out_pages = [
             _safe_page(
                 doc,
@@ -607,6 +644,7 @@ def extract_pages(
                 hints=hints,
                 axes_only=axes_only,
                 regions=regions[n] if regions is not None else None,
+                line_plans_by_page=linear,
             )
             for n in wanted
         ]
