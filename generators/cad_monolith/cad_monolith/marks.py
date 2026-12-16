@@ -14,6 +14,7 @@ from typing import Any
 import pymupdf
 from shapely.geometry import Point
 
+from cad_monolith import page_cache
 from cad_monolith.axes import Window
 from cad_monolith.elements import El
 from cad_monolith.params import Params
@@ -26,7 +27,7 @@ def parse_marks(page: pymupdf.Page, win: Window, p: Params) -> list[Mark]:
     norm = p.mapping("mark_prefix_normalize")
     cls_by = p.mapping("mark_prefix_class")
     out: list[Mark] = []
-    for w in page.get_text("words"):
+    for w in page_cache.words(page):
         if not (win[0] <= w[0] <= win[2] and win[1] <= w[1] <= win[3]):
             continue
         m = rx.match(str(w[4]))

@@ -10,17 +10,20 @@ from typing import Literal
 
 import numpy as np
 import pymupdf
+from shapely import intersects_xy
 from shapely.geometry import Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
+from cad_monolith import page_cache
 from cad_monolith.axes import Window
 from cad_monolith.context import Ctx
 from cad_monolith.geom import polygons_of
-from cad_monolith.geometry_source import probe
+from cad_monolith.geometry_source import Paint, probe
 from cad_monolith.key_plan import KeyCorner, key_corner
 from cad_monolith.legend_hatch import HatchMatch, match_hatch
 from cad_monolith.params import Params
+from cad_monolith.primitive_review import PrimitiveReview
 from cad_monolith.raster_tiles import (
     _assemble_clean_raster,
     _extract_vertical_mask_closed_hatch,
@@ -31,6 +34,7 @@ from cad_monolith.raster_tiles import (
     _native_tile_px_per_pt,
 )
 from cad_monolith.scale import ScaleInfo
+from cad_monolith.slab_pixels import Palette, mend_seams
 from cad_monolith.vertical import run_hatch
 
 
@@ -50,6 +54,11 @@ class MaskProfile:
     support_share: float = .90
     close_px: int = 7
     open_px: int = 5
+
+    @classmethod
+    def from_params(cls, params: Params) -> MaskProfile:
+        palette = Palette.from_params(params)
+        return cls(gray_min=palette.low, gray_max=palette.high, chroma=palette.chroma)
 
     def __post_init__(self) -> None:
         if not (0 < self.gray_min < self.gray_max < 255 and 0 <= self.chroma <= 255):
@@ -83,17 +92,91 @@ class Layers:
     rings: int = 0
     key_corner: KeyCorner | None = None
     hatch_match: HatchMatch | None = None
+    raster_stats: dict[str, int | float] = field(default_factory=dict)
+    evidence: dict[str, dict[str, object]] = field(default_factory=dict)
+
+
+def _visible(
+    page: pymupdf.Page, win: Window, rate: float, shape: tuple[int, ...],
+) -> np.ndarray:
+    """Порядок печати, обрезка и прозрачность — по итоговому виду MuPDF."""
+    clip = pymupdf.Rect(win) * page.rotation_matrix
+    transform = page.derotation_matrix * pymupdf.Matrix(
+        rate, 0, 0, rate, -win[0] * rate, -win[1] * rate
+    )
+    pix = page.get_displaylist(annots=False).get_pixmap(matrix=transform, clip=clip, alpha=False)
+    if pix.x or pix.y or (pix.height, pix.width, pix.n) != shape:
+        raise ValueError("unregistered_raster")
+    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(shape)
 
 
 def _slab_tiles(
     doc: pymupdf.Document, page: pymupdf.Page, win: Window, profile: MaskProfile,
+    k: float, rate: float, layers: Layers, allowed: BaseGeometry, pen: float,
+    paints: Sequence[Paint],
 ) -> list[Polygon]:
-    arr,x,y,rate = _assemble_clean_raster(doc, page, win, 2.)
-    gray = arr.mean(axis=2,dtype=np.float32)
-    mask = ((np.ptp(arr,axis=2) <= profile.chroma) &
-            (gray >= profile.gray_min) & (gray <= profile.gray_max))
-    closed = _morph_open(_morph_close(mask,profile.close_px),profile.open_px)
-    return _mask_to_polygons(closed,x,y,rate,min_px=30,simplify_pt=.5)
+    arr, x, y, rate = _assemble_clean_raster(doc, page, win, rate)
+    palette = Palette(profile.gray_min, profile.gray_max, profile.chroma)
+    raw = palette.select(arr)
+    shape = arr.shape
+    del arr
+
+    def review(delta: np.ndarray, reason: str) -> None:
+        if not delta.any():
+            return
+        for pg in _mask_to_polygons(delta, x, y, rate, min_px=1, simplify_pt=0):
+            for part in _parts(pg.intersection(allowed)):
+                layers.review.append(Fragment("slab", reason, part))
+                if len(layers.review) > 4096:
+                    raise ValueError("raster_review_budget")
+
+    if layers.source == "mixed":
+        visible = _visible(page, win, rate, shape)
+        ink = palette.select(visible)
+        # Серые пиксели сглаживания текста и осей не являются заливкой.
+        # Добавление материала требует и видимой краски, и геометрии заливки
+        # с учётом PDF clip. Проверяем только отличающиеся пиксели полосы.
+        fills = unary_union([p.shape for p in paints if palette.low <= p.gray <= palette.high])
+        for start in range(0, len(raw), 128):
+            band = ink[start:start + 128]
+            row, col = np.nonzero(band & ~raw[start:start + 128])
+            if len(row):
+                band[row, col] = intersects_xy(
+                    fills, x + (col + .5) / rate, y + (start + row + .5) / rate
+                )
+        # Тёмные подписи и штрихи на подложке сами по себе не доказывают пустоту.
+        ink |= raw & (visible.max(axis=2) < profile.gray_min)
+        del visible
+        review(ink ^ raw, "mixed_overlay")
+        raw = ink
+    if layers.source == "single_raster" and (not raw.any() or raw.all()):
+        layers.notes.append("no_plan_contrast")
+        return []
+    # Шов — до двух пикселей у доказанного стыка. В остальных местах
+    # морфология только предлагает правку, не стирает исходную геометрию.
+    fixed = mend_seams(raw, page, win, rate, min(2, profile.close_px - 1))
+    review(fixed ^ raw, "tile_seam")
+    radius = min(math.ceil(rate * pen), math.floor(50 * rate / k))
+    close = min(profile.close_px, 2 * radius + 1)
+    opening = min(profile.open_px, 2 * radius + 1)
+    proposed = _morph_open(_morph_close(fixed, close), opening)
+    review(proposed & ~fixed, "narrow_gap")
+    review(fixed & ~proposed, "narrow_bridge")
+    layers.raster_stats.update(
+        px_per_pt=rate, close_px=close, open_px=opening, raw_px=int(raw.sum()),
+        fixed_px=int(fixed.sum()), proposed_px=int(proposed.sum()),
+    )
+    polygons = _mask_to_polygons(fixed, x, y, rate, min_px=1, simplify_pt=0.5 / rate)
+    if layers.source == "single_raster":
+        images = [box(*info["bbox"]) for info in page_cache.images(page)]
+        if not any(
+            pg.area * k**2 >= profile.min_slab_m2 * 1e6
+            and any(image.buffer(-0.5 / rate).covers(pg) for image in images)
+            for pg in polygons
+        ):
+            layers.notes.append("no_plan_contrast")
+            return []
+    return polygons
 
 
 def _vertical_tiles(
@@ -194,35 +277,61 @@ def extract(
     grid = unary_union([box(*w) for w in grids])
     q = probe(page,win)
     result = Layers(q.source)
-    if q.source not in {"tiles","vector"} or q.unsupported:
+    if q.source not in {"tiles", "single_raster", "mixed", "vector"} or q.unsupported:
         result.notes.append("unsupported_graphics")
         return result
     slabs: list[Polygon] = []
     uprights: list[Polygon] = []
     want_slab = kind != "vertical"
     want_vertical = kind in {"vertical","combined"}
-    if q.source == "tiles":
-        rate = _native_tile_px_per_pt(page,win) if want_vertical else 2.
+    if q.source != "vector":
+        rate = _native_tile_px_per_pt(page, win)
         if (win[2]-win[0])*(win[3]-win[1])*rate**2 > 100_000_000:
             result.notes.append("raster_budget")
             return result
         if want_slab:
-            slabs = _slab_tiles(doc,page,win,profile)
+            slabs = _slab_tiles(
+                doc, page, win, profile, k, rate, result, allowed,
+                max(params.nums("slab_pens_primary")), q.paints,
+            )
         if want_vertical:
             uprights = _vertical_tiles(doc,page,win,k,result.notes)
-    else:
-        if want_slab:
+    if q.source in {"vector", "mixed"}:
+        if want_slab and q.source == "vector":
             for paint in q.paints:
                 if profile.gray_min <= paint.gray <= profile.gray_max:
                     slabs.extend(_parts(paint.shape))
         if want_vertical:
-            ctx = Ctx(page,params,page.get_drawings(),win,k,None)
+            ctx = Ctx(page,params,page_cache.drawings(page),win,k,None)
             candidates = run_hatch(ctx)
             if ctx.log.get("hatch_cover_median",0) < profile.hatch_density:
-                result.notes.append("weak_hatch")
+                if not uprights:
+                    result.notes.append("weak_hatch")
             else:
-                uprights = [part for c in candidates for part in _parts(c.poly)]
+                vector = [part for c in candidates for part in _parts(c.poly)]
+                if vector and q.source == "mixed":
+                    if not uprights and "fallback_hatch" in result.notes:
+                        result.notes.remove("fallback_hatch")
+                    occupied = unary_union(vector)
+                    for part in uprights:
+                        if part.intersects(occupied) and not occupied.covers(part):
+                            result.review.append(Fragment("vertical", "mixed_overlay", part))
+                    uprights = [p for p in uprights if not p.intersects(occupied)]
+                uprights.extend(vector)
     separate(result,slabs,uprights,allowed,grid,k,profile)
+    subjects = [(f"slab_hole-{i}", pg) for i, pg in enumerate(result.openings)]
+    subjects.extend(
+        (f"review-{i}", f.shape) for i, f in enumerate(result.review)
+        if f.origin == "ring" or f.reason in {"narrow_gap", "mixed_overlay", "tile_seam"}
+    )
+    if subjects or (result.slab and PrimitiveReview.has_label(page, allowed)):
+        primitives = PrimitiveReview(page, win, allowed)
+        if primitives.edges or primitives.labels:
+            for frame in primitives.missing(unary_union(result.slab), unary_union(result.vertical)):
+                subjects.append((f"review-{len(result.review)}", frame))
+                result.review.append(Fragment("slab", "missing_opening", frame))
+            for key, shape in subjects:
+                result.evidence[key] = primitives.evidence(shape, min(1.25, 25 / k))
     if want_slab and not result.slab:
         result.notes.append("missing_slab")
     if want_vertical and not result.vertical:
@@ -234,7 +343,7 @@ def _vertical_samples(page: pymupdf.Page) -> list[tuple[int,Window]]:
     """Образцы слева от явного описания вертикалей. ROI может задеть легенду."""
     paints = probe(page, tuple(page.rect * page.derotation_matrix)).paints
     samples: list[tuple[int,Window]] = []
-    for block in page.get_text("dict", flags=0)["blocks"]:
+    for block in page_cache.blocks(page, flags=0):
         for line in block.get("lines", []):
             text = " ".join(s["text"] for s in line["spans"]).strip().lower()
             if not re.match(r"^[-–—]\s*монолитные\s+(?:железобетон+ые\s+)?"
@@ -261,7 +370,7 @@ def roof_pair(page: pymupdf.Page, windows: list[Window]) -> tuple[Window,Window]
         return None
     slabs: set[Window] = set()
     parapets: set[Window] = set()
-    for block in page.get_text("dict", flags=0)["blocks"]:
+    for block in page_cache.blocks(page, flags=0):
         for line in block.get("lines", []):
             text = " ".join(s["text"] for s in line["spans"]).strip().lower()
             owners = [w for w in windows if pymupdf.Rect(line["bbox"]) in pymupdf.Rect(w)]

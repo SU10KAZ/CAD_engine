@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import pymupdf
 from shapely.geometry import Polygon, box
 
+from cad_monolith import page_cache
 from cad_monolith.plan_evidence import LEVEL, Line, Rect
 
 
@@ -30,7 +31,7 @@ class Evidence:
 def _edges(page: pymupdf.Page, win: Rect) -> set[Rect]:
     result: set[Rect] = set()
     clip = pymupdf.Rect(win)
-    for path in page.get_drawings():
+    for path in page_cache.drawings(page, clip=clip):
         if path["type"] not in ("s", "fs") or not 0 < path["width"] <= 0.6:
             continue
         for item in path["items"]:
@@ -101,7 +102,7 @@ def slab_frames(
     """Сохранять локальное свидетельство, не назначая толщину всей заливке."""
     lines = [
         Line("".join(s["text"] for s in line["spans"]).strip(), line["bbox"])
-        for block in page.get_text("dict", flags=0)["blocks"]
+        for block in page_cache.blocks(page, flags=0)
         for line in block.get("lines", [])
     ]
     local = [s for s in lines if s.inside(win) and not any(s.overlaps(e) for e in excluded)]

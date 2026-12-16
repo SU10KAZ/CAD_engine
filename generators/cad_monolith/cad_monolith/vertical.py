@@ -19,6 +19,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize, unary_union
 from shapely.strtree import STRtree
 
+from cad_monolith import page_cache
 from cad_monolith.build import Comp, build_elements
 from cad_monolith.context import Ctx
 from cad_monolith.elements import (
@@ -223,7 +224,7 @@ def _recover_unhatched_walls(
     acc_union = unary_union(accepted)
     word_pts = [
         Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2)
-        for w in ctx.page.get_text("words")
+        for w in page_cache.words(ctx.page)
         if ctx.win[0] <= (w[0] + w[2]) / 2 <= ctx.win[2]
         and ctx.win[1] <= (w[1] + w[3]) / 2 <= ctx.win[3]
     ]
@@ -295,7 +296,7 @@ def _recover_unhatched_walls(
 def find_legend(ctx: Ctx) -> list[dict[str, Any]]:
     """Образцы «Условных обозначений»: заливки-прямоугольники справа от строк."""
     p, page = ctx.p, ctx.page
-    ws = page.get_text("words")
+    ws = page_cache.words(page)
     head = [w for w in ws if str(w[4]).startswith(p.text("legend_header_prefix"))]
     if not head:
         return []

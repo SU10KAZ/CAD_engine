@@ -6,6 +6,7 @@ import pymupdf
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import polygonize, unary_union
 
+from cad_monolith import page_cache
 from cad_monolith.axes import Window
 
 
@@ -39,7 +40,7 @@ def key_corner(page: pymupdf.Page, slab: Polygon, exclusion: Window) -> KeyCorne
     clip = pymupdf.Rect(exclusion)
     heavy: list[LineString] = []
     outline = False
-    for path in page.get_drawings():
+    for path in page_cache.drawings(page):
         if (
             path["type"] != "s"
             or path["stroke_opacity"] != 1
@@ -78,7 +79,7 @@ def key_corner(page: pymupdf.Page, slab: Polygon, exclusion: Window) -> KeyCorne
     cells = list(polygonize(strokes))
     if not 3 <= len(cells) <= 32 or unary_union(cells).buffer(1).geom_type != "Polygon":
         return None
-    words = page.get_text("words", clip=clip)
+    words = page_cache.words(page, clip=clip)
     if len(words) > 1024:
         return None
     labels: list[str] = []

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,6 +56,9 @@ PROFILE_OPTIONAL_HINTS: Final[frozenset[str]] = frozenset(
     {
         "hatch_target_angle_deg",
         "hatch_target_pen_pt",
+        "slab_gray_min",
+        "slab_gray_max",
+        "slab_chroma",
     }
 )
 
@@ -166,10 +170,14 @@ def validate_profile(
             )
         if val is None:
             continue
-        if isinstance(val, bool) or not isinstance(val, int | float):
+        if isinstance(val, bool) or not isinstance(val, int | float) or not math.isfinite(val):
             raise MonolithError("profile_invalid", f"подсказка {key}: ожидалось число")
+        if key.startswith("slab_") and (not 0 <= val <= 255 or int(val) != val):
+            raise MonolithError("profile_invalid", f"подсказка {key}: ожидался канал 0…255")
         hints[key] = float(val)
 
+    if not 0 < hints.get("slab_gray_min", 205) < hints.get("slab_gray_max", 243) < 255:
+        raise MonolithError("profile_invalid", "неверный диапазон заливки плиты")
     return overrides, hints, name.strip(), str(source)
 
 

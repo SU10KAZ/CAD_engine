@@ -21,6 +21,7 @@ from typing import Any, Final
 
 import pymupdf
 
+from cad_monolith import page_cache
 from cad_monolith.params import Params
 
 Word = tuple[float, float, float, float, str]
@@ -80,7 +81,7 @@ class Frame:
 
 
 def words(page: pymupdf.Page) -> list[Word]:
-    return [(w[0], w[1], w[2], w[3], str(w[4])) for w in page.get_text("words")]
+    return [w[:5] for w in page_cache.words(page)]
 
 
 def _cx(w: Word) -> float:
@@ -92,17 +93,9 @@ def _cy(w: Word) -> float:
 
 
 def plan_words(page: pymupdf.Page, region_norm: Window | None) -> list[Word]:
-    ws = words(page)
     if region_norm is None:
-        return ws
-    left, top, right, bottom = region_norm
-    rect, matrix = page.rect, page.rotation_matrix
-    selected = []
-    for w in ws:
-        center = pymupdf.Point(_cx(w), _cy(w)) * matrix
-        if left <= center.x / rect.width <= right and top <= center.y / rect.height <= bottom:
-            selected.append(w)
-    return selected
+        return words(page)
+    return [w[:5] for w in page_cache.region_words(page, region_norm)]
 
 
 def _parse_digit_axis(text: str, p: Params, suffix: str | None = None) -> tuple[int, str] | None:

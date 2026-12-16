@@ -18,6 +18,7 @@ from typing import Any, Final
 
 import pymupdf
 
+from cad_monolith import page_cache
 from cad_monolith.axes import GOST_AXIS_LETTERS, PlanNotFoundError, locate_plan
 from cad_monolith.errors import MonolithError
 from cad_monolith.params import Params, load_params
@@ -68,7 +69,7 @@ def _detect_kind_extended(
     extra_alts = "|".join(re.escape(k) for k in _EXTRA_TITLE_KIND)
     rx = re.compile(rf"(?:Схема расположения|План|план)\s+({extra_alts})", re.IGNORECASE)
     cands: list[tuple[float, str, str]] = []
-    for b in page.get_text("dict")["blocks"]:
+    for b in page_cache.blocks(page):
         for line in b.get("lines", []):
             spans = line["spans"]
             if not spans:
@@ -136,7 +137,7 @@ def _probe_page(page: pymupdf.Page, number: int, p: Params) -> dict[str, Any]:
     except PlanNotFoundError as exc:
         axes_info = {"found": False, "reason": str(exc)}
 
-    drawings = page.get_drawings(extended=True)
+    drawings = page_cache.drawings(page, extended=True)
     pen_total: dict[float, float] = collections.defaultdict(float)
     pen_ortho: dict[float, float] = collections.defaultdict(float)
     pen_count: collections.Counter[float] = collections.Counter()
@@ -212,7 +213,7 @@ def _probe_page(page: pymupdf.Page, number: int, p: Params) -> dict[str, Any]:
 
     words_in_win = [
         str(w[4])
-        for w in page.get_text("words")
+        for w in page_cache.words(page)
         if win[0] <= (w[0] + w[2]) / 2 <= win[2] and win[1] <= (w[1] + w[3]) / 2 <= win[3]
     ]
     thickness_hits: dict[str, list[str]] = {}
@@ -254,6 +255,7 @@ def draft_profile_from_probe(probe: dict[str, Any], base: Params, name: str) -> 
     max_digit_val: int = 0
     thickness_counter: collections.Counter[str] = collections.Counter()
     extra_phrases: dict[str, str] = {}
+    slab_shades: list[int] = []
 
     for sp in probe["pages"]:
         ep = sp.get("extra_title_phrase")
@@ -291,6 +293,22 @@ def draft_profile_from_probe(probe: dict[str, Any], base: Params, name: str) -> 
                     overrides["hatch_pen_max"] = round(float(top_h["pen_pt"]) + 0.08, 2)
 
         if sp["kind"] == "horizontal" and sp["top_pens"]:
+            # Только доминирующий нейтральный фон нескольких планов. Конкурирующие
+            # тона, образцы легенды и штриховка не задают палитру всего тома.
+            fills = sorted(
+                (
+                    (float(f["bbox_area_pt2"]), round(255 * f["color"][0]))
+                    for f in sp.get("top_fills", [])
+                    if f["color"] and max(f["color"]) - min(f["color"]) <= .01
+                    and .60 <= f["color"][0] <= .96
+                ),
+                reverse=True,
+            )
+            if fills and sp.get("page_size_pt"):
+                width, height = sp["page_size_pt"]
+                area, tone = fills[0]
+                if area >= width * height * .1 and area > 4 * sum(a for a, _ in fills[1:]):
+                    slab_shades.append(tone)
             # Контур плиты: наиболее заметные толстые ортогональные перья (>= 0.45 pt).
             thick_ortho = [
                 (float(pen["pen_pt"]), float(pen["total_len_pt"]))
@@ -307,6 +325,13 @@ def draft_profile_from_probe(probe: dict[str, Any], base: Params, name: str) -> 
                     if min_len <= base.num("slab_pen_probe_len_pt"):
                         overrides["slab_pen_probe_len_pt"] = round(max(10.0, min_len * 0.25), 1)
 
+    if (
+        len(slab_shades) >= 2
+        and max(slab_shades) - min(slab_shades) <= 5
+        and (max(slab_shades) < 205 or min(slab_shades) > 243)
+    ):
+        hints["slab_gray_min"] = min(slab_shades) - 5
+        hints["slab_gray_max"] = max(slab_shades) + 5
     if all_letters:
         ordered = [ch for ch in GOST_AXIS_LETTERS if ch in all_letters] + [
             ch for ch in all_letters if ch not in GOST_AXIS_LETTERS

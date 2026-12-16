@@ -22,6 +22,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import linemerge, polygonize, unary_union
 from shapely.strtree import STRtree
 
+from cad_monolith import page_cache
 from cad_monolith.beams import find_beams
 from cad_monolith.context import Ctx
 from cad_monolith.elements import SLAB, SLAB_HOLE, El
@@ -71,7 +72,7 @@ def _close_gaps(net: BaseGeometry, p: Params) -> list[LineString]:
 def find_labels(ctx: Ctx, elev_regex: str) -> list[Label]:
     """Подписи зон: слово t=NNN или строка «тщ./толщ. плиты NNN мм» и отметка над ней."""
     p, win = ctx.p, ctx.win
-    ws = [(w[0], w[1], w[2], w[3], str(w[4])) for w in ctx.page.get_text("words")]
+    ws = [w[:5] for w in page_cache.words(ctx.page)]
     rt = re.compile(p.text("label_t_regex"))
     re_elev = re.compile(elev_regex)
     re_conc = re.compile(p.text("label_concrete_regex"))
@@ -111,7 +112,7 @@ def find_labels(ctx: Ctx, elev_regex: str) -> list[Label]:
         out.append({"t_mm": int(m.group(1)), "elev": elev, "concrete": conc, "pt": pt})
         seen_pts.append((cx, cy))
 
-    for b in ctx.page.get_text("dict")["blocks"]:
+    for b in page_cache.blocks(ctx.page):
         for line in b.get("lines", []):
             spans = line.get("spans") or []
             if not spans:

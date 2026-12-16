@@ -14,8 +14,9 @@ from shapely.geometry import LineString, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize
 
-from cad_monolith.axes import Axes, DashTracks, Window, snap_axes, words
-from cad_monolith.axis_markers import Evidence, refine
+from cad_monolith import page_cache
+from cad_monolith.axes import Axes, DashTracks, Window, Word, snap_axes, words
+from cad_monolith.axis_markers import Bubble, Evidence, Marks, circles, refine, region_marks
 from cad_monolith.context import Ctx
 from cad_monolith.elements import SLAB, SLAB_HOLE, El
 from cad_monolith.geom import polygons_of
@@ -23,19 +24,65 @@ from cad_monolith.hatch_family import HatchStyle, family_style, leading_style
 from cad_monolith.opening_marks import Stroke, shaft_marks, stair_runs
 from cad_monolith.params import Params
 from cad_monolith.plan_masks import Layers, MaskProfile, separate
-from cad_monolith.prefix_grid import isolate_prefix, polygon_marks, prefix_grid
+from cad_monolith.prefix_grid import closed_ring, isolate_prefix, polygon_marks, prefix_grid
 from cad_monolith.scale import load_scale
 from cad_monolith.stroke_contacts import round_contacts
 from cad_monolith.vertical import run_hatch
 
-TITLE = re.compile(r"схема\s+расположения\s+несущих\s+конструкций\b", re.I)
+_SCHEME = re.compile(r"\bсхема\s+расположения\s+несущих\s+конструкций\b", re.I)
+_PLAN = re.compile(r"\bплан\s+несущих\s+конструкций\b", re.I)
+TITLE = re.compile(f"{_SCHEME.pattern}|{_PLAN.pattern}", re.I)
+_DOT = re.compile(r"([0-9]{1,3})\.([А-Я]|[1-9][0-9]?)")
+
+
+def roof_floor_conflict(text: str) -> bool:
+    # В PDF жирный заголовок бывает записан дважды с разрывом после каждого слова.
+    normalized = re.sub(r"\b(\w+)(?:\s+\1\b)+", r"\1", text.casefold())
+    return bool(
+        re.search(r"\bплан\s+несущих\s+конструкций\s+кровли\b", normalized)
+        and re.search(r"\bплан\s+несущих\s+конструкций\s+\d+\s*(?:-го)?\s*этажа\b",
+                      normalized)
+    )
+
+
+def _dot_words(ws: list[Word]) -> list[Word]:
+    """Временная запись для prefix_grid. Дробные числа без ряда букв не подходят."""
+    groups: dict[str, set[str]] = defaultdict(set)
+    result: list[Word] = []
+    for x0, y0, x1, y1, name in ws:
+        if match := _DOT.fullmatch(name):
+            groups[match[1]].add(match[2])
+            result.append((x0, y0, x1, y1, name.replace(".", "/")))
+    if len(groups) != 1:
+        return []
+    labels = next(iter(groups.values()))
+    if sum(s.isdigit() for s in labels) < 4 or sum(s.isalpha() for s in labels) < 4:
+        return []
+    return result
+
+
+def _dot_marks(paths: Sequence[Mapping[str, object]], ws: list[Word], clip: Window) -> Marks:
+    rings = circles(paths)
+    for path in paths:
+        items, rect = path.get("items"), path.get("rect")
+        if (path.get("type") != "s" or not isinstance(rect, pymupdf.Rect)
+                or not isinstance(items, list) or not 12 <= len(items) <= 128
+                or any(item[0] != "l" for item in items)):
+            continue
+        ring = Bubble((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2, rect.width / 2)
+        if closed_ring(ring, (((a.x, a.y), (b.x, b.y)) for _, a, b in items)):
+            rings.append(ring)
+    return region_marks(ws, rings, clip)
 
 
 def is_line_plan(page: pymupdf.Page) -> bool:
     # Исключить оглавления со списком названий, но без марок двух направлений.
-    if not TITLE.search(page.get_text()):
+    if not TITLE.search(page_cache.text(page)):
         return False
-    labels = {w[4] for w in words(page)}
+    ws = words(page)
+    if not _SCHEME.search(page_cache.text(page)):
+        return bool(_dot_words(ws))
+    labels = {w[4] for w in ws}
     return (
         sum(bool(re.fullmatch(r"\d+/[А-ЯA-Z]", s)) for s in labels) >= 3
         and sum(bool(re.fullmatch(r"\d+/\d+", s)) for s in labels) >= 3
@@ -53,12 +100,16 @@ class Plan:
 
 
 def locate(page: pymupdf.Page, p: Params) -> Plan | None:
-    paths = page.get_drawings(extended=True)
+    paths = page_cache.drawings(page, extended=True)
     rect = page.rect * page.derotation_matrix
     clip = (rect.x0, rect.y0, rect.x1, rect.y1)
-    marks = polygon_marks(paths, words(page), clip)
+    ws = words(page)
+    dotted = [] if _SCHEME.search(page_cache.text(page)) else _dot_words(ws)
+    marks = _dot_marks(paths, dotted, clip) if dotted else polygon_marks(paths, ws, clip)
     grid = prefix_grid(marks, p)
     if not grid:
+        if dotted:
+            return None
         single = isolate_prefix(marks, p)
         if not single:
             return None
@@ -70,6 +121,10 @@ def locate(page: pymupdf.Page, p: Params) -> Plan | None:
     labels = set(grid.x_labels.values()) | set(grid.y_labels.values())
     if labels != matched or matched != set(marks):
         return None
+    if dotted:
+        grid = replace(grid,
+                       x_labels={n: s.replace("/", ".") for n, s in grid.x_labels.items()},
+                       y_labels={n: s.replace("/", ".") for n, s in grid.y_labels.items()})
     xs, ys = list(x.values()), list(y.values())
     if grid.rotation_deg == 90:
         xs, ys = ys, xs
@@ -88,7 +143,7 @@ def prepare(
     doc: pymupdf.Document, pages: Sequence[int], params: Params, scales: Mapping[int, Path]
 ) -> dict[int, Plan | None]:
     plans: dict[int, Plan | None] = {}
-    votes: dict[tuple[int, int, str | None], dict[int, HatchStyle | None]] = defaultdict(dict)
+    votes: dict[tuple[int, int, str | None, bool], dict[int, HatchStyle | None]] = defaultdict(dict)
     for n in pages:
         page = doc[n - 1]
         if not is_line_plan(page):
@@ -101,8 +156,11 @@ def prepare(
             plans[n] = plan
             scale = load_scale(scales.get(n), params)
             if scale.confirmed:
-                key = (page.rotation, plan.axes.rotation_deg, plan.axes.building_suffix)
-                ctx = Ctx(page, params, page.get_drawings(), plan.window, scale.mm_per_pt, None)
+                dotted = any("." in name for name in plan.axes.x_labels.values())
+                key = (page.rotation, plan.axes.rotation_deg, plan.axes.building_suffix, dotted)
+                ctx = Ctx(
+                    page, params, page_cache.drawings(page), plan.window, scale.mm_per_pt, None
+                )
                 votes[key][n] = leading_style(ctx)
         except (ArithmeticError, LookupError, RuntimeError, ValueError, ShapelyError):
             plans[n] = None

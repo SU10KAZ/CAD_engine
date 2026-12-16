@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Final
 
@@ -19,12 +20,13 @@ import pymupdf
 from shapely.errors import ShapelyError
 from shapely.geometry import box as shapely_box
 
-from cad_monolith import axis_markers, line_plans, plan_masks
+from cad_monolith import axis_markers, geometry_source, line_plans, page_cache, plan_masks
 from cad_monolith.axes import (
     Axes,
     DashTracks,
     Frame,
     PlanNotFoundError,
+    Window,
     locate_plan,
     locate_region_axes,
     make_frame,
@@ -113,7 +115,7 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
     index = False
 
     flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
-    for b in page.get_text("dict", flags=flags)["blocks"]:
+    for b in page_cache.blocks(page, flags=flags):
         for line in b.get("lines", []):
             spans = line["spans"]
             if not spans:
@@ -153,9 +155,37 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
         _, title, kind = max(fragments)
         return kind, title
     if line_plans.is_line_plan(page):
-        return "combined", next((t for t in page.get_text().splitlines()
+        return "combined", next((t for t in page_cache.text(page).splitlines()
                                  if line_plans.TITLE.search(t)), None)
     return None, None
+
+
+def _filled_plan(layers: plan_masks.Layers, net: Window) -> bool:
+    """Мелкие разрозненные заливки на плане не доказывают контур перекрытия."""
+    if layers.source != "vector" or layers.notes or len(layers.slab) != 1:
+        return False
+    grid = shapely_box(*net)
+    slab = layers.slab[0]
+    return grid.area > 0 and slab.intersection(grid).area >= 0.45 * grid.area
+
+
+def _layer_items(layers: plan_masks.Layers, kind: str) -> list[El]:
+    cls = FOUNDATION if kind == "foundation" else SLAB
+    items = [El(f"s{i}", cls, shape) for i, shape in enumerate(layers.slab, 1)]
+    items.extend(El(f"v{i}", "vertical", g) for i, g in enumerate(layers.vertical, 1))
+    openings = [El(f"h{i}", SLAB_HOLE, g) for i, g in enumerate(layers.openings, 1)]
+    reviews = [
+        El(f"r{i}", "review", f.shape, {"origin": f.origin, "reason": f.reason})
+        for i, f in enumerate(layers.review, 1)
+    ]
+    for group in (openings, reviews):
+        for index, item in enumerate(group):
+            proof = layers.evidence.get(f"{item.cls}-{index}")
+            if proof:
+                item.details["primitive_review"] = proof
+                item.details["primitive_suggestion"] = proof["suggestion"]
+        items.extend(group)
+    return items
 
 
 def _mask_items(items: Sequence[El]) -> list[dict[str, object]]:
@@ -315,7 +345,7 @@ def process_page(
         if kind is None:
             rec["status"] = STATUS_KIND_UNKNOWN
             return rec
-        drawings = page.get_drawings(extended=True)
+        drawings = page_cache.drawings(page, extended=True)
         mode = {
             "vertical": None,
             "horizontal": "slab",
@@ -339,18 +369,40 @@ def process_page(
             rec["status"] = STATUS_NO_PLAN
             return rec
         axes = plan.axes
+        conflict = line_plans.roof_floor_conflict(page_cache.text(page))
+        if conflict:
+            rec["sheet"].update(title=None, title_elevations=[])
+            page_diag["line_warning"] = "roof_floor_conflict"
         rec["axes"] = _pt_axes(axes.x_by_num, axes.y_by_let, None, None, axes)
         rec["axes"]["rotation_deg"] = axes.rotation_deg
         page_diag["window_pt"] = list(plan.window)
         if k is None:
             rec["status"] = STATUS_SCALE_UNCONFIRMED
         elif not axes_only:
-            rec["sheet"]["mode"] = "vector_hatch"
-            line_ctx = Ctx(page, p, page.get_drawings(), plan.window, k, None)
-            items = line_plans.extract(line_ctx, plan, k)
+            if any("." in name for name in axes.x_labels.values()) and not plan.style:
+                rec["sheet"]["mode"] = "vector_fill"
+                layers = plan_masks.extract(
+                    doc, page, plan.window, [], [plan.net], [scale], "combined", p,
+                    plan_masks.MaskProfile.from_params(p),
+                )
+                page_diag["mask_notes"] = layers.notes
+                items = _layer_items(layers, "combined") if _filled_plan(layers, plan.net) else []
+                page_diag["line_warning"] = "check_plan_fill" if items else "incomplete_plan_fill"
+            else:
+                rec["sheet"]["mode"] = "vector_hatch"
+                line_ctx = Ctx(page, p, page_cache.drawings(page), plan.window, k, None)
+                items = line_plans.extract(line_ctx, plan, k)
+                page_diag.update(line_ctx.log)
+            if conflict:
+                # Полоса по краю кровли может оказаться парапетом. Сохраняем
+                # геометрию, но не считаем её вертикалями очередного этажа.
+                page_diag["line_warning"] = "roof_floor_conflict"
+                items = [
+                    El(el.id, "review", el.geom, {**el.details, "reason": "roof_floor_conflict"})
+                    if el.cls == "vertical" else el for el in items
+                ]
             rec["elements"] = _mask_items(items)
             rec["totals"] = _totals(items, None)
-            page_diag.update(line_ctx.log)
             if not items:
                 rec["status"] = "no_elements"
         return rec
@@ -396,7 +448,7 @@ def process_page(
             rec["diagnostics"]["reason"] = str(exc)
             return rec
         if axes_only:
-            drawings = page.get_drawings(extended=True)
+            drawings = page_cache.drawings(page, extended=True)
         ax_x, ax_y = snap_axes(ax, drawings, p)
         frame = make_frame(
             ax_x,
@@ -423,7 +475,9 @@ def process_page(
             rec["diagnostics"]["scale_note"] = scale.reason
         return rec
 
-    if title and any(pattern.match(title) for pattern, _ in _FRAGMENT_TITLES):
+    fragment = bool(title and any(pattern.match(title) for pattern, _ in _FRAGMENT_TITLES))
+    bounds = win
+    if fragment:
         # На фрагментах ряд марок нередко сверху, а граница плиты выходит за
         # последнюю ось. Окно поиска осей не должно становиться срезом плиты.
         rec["diagnostics"] = page_diag
@@ -431,29 +485,46 @@ def process_page(
         if k is None:
             rec["status"] = STATUS_SCALE_UNCONFIRMED
             return rec
+        rect = page.rect * page.derotation_matrix
+        bounds = (rect.x0, rect.y0, rect.x1, rect.y1)
+
+    # Штриховка и одиночная векторная заливка могут не дать двух Paint.
+    # Без растра их по-прежнему проверяют профильные векторные алгоритмы.
+    source = None
+    if not fragment and k is not None and page_cache.images(page):
+        probe = geometry_source.probe(page, bounds)
+        if probe.tile_count:
+            source = probe.source
+    if fragment or source in {"mixed", "single_raster", "unknown"}:
+        rec["diagnostics"] = page_diag
+        rec["sheet"]["mode"] = source
         x, y = list(ax_x.values()), list(ax_y.values())
         if ax.rotation_deg == 90:
             x, y = y, x
         grid = (min(x), min(y), max(x), max(y))
-        rect = page.rect * page.derotation_matrix
-        bounds = (rect.x0, rect.y0, rect.x1, rect.y1)
-        page_diag["window_pt"] = list(grid)
-        layers = plan_masks.extract(
-            doc, page, bounds, hints.exclude_bboxes_pt if hints else [],
-            [grid], [scale], kind, p, plan_masks.MaskProfile(),
+        if fragment:
+            page_diag["window_pt"] = list(grid)
+        profile = plan_masks.MaskProfile.from_params(p)
+        page_diag.update(source=source, profile=asdict(profile))
+        notes_key = "fragment_notes" if fragment else "mask_notes"
+        try:
+            layers = plan_masks.extract(
+                doc, page, bounds, hints.exclude_bboxes_pt if hints else [],
+                [grid], [scale], kind, p, profile,
+            )
+        except ValueError as exc:
+            rec["status"] = "no_elements"
+            page_diag[notes_key] = [str(exc)]
+            return rec
+        rec["sheet"]["mode"] = {"vector": "vector_fill", "tiles": "revit_raster_tiles"}.get(
+            layers.source, layers.source
         )
-        page_diag["fragment_notes"] = layers.notes
+        page_diag.update(source=layers.source, raster=layers.raster_stats)
+        page_diag[notes_key] = layers.notes
         if layers.notes:
             rec["status"] = "no_elements"
             return rec
-        cls = FOUNDATION if kind == "foundation" else SLAB
-        items = [El(f"s{i}", cls, shape) for i, shape in enumerate(layers.slab, 1)]
-        items.extend(El(f"v{i}", "vertical", g) for i, g in enumerate(layers.vertical, 1))
-        items.extend(El(f"h{i}", SLAB_HOLE, g) for i, g in enumerate(layers.openings, 1))
-        items.extend(
-            El(f"r{i}", "review", f.shape, {"origin": f.origin, "reason": f.reason})
-            for i, f in enumerate(layers.review, 1)
-        )
+        items = _layer_items(layers, kind)
         rec["elements"] = _mask_items(items)
         rec["totals"] = _totals(items, None)
         return rec
@@ -461,7 +532,7 @@ def process_page(
     ctx = Ctx(page, p, drawings, win, k, frame, {}, title)
     ctx.log.update(page_diag)
     holes: list[El] = []
-    if k is not None and has_revit_raster_tiles(page, win):
+    if k is not None and source == "tiles" and has_revit_raster_tiles(page, win):
         elements, holes, r_diag = extract_raster_tiles(
             doc, page, kind, win, k, p, rot90=(ax.rotation_deg == 90), hints=hints
         )
@@ -522,6 +593,9 @@ def process_page(
         h.out(to_mm, k) for h in holes if h.cls == SLAB_HOLE
     ]
     rec["totals"] = _totals(elements + holes, k)
+    if k is not None and source != "tiles" and not elements:
+        rec["status"] = "no_elements"
+        ctx.log["reason"] = "no_elements"
     rec["assumptions"] = _assumptions(ctx, elements, holes)
     rec["diagnostics"] = ctx.log
     if not scale.confirmed:
@@ -536,7 +610,7 @@ def process_page(
 def _region_page(
     page: pymupdf.Page, number: int, p: Params, regions: Sequence[Region],
 ) -> dict[str, object]:
-    drawings = page.get_drawings(extended=True)
+    drawings = page_cache.drawings(page, extended=True)
     rings = axis_markers.circles(drawings)
 
     def snapped(grid: Axes, clip_pt: Region, evidence: axis_markers.Evidence) -> dict[str, object]:

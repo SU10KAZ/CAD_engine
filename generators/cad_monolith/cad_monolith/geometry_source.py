@@ -11,6 +11,7 @@ from shapely.geometry import Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
+from cad_monolith import page_cache
 from cad_monolith.axes import Window
 
 type Point = tuple[float, float]
@@ -32,13 +33,16 @@ class Probe:
     paints: list[Paint]
     unsupported: int
     invalid_light_fills: int = 0
+    has_overlay: bool = False
 
     @property
     def source(self) -> str:
-        tiles = self.tile_count >= 2 and self.tile_coverage >= .25
+        tiles = self.tile_count >= 1 and self.tile_coverage >= .25
         vector = sum(1 for p in self.paints if p.shape.area >= 20) >= 2
         if tiles:
-            return "mixed" if vector else "tiles"
+            if self.paints or self.has_overlay:
+                return "mixed"
+            return "tiles" if self.tile_count > 1 else "single_raster"
         return "vector" if vector else "unknown"
 
 
@@ -86,7 +90,7 @@ def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) ->
     if win[0] >= win[2] or win[1] >= win[3]:
         raise ValueError("empty_window")
     tiles = []
-    for info in page.get_image_info():
+    for info in page_cache.images(page):
         rect = pymupdf.Rect(info["bbox"])
         if min(rect.width, rect.height) < MIN_TILE:
             continue
@@ -96,8 +100,9 @@ def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) ->
     paints: list[Paint] = []
     unsupported = 0
     invalid_light_fills = 0
+    overlay = False
     stack: list[tuple[int, BaseGeometry | None]] = []
-    for path in page.get_drawings(extended=True):
+    for path in page_cache.drawings(page, extended=True):
         level = path["level"]
         while stack and stack[-1][0] >= level:
             stack.pop()
@@ -105,6 +110,8 @@ def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) ->
             stack.append((level, _clip(path["items"], path.get("even_odd", False))))
             continue
         color = path.get("fill")
+        if tiles and color and pymupdf.Rect(path["rect"]).intersects(pymupdf.Rect(win)):
+            overlay = True
         if not color or max(color)-min(color) > .01 or not .2 < color[0] < .99:
             continue
         full = box(*path["rect"])
@@ -135,4 +142,4 @@ def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) ->
         if shape.area > 0:
             paints.append(Paint(round(color[0]*255), bounds, shape, bool(stack)))
     return Probe(len(tiles), unary_union(tiles).area/region.area, paints, unsupported,
-                 invalid_light_fills)
+                 invalid_light_fills, overlay)

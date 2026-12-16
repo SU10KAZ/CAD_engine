@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pymupdf
 
+from cad_monolith import page_cache
 from cad_monolith.params import Params
 
 STATUS_CONFIRMED = "confirmed"
@@ -97,7 +98,7 @@ def load_scale(path: Path | None, p: Params) -> ScaleInfo:
 def printed_scale_check(page: pymupdf.Page, scale: ScaleInfo, p: Params) -> dict[str, object]:
     """Подписи «М 1:NN» листа против масштаба движка. Только проверка: масштаб не меняет."""
     rx = re.compile(p.text("printed_scale_regex"))
-    found = sorted({int(m.group(1)) for m in rx.finditer(str(page.get_text("text")))})
+    found = sorted({int(m.group(1)) for m in rx.finditer(page_cache.text(page))})
     out: dict[str, object] = {"printed_denominators": found, "engine_denominator": None}
     if scale.mm_per_pt is None:
         out["matches_any"] = None

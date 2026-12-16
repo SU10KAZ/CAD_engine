@@ -14,19 +14,22 @@ from __future__ import annotations
 import collections
 import math
 import re
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
 import pymupdf
-from PIL import Image, ImageFilter
+from PIL import Image
 from shapely.geometry import MultiPoint, Point, Polygon
 from shapely.ops import unary_union, voronoi_diagram
 
+from cad_monolith import page_cache
 from cad_monolith.classify import classify_shape
 from cad_monolith.elements import CORE, FOUNDATION, SLAB, SLAB_HOLE, WALL, El
 from cad_monolith.geom import parts_of
 from cad_monolith.hints import SheetHints
 from cad_monolith.params import Params
+from cad_monolith.slab_pixels import Palette, mend_seams
 
 _MULTILINE_SLAB_T_RE = re.compile(
     r"(?:толщ\.|тщ\.)\s*плиты\s*(\d{2,4})(?:\s*мм)?", re.IGNORECASE
@@ -42,7 +45,7 @@ def has_revit_raster_tiles(
     win_area = max(1.0, (wx1 - wx0) * (wy1 - wy0))
     tile_count = 0
     covered_area = 0.0
-    for info in page.get_image_info(xrefs=True):
+    for info in page_cache.images(page):
         bx0, by0, bx1, by1 = info["bbox"]
         if (bx1 - bx0) < 60.0 or (by1 - by0) < 60.0:
             continue
@@ -64,7 +67,7 @@ def _native_tile_px_per_pt(
     """Вычисляет нативное разрешение (px/pt) крупных растровых тайлов Revit в окне `win`."""
     wx0, wy0, wx1, wy1 = win
     rates: list[float] = []
-    for info in page.get_image_info(xrefs=True):
+    for info in page_cache.images(page):
         bx0, by0, bx1, by1 = info["bbox"]
         w_pt = bx1 - bx0
         h_pt = by1 - by0
@@ -94,18 +97,35 @@ def _assemble_clean_raster(
     wx0, wy0, wx1, wy1 = win
     cw = max(1, math.ceil((wx1 - wx0) * px_per_pt))
     ch = max(1, math.ceil((wy1 - wy0) * px_per_pt))
+    if cw * ch > 100_000_000:
+        raise ValueError("raster_budget")
     canvas = Image.new("RGB", (cw, ch), (255, 255, 255))
+    masks = {item[0]: item[1] for item in page.get_images() if item[1]}
 
-    for info in page.get_image_info(xrefs=True):
+    for info in page_cache.images(page, xrefs=True):
         bx0, by0, bx1, by1 = info["bbox"]
         if (bx1 - bx0) < 60.0 or (by1 - by0) < 60.0:
             continue
         if bx1 < wx0 or bx0 > wx1 or by1 < wy0 or by0 > wy1:
             continue
-        pix = pymupdf.Pixmap(doc, info["xref"])
-        if pix.n > 3:
+        tw = max(1, round((bx1 - bx0) * px_per_pt))
+        th = max(1, round((by1 - by0) * px_per_pt))
+        if max(tw * th, info["width"] * info["height"]) > 100_000_000:
+            raise ValueError("raster_budget")
+        xref = info["xref"]
+        if not xref:
+            raise ValueError("inline_tile")
+        pix = pymupdf.Pixmap(doc, xref)
+        if pix.colorspace is None:
+            raise ValueError("stencil_tile")
+        if pix.colorspace.n != 3:
             pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-        im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        if xref in masks and not pix.alpha:
+            pix = pymupdf.Pixmap(pix, pymupdf.Pixmap(doc, masks[xref]))
+        # Буфер MuPDF содержит предумноженную альфу (RGBa, не RGBA).
+        im = Image.frombytes("RGBa" if pix.alpha else "RGB", (pix.width, pix.height), pix.samples)
+        if pix.alpha:
+            im = im.convert("RGBA")
 
         a, b, c, d, _e, _f = info["transform"]
         if abs(a) < 1e-3 and abs(d) < 1e-3:
@@ -118,13 +138,13 @@ def _assemble_clean_raster(
             else:
                 im = im.transpose(Image.Transpose.TRANSVERSE)
         else:
+            if abs(b) >= 1e-3 or abs(c) >= 1e-3:
+                raise ValueError("skewed_tile")
             if a < 0:
                 im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
             if d < 0:
                 im = im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
 
-        tw = max(1, round((bx1 - bx0) * px_per_pt))
-        th = max(1, round((by1 - by0) * px_per_pt))
         if im.size == (tw, th):
             im_r = im
         elif im.width > tw * 1.2 or im.height > th * 1.2:
@@ -133,24 +153,47 @@ def _assemble_clean_raster(
             im_r = im.resize((tw, th), Image.Resampling.NEAREST)
         ox = round((bx0 - wx0) * px_per_pt)
         oy = round((by0 - wy0) * px_per_pt)
-        canvas.paste(im_r, (ox, oy))
+        canvas.paste(im_r, (ox, oy), im_r if pix.alpha else None)
 
     return np.asarray(canvas), wx0, wy0, px_per_pt
 
 
+def _square_filter(mask: np.ndarray, size: int, *, dilate: bool) -> np.ndarray:
+    """Два одномерных прохода. Повтор края не меняет OR/AND; за краем пропускаем."""
+    if size <= 0 or not size % 2:
+        raise ValueError("invalid_kernel")
+    source = np.asarray(mask, dtype=bool)
+    height, width = source.shape
+    result = np.empty_like(source, order="C")
+    radius = size // 2
+    combine = np.logical_or if dilate else np.logical_and
+    # Вертикальный проход читает полное поле, включая соседние полосы.
+    rows = max(1, 4_194_304 // max(width, 1))
+    for start in range(0, height, rows):
+        stop = min(height, start + rows)
+        strip = source[start:stop].copy()
+        for delta in range(1, min(radius + 1, height)):
+            lo, hi = max(start, delta), min(stop, height - delta)
+            if lo < stop:
+                target = strip[lo - start:]
+                combine(target, source[lo - delta:stop - delta], out=target)
+            if start < hi:
+                target = strip[:hi - start]
+                combine(target, source[start + delta:hi + delta], out=target)
+        band = result[start:stop]
+        band[:] = strip
+        for delta in range(1, min(radius + 1, width)):
+            combine(band[:, delta:], strip[:, :-delta], out=band[:, delta:])
+            combine(band[:, :-delta], strip[:, delta:], out=band[:, :-delta])
+    return result
+
+
 def _morph_dilate(mask: np.ndarray, size: int) -> np.ndarray:
-    # Ядро 1×1 тождественно; в Pillow 12.3 rank filter с ним вызывает SIGFPE.
-    if size == 1:
-        return mask.astype(bool, copy=True)
-    im = Image.fromarray(mask.astype(np.uint8) * 255)
-    return np.asarray(im.filter(ImageFilter.MaxFilter(size))) > 127
+    return _square_filter(mask, size, dilate=True)
 
 
 def _morph_erode(mask: np.ndarray, size: int) -> np.ndarray:
-    if size == 1:
-        return mask.astype(bool, copy=True)
-    im = Image.fromarray(mask.astype(np.uint8) * 255)
-    return np.asarray(im.filter(ImageFilter.MinFilter(size))) > 127
+    return _square_filter(mask, size, dilate=False)
 
 
 def _morph_close(mask: np.ndarray, size: int) -> np.ndarray:
@@ -409,6 +452,38 @@ def _morph_open(mask: np.ndarray, size: int) -> np.ndarray:
     return _morph_dilate(_morph_erode(mask, size), size)
 
 
+_MAX_RUNS = 300_000
+_MAX_COMPONENTS = 30_000
+_MAX_RECTS = 50_000
+
+
+def _run_edges(mask: np.ndarray, *, starts: bool) -> Iterator[tuple[int, int, np.ndarray]]:
+    """Границы интервалов в порядке строк. Даже одна широкая строка идёт частями."""
+    h, w = mask.shape
+    step = 1_048_576
+    rows = max(1, step // max(1, w))
+    for y in range(0, h, rows):
+        band = mask[y:y + rows]
+        for x in range(0, w, step):
+            part = band[:, x:x + step]
+            edges = np.empty(part.shape, dtype=bool)
+            if starts:
+                edges[:, 0] = part[:, 0] if not x else part[:, 0] > band[:, x - 1]
+                edges[:, 1:] = part[:, 1:] > part[:, :-1]
+            else:
+                stop = x + part.shape[1]
+                edges[:, -1] = part[:, -1] if stop == w else part[:, -1] > band[:, stop]
+                edges[:, :-1] = part[:, :-1] > part[:, 1:]
+            yield y, x, edges
+
+
+def _edge_points(mask: np.ndarray, *, starts: bool) -> Iterator[tuple[int, int]]:
+    for y, x, edges in _run_edges(mask, starts=starts):
+        ys, xs = np.nonzero(edges)
+        for dy, dx in zip(ys, xs, strict=True):
+            yield y + int(dy), x + int(dx)
+
+
 def _mask_to_polygons(
     mask: np.ndarray,
     wx0: float,
@@ -418,25 +493,17 @@ def _mask_to_polygons(
     simplify_pt: float = 0.8,
 ) -> list[Polygon]:
     """Преобразует бинарную маску в список `shapely.Polygon` (с отверстиями) без OpenCV."""
-    h, w = mask.shape
-    runs_by_row: list[list[tuple[int, int]]] = []
-    for y in range(h):
-        row = mask[y]
-        if not row.any():
-            runs_by_row.append([])
-            continue
-        padded = np.empty(w + 2, dtype=np.uint8)
-        padded[0] = 0
-        padded[1:-1] = row
-        padded[-1] = 0
-        diff = np.diff(padded.astype(np.int8))
-        starts = np.nonzero(diff == 1)[0]
-        ends = np.nonzero(diff == -1)[0]
-        runs_by_row.append(list(zip(starts.tolist(), ends.tolist(), strict=False)))
+    # До nonzero и Python-объектов: у шахматной маски до полусотни миллионов интервалов.
+    count = 0
+    for _, _, edges in _run_edges(mask, starts=True):
+        count += np.count_nonzero(edges)
+        if count > _MAX_RUNS:
+            raise ValueError("raster_run_budget")
+    if not count:
+        return []
 
     parent: list[int] = []
     run_info: list[tuple[int, int, int]] = []
-    row_run_ids: list[list[int]] = []
 
     def find(a: int) -> int:
         while parent[a] != a:
@@ -449,35 +516,37 @@ def _mask_to_polygons(
         if ra != rb:
             parent[rb] = ra
 
-    for y, runs in enumerate(runs_by_row):
-        ids: list[int] = []
-        for x0, x1 in runs:
-            rid = len(parent)
-            parent.append(rid)
-            run_info.append((y, x0, x1))
-            ids.append(rid)
-        row_run_ids.append(ids)
-        if y > 0 and ids and row_run_ids[y - 1]:
-            prev_ids = row_run_ids[y - 1]
-            pi = 0
-            for rid in ids:
-                _, x0, x1 = run_info[rid]
-                while pi < len(prev_ids) and run_info[prev_ids[pi]][2] <= x0:
-                    pi += 1
-                pj = pi
-                while pj < len(prev_ids) and run_info[prev_ids[pj]][1] < x1:
-                    union(rid, prev_ids[pj])
-                    pj += 1
+    # Два указателя по интервалам; пустые строки не требуют отдельных списков.
+    pi = 0
+    starts = _edge_points(mask, starts=True)
+    ends = _edge_points(mask, starts=False)
+    for (y, x0), (_, last) in zip(starts, ends, strict=True):
+        rid = len(parent)
+        parent.append(rid)
+        x1 = last + 1
+        run_info.append((y, x0, x1))
+        while pi < rid:
+            py, _, right = run_info[pi]
+            if py == y or (py == y - 1 and right > x0):
+                break
+            pi += 1
+        pj = pi
+        while pj < rid and run_info[pj][0] == y - 1 and run_info[pj][1] < x1:
+            union(rid, pj)
+            pj += 1
 
     comps: dict[int, list[tuple[int, int, int]]] = collections.defaultdict(list)
     comp_px: dict[int, int] = collections.defaultdict(int)
     for rid, (y, x0, x1) in enumerate(run_info):
         root = find(rid)
-        comps[root].append((y, x0, x1))
+        if root not in comps and len(comps) >= _MAX_COMPONENTS:
+            raise ValueError("raster_component_budget")
+        comps[root].append(run_info[rid])
         comp_px[root] += x1 - x0
 
     inv = 1.0 / px_per_pt
     polys: list[Polygon] = []
+    rect_count = 0
     for root, rlist in comps.items():
         if comp_px[root] < min_px:
             continue
@@ -496,6 +565,9 @@ def _mask_to_polygons(
             ):
                 y1 += 1
                 i += 1
+            rect_count += 1
+            if rect_count > _MAX_RECTS:
+                raise ValueError("raster_rect_budget")
             px0, py0 = wx0 + x0 * inv, wy0 + y0 * inv
             px1, py1 = wx0 + x1 * inv, wy0 + y1 * inv
             rects.append(Polygon([(px0, py0), (px1, py0), (px1, py1), (px0, py1)]))
@@ -512,7 +584,7 @@ def _mask_to_polygons(
 def _find_vector_slab_labels(
     page: pymupdf.Page, win: tuple[float, float, float, float], rot90: bool
 ) -> list[dict[str, Any]]:
-    ws = [(w[0], w[1], w[2], w[3], str(w[4])) for w in page.get_text("words")]
+    ws = [(w[0], w[1], w[2], w[3], str(w[4])) for w in page_cache.words(page)]
 
     def nearest_elev(cx: float, cy: float) -> str | None:
         hits = []
@@ -529,7 +601,7 @@ def _find_vector_slab_labels(
         return min(hits)[1] if hits else None
 
     out = []
-    for b in page.get_text("dict")["blocks"]:
+    for b in page_cache.blocks(page):
         for line in b.get("lines", []):
             spans = line.get("spans") or []
             if not spans:
@@ -562,9 +634,8 @@ def extract_raster_tiles(
     r = arr[:, :, 0].astype(np.int16)
     g = arr[:, :, 1].astype(np.int16)
     b = arr[:, :, 2].astype(np.int16)
-    max_c = np.maximum(np.maximum(r, g), b)
-    min_c = np.minimum(np.minimum(r, g), b)
     gray = ((r + g + b) // 3).astype(np.uint8)
+    del r, g, b
 
     elements: list[El] = []
     holes: list[El] = []
@@ -575,9 +646,16 @@ def extract_raster_tiles(
 
     slab_union_geom: Any = None
     total_slab_area_m2 = 0.0
+    seam_changes: list[tuple[float, float, float, float]] = []
     if kind in ("horizontal", "combined", "foundation"):
-        gray_slab = (max_c - min_c <= 10) & (gray >= 205) & (gray <= 243)
-        closed_slab = _morph_open(_morph_close(gray_slab, 7), 5)
+        gray_slab = Palette.from_params(p).select(arr)
+        closed_slab = mend_seams(gray_slab, page, win, scale_px, 2)
+        if not np.array_equal(closed_slab, gray_slab):
+            seam_changes = [
+                pg.bounds for pg in _mask_to_polygons(
+                    closed_slab ^ gray_slab, wx0, wy0, scale_px, min_px=1, simplify_pt=0
+                )
+            ]
         slab_polys = _mask_to_polygons(
             closed_slab,
             wx0,
@@ -753,4 +831,6 @@ def extract_raster_tiles(
                 elements.append(El(f"rv{v_idx}", cls, vp, info, {}))
                 v_idx += 1
 
-    return elements, holes, {"labels": labels, "px_per_pt": px_per_pt}
+    return elements, holes, {
+        "labels": labels, "px_per_pt": px_per_pt, "tile_seams_review_pt": seam_changes,
+    }

@@ -6,6 +6,7 @@ from __future__ import annotations
 from shapely.geometry import Point, Polygon
 from shapely.strtree import STRtree
 
+from cad_monolith import page_cache
 from cad_monolith.context import Ctx
 from cad_monolith.elements import El
 
@@ -48,7 +49,7 @@ def classify_holes(ctx: Ctx, zones: list[El], holes: list[El]) -> None:
             fills.append(Point(cx, cy))
     ftree = STRtree(fills) if fills else None
     prefix = p.text("hole_text_prefix")
-    words = [w for w in ctx.page.get_text("words") if str(w[4]).lower().startswith(prefix)]
+    words = [w for w in page_cache.words(ctx.page) if w[4].lower().startswith(prefix)]
     zone_rings = {z.id: Polygon(z.geom.exterior) for z in zones if isinstance(z.geom, Polygon)}
     tol = p.num("sign_inside_tol_pt")
     for h in holes:

@@ -11,6 +11,7 @@ from itertools import combinations
 
 import pymupdf
 
+from cad_monolith import page_cache
 from cad_monolith.axes import Window
 
 type Point = tuple[float, float]
@@ -146,7 +147,7 @@ def inspect_view(
     spans: set[Segment] = set()
     rays: list[Segment] = []
     rings: list[tuple[Point, float]] = []
-    for path in page.get_drawings():
+    for path in page_cache.drawings(page, clip=clip):
         items = path["items"]
         if (
             path["type"] in ("f", "fs")
@@ -172,14 +173,14 @@ def inspect_view(
                     rays.extend(((a, b), (b, a)))
                 spans.add((min(a, b), max(a, b)))
     words = [
-        (((x + u) / 2, (y + v) / 2), s) for x, y, u, v, s, *_ in page.get_text("words", clip=clip)
+        (((x + u) / 2, (y + v) / 2), s) for x, y, u, v, s, *_ in page_cache.words(page, clip=clip)
     ]
     markers = _markers(words, rings, rays)
     if not markers:
         return [], []
     candidates = _ticked_spans(spans, halves, overrun)
     result = set()
-    for block in page.get_text("dict", clip=clip, flags=0)["blocks"]:
+    for block in page_cache.blocks(page, clip=clip, flags=0):
         for line in block.get("lines", []):
             text = "".join(s["text"] for s in line["spans"]).strip()
             if not re.fullmatch("[0-9]{3,6}", text) or not 300 <= int(text) <= 200000:

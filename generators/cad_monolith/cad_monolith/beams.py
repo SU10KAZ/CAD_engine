@@ -14,6 +14,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
+from cad_monolith import page_cache
 from cad_monolith.context import Ctx
 from cad_monolith.elements import BEAM, El
 
@@ -21,7 +22,7 @@ from cad_monolith.elements import BEAM, El
 def _beam_labels(ctx: Ctx) -> list[dict[str, Any]]:
     """Подписи «Бм<n> / bxh(h)»."""
     p, win = ctx.p, ctx.win
-    ws = [(w[0], w[1], w[2], w[3], str(w[4])) for w in ctx.page.get_text("words")]
+    ws = [w[:5] for w in page_cache.words(ctx.page)]
     rx = re.compile(p.text("beam_label_regex"))
     out = []
     for w in ws:

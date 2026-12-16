@@ -11,6 +11,7 @@ from itertools import pairwise
 
 import pymupdf
 
+from cad_monolith import page_cache
 from cad_monolith.axes import Window
 
 
@@ -32,7 +33,7 @@ def controls(page: pymupdf.Page, clip: Window, *, bold_ticks: bool = False) -> l
     box = pymupdf.Rect(clip)
     halves: dict[tuple[float, float], set[tuple[bool, bool]]] = defaultdict(set)
     runs: dict[tuple[bool, float], list[tuple[float, float]]] = defaultdict(list)
-    for path in page.get_drawings():
+    for path in page_cache.drawings(page, clip=box):
         if path["type"] != "s" or path["width"] > (.9 if bold_ticks else .6):
             continue
         for item in path["items"]:
@@ -55,7 +56,7 @@ def controls(page: pymupdf.Page, clip: Window, *, bold_ticks: bool = False) -> l
             ticks[True,x].add(y)
             ticks[False,y].add(x)
     result = []
-    for word in page.get_text("words", clip=box):
+    for word in page_cache.words(page, clip=box):
         x0,y0,x1,y1,text = word[:5]
         if not (3 <= len(text) <= 6 and text.isascii() and text.isdigit()
                 and 500 <= int(text) <= 200000):

@@ -17,6 +17,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize, unary_union
 from shapely.strtree import STRtree
 
+from cad_monolith import page_cache
 from cad_monolith.context import Ctx
 from cad_monolith.elements import FOUNDATION, El
 from cad_monolith.geom import parts_of, path_polygon
@@ -28,7 +29,7 @@ _MULTILINE_SLAB_T_RE: Final = re.compile(
 
 def _find_foundation_labels(ctx: Ctx) -> list[dict[str, Any]]:
     p, win = ctx.p, ctx.win
-    ws = [(w[0], w[1], w[2], w[3], str(w[4])) for w in ctx.page.get_text("words")]
+    ws = [w[:5] for w in page_cache.words(ctx.page)]
     rt = re.compile(p.text("label_t_regex"))
     re_elev = re.compile(p.text("label_elev_regex_foundation"))
     dx_lim = p.num("label_elev_dx_pt")
@@ -59,7 +60,7 @@ def _find_foundation_labels(ctx: Ctx) -> list[dict[str, Any]]:
             seen_pts.append((cx, cy))
 
     # Многословные подписи («тщ. плиты 1600 мм», «толщ. плиты 900 мм»)
-    for b in ctx.page.get_text("dict")["blocks"]:
+    for b in page_cache.blocks(ctx.page):
         for line in b.get("lines", []):
             spans = line.get("spans") or []
             if not spans:

@@ -7,6 +7,7 @@ import pymupdf
 from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
 from shapely.ops import unary_union
 
+from cad_monolith import page_cache
 from cad_monolith.axes import Window
 from cad_monolith.geom import polygons_of
 from cad_monolith.geometry_source import Probe
@@ -56,7 +57,7 @@ def match_hatch(
         raise ValueError("ambiguous_legend")
     color_ref, _ = matches[0]
     groups: dict[tuple[int, float], list[LineString]] = defaultdict(list)
-    for path in page.get_drawings():
+    for path in page_cache.drawings(page):
         if (
             path["type"] != "s"
             or not path["color"]
