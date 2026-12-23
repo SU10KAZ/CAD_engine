@@ -15,6 +15,7 @@ import collections
 import math
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -484,23 +485,22 @@ def _edge_points(mask: np.ndarray, *, starts: bool) -> Iterator[tuple[int, int]]
             yield y + int(dy), x + int(dx)
 
 
-def _mask_to_polygons(
-    mask: np.ndarray,
-    wx0: float,
-    wy0: float,
-    px_per_pt: float,
-    min_px: int = 30,
-    simplify_pt: float = 0.8,
-) -> list[Polygon]:
-    """Преобразует бинарную маску в список `shapely.Polygon` (с отверстиями) без OpenCV."""
+def _label_runs(
+    mask: np.ndarray, *, diagonal: bool = False, max_runs: int | None = None,
+) -> tuple[list[tuple[int, int, int]], list[int]]:
+    """Горизонтальные интервалы (y, x0, x1) и корень компоненты каждого.
+
+    Связность 4; с diagonal — 8: касание углами тоже связь.
+    """
     # До nonzero и Python-объектов: у шахматной маски до полусотни миллионов интервалов.
+    limit = _MAX_RUNS if max_runs is None else max_runs
     count = 0
     for _, _, edges in _run_edges(mask, starts=True):
         count += np.count_nonzero(edges)
-        if count > _MAX_RUNS:
+        if count > limit:
             raise ValueError("raster_run_budget")
     if not count:
-        return []
+        return [], []
 
     parent: list[int] = []
     run_info: list[tuple[int, int, int]] = []
@@ -517,6 +517,7 @@ def _mask_to_polygons(
             parent[rb] = ra
 
     # Два указателя по интервалам; пустые строки не требуют отдельных списков.
+    reach = int(diagonal)
     pi = 0
     starts = _edge_points(mask, starts=True)
     ends = _edge_points(mask, starts=False)
@@ -527,18 +528,92 @@ def _mask_to_polygons(
         run_info.append((y, x0, x1))
         while pi < rid:
             py, _, right = run_info[pi]
-            if py == y or (py == y - 1 and right > x0):
+            if py == y or (py == y - 1 and right + reach > x0):
                 break
             pi += 1
         pj = pi
-        while pj < rid and run_info[pj][0] == y - 1 and run_info[pj][1] < x1:
+        while pj < rid and run_info[pj][0] == y - 1 and run_info[pj][1] < x1 + reach:
             union(rid, pj)
             pj += 1
+    return run_info, [find(rid) for rid in range(len(run_info))]
 
+
+@dataclass(frozen=True)
+class _Blob:
+    """Компонента маски: габарит и площадь в пикселях, без полигонов."""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    area: int
+    runs: list[tuple[int, int, int]]
+
+    def crop(self) -> np.ndarray:
+        mask = np.zeros((self.y1 - self.y0, self.x1 - self.x0), dtype=bool)
+        for y, x0, x1 in self.runs:
+            mask[y - self.y0, x0 - self.x0:x1 - self.x0] = True
+        return mask
+
+
+def _blobs(
+    mask: np.ndarray, *, diagonal: bool = False, max_runs: int | None = None,
+) -> list[_Blob]:
+    """Компоненты маски с габаритом и площадью."""
+    run_info, roots = _label_runs(mask, diagonal=diagonal, max_runs=max_runs)
+    comps: dict[int, list[tuple[int, int, int]]] = collections.defaultdict(list)
+    for run, root in zip(run_info, roots, strict=True):
+        comps[root].append(run)
+    return [
+        _Blob(
+            min(x0 for _, x0, _ in runs), runs[0][0], max(x1 for _, _, x1 in runs),
+            runs[-1][0] + 1, sum(x1 - x0 for _, x0, x1 in runs), runs,
+        )
+        for runs in comps.values()
+    ]
+
+
+def _split_blobs(mask: np.ndarray, side_px: float) -> tuple[list[_Blob], int, int]:
+    """Крупные участки и (число, площадь в px) мелких.
+
+    4-связный участок крупный — не меньше `side_px` по обеим сторонам габарита либо площадью
+    от side_px². Остальные, касающиеся друг друга углами, — одно место (щель под углом не
+    рассыпается на пиксели); оно крупное только по площади: габарит цепочки вдоль косой
+    кромки широк, а материала в ней нет. С крупными участками цепочки не склеиваются.
+    Отбор до полигонизации: тысячи крапин не расходуют бюджет компонент.
+    """
+    large: list[_Blob] = []
+    rest = mask.copy()
+    for blob in _blobs(mask):
+        if blob.area >= side_px**2 or min(blob.x1 - blob.x0, blob.y1 - blob.y0) >= side_px:
+            large.append(blob)
+            for y, x0, x1 in blob.runs:
+                rest[y, x0:x1] = False
+    minor_count = minor_px = 0
+    for blob in _blobs(rest, diagonal=True):
+        if blob.area >= side_px**2:
+            large.append(blob)
+        else:
+            minor_count += 1
+            minor_px += blob.area
+    return large, minor_count, minor_px
+
+
+def _mask_to_polygons(
+    mask: np.ndarray,
+    wx0: float,
+    wy0: float,
+    px_per_pt: float,
+    min_px: int = 30,
+    simplify_pt: float = 0.8,
+    skipped: list[int] | None = None,
+) -> list[Polygon]:
+    """Преобразует бинарную маску в список `shapely.Polygon` (с отверстиями) без OpenCV."""
+    run_info, roots = _label_runs(mask)
     comps: dict[int, list[tuple[int, int, int]]] = collections.defaultdict(list)
     comp_px: dict[int, int] = collections.defaultdict(int)
-    for rid, (y, x0, x1) in enumerate(run_info):
-        root = find(rid)
+    for rid, (_, x0, x1) in enumerate(run_info):
+        root = roots[rid]
         if root not in comps and len(comps) >= _MAX_COMPONENTS:
             raise ValueError("raster_component_budget")
         comps[root].append(run_info[rid])
@@ -549,6 +624,9 @@ def _mask_to_polygons(
     rect_count = 0
     for root, rlist in comps.items():
         if comp_px[root] < min_px:
+            # Площади отсеянных островков в px — для статистики вида.
+            if skipped is not None:
+                skipped.append(comp_px[root])
             continue
         rects: list[Polygon] = []
         rlist.sort(key=lambda t: (t[1], t[2], t[0]))

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 import numpy as np
@@ -22,20 +22,47 @@ from cad_monolith.geom import polygons_of
 from cad_monolith.geometry_source import Paint, probe
 from cad_monolith.key_plan import KeyCorner, key_corner
 from cad_monolith.legend_hatch import HatchMatch, match_hatch
+from cad_monolith.off_grid import AxisLines, OffGrid
 from cad_monolith.params import Params
 from cad_monolith.primitive_review import PrimitiveReview
 from cad_monolith.raster_tiles import (
     _assemble_clean_raster,
+    _Blob,
+    _blobs,
     _extract_vertical_mask_closed_hatch,
     _extract_vertical_mask_thick_contour,
     _mask_to_polygons,
     _morph_close,
+    _morph_erode,
     _morph_open,
     _native_tile_px_per_pt,
+    _split_blobs,
 )
 from cad_monolith.scale import ScaleInfo
 from cad_monolith.slab_pixels import Palette, mend_seams
 from cad_monolith.vertical import run_hatch
+
+# Растр v0.14: в его пикселях заданы close_px/open_px и прежний отсев крапин.
+_KERNEL_PX_PER_PT = 2.0
+# 30 px² растра v0.14 (min_px очищенной маски плиты).
+_MIN_SLAB_BLOB_PT2 = 30 / _KERNEL_PX_PER_PT**2
+# Упрощение контура плиты v0.14.
+_SLAB_SIMPLIFY_PT = 0.5
+# Спорных участков плиты на вид (прежний предел raster_review_budget).
+_MAX_REVIEW = 4096
+# Отказы полигонизации, при которых теряется только перечень спорных, не маска.
+_REVIEW_BUDGETS = {"raster_run_budget", "raster_component_budget", "raster_rect_budget"}
+# Сторона плитки перечня, когда вся маска не помещается в бюджет интервалов.
+_TILE_PX = 1024
+# Интервалов на все плитки вместе: дальше плитки идут прямоугольниками.
+_MAX_TILED_RUNS = 1_000_000
+# Замкнутая пустота, залитая очисткой целиком: уже этой средней ширины — щель штриховки
+# или шов, а не проём.
+_MIN_OPENING_WIDTH_MM = 300.
+# От этой площади такая пустота всегда в перечне narrow_gap, хоть и мельче ядра в pt.
+_MIN_VOID_REVIEW_M2 = .02
+# Бюджет поиска пустот выше обычного: белая штриховка плиты даёт сотни тысяч интервалов.
+_MAX_VOID_RUNS = 2_000_000
 
 
 @dataclass(frozen=True)
@@ -79,6 +106,8 @@ class Fragment:
     origin: Literal["slab", "vertical", "ring"]
     reason: str
     shape: Polygon
+    # Только для narrow_gap / narrow_bridge: правка уже в контуре или лишь предложена.
+    applied: bool | None = None
 
 
 @dataclass
@@ -94,6 +123,10 @@ class Layers:
     hatch_match: HatchMatch | None = None
     raster_stats: dict[str, int | float] = field(default_factory=dict)
     evidence: dict[str, dict[str, object]] = field(default_factory=dict)
+    # Вертикали из vertical, принятые за рамками осей: корпус для них не установлен.
+    off_grid: list[Polygon] = field(default_factory=list)
+    # Перечень спорных мест неполный. Не заметка: маска вида остаётся годной.
+    review_truncated: bool = False
 
 
 def _visible(
@@ -110,6 +143,147 @@ def _visible(
     return np.frombuffer(pix.samples, dtype=np.uint8).reshape(shape)
 
 
+def _kernel_px(size: int, rate: float) -> int:
+    """Ближайшее нечётное ядро того же физического размера, что `size` px в v0.14."""
+    return 2 * math.floor(size * rate / _KERNEL_PX_PER_PT / 2) + 1
+
+
+@dataclass(frozen=True)
+class _Delta:
+    """Пиксели, по которым нужна проверка человеком.
+
+    Участки мельче side_pt уходят в статистику stat_minor_*; без side_pt остаются все.
+    """
+
+    reason: str
+    mask: np.ndarray
+    side_pt: float | None = None
+    stat: str = ""
+    applied: bool | None = None
+
+
+def _delta_blobs(
+    mask: np.ndarray, side_pt: float | None, rate: float,
+) -> tuple[list[_Blob], int, int]:
+    """Участки на проверку и (число, площадь в px) мелких."""
+    if side_pt is None:
+        return _blobs(mask), 0, 0
+    return _split_blobs(mask, side_pt * rate)
+
+
+def _tiled_blobs(delta: _Delta, rate: float) -> tuple[list[_Blob], int, int]:
+    """То же по квадратным плиткам. Плитка вне бюджета — прямоугольник: участок без интервалов."""
+    found: list[_Blob] = []
+    count = area = kept = 0
+    height, width = delta.mask.shape
+    for top in range(0, height, _TILE_PX):
+        for left in range(0, width, _TILE_PX):
+            tile = delta.mask[top:top + _TILE_PX, left:left + _TILE_PX]
+            if not tile.any():
+                continue
+            try:
+                if kept > _MAX_TILED_RUNS:
+                    raise ValueError("raster_run_budget")
+                large, minor, minor_px = _delta_blobs(tile, delta.side_pt, rate)
+            except ValueError as exc:
+                if str(exc) != "raster_run_budget":
+                    raise
+                cols, rows = np.flatnonzero(tile.any(axis=0)), np.flatnonzero(tile.any(axis=1))
+                large, minor, minor_px = [_Blob(
+                    int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1,
+                    int(np.count_nonzero(tile)), [],
+                )], 0, 0
+            kept += sum(len(blob.runs) for blob in large)
+            found.extend(
+                replace(
+                    blob, x0=blob.x0 + left, y0=blob.y0 + top, x1=blob.x1 + left,
+                    y1=blob.y1 + top,
+                    runs=[(y + top, a + left, b + left) for y, a, b in blob.runs],
+                )
+                for blob in large
+            )
+            count += minor
+            area += minor_px
+    return found, count, area
+
+
+def _review_deltas(
+    layers: Layers, deltas: Sequence[_Delta],
+    origin: tuple[float, float], rate: float, allowed: BaseGeometry,
+) -> None:
+    """Спорные участки плиты из пиксельных масок: крупное — на проверку, мелкое — в статистику.
+
+    Переполнение списка и бюджетов растра не лишает вид маски: сначала остаются правки, уже
+    применённые к контуру, затем крупнейшие участки; review_truncated говорит, что перечень
+    неполный.
+    """
+    found: list[tuple[_Delta, _Blob]] = []
+    complete = True
+    for delta in deltas:
+        try:
+            large, count, area = _delta_blobs(delta.mask, delta.side_pt, rate)
+        except ValueError as exc:
+            if str(exc) != "raster_run_budget":
+                raise
+            complete = False
+            large, count, area = _tiled_blobs(delta, rate)
+        if delta.side_pt is not None:
+            layers.raster_stats[f"{delta.stat}_minor_count"] = count
+            layers.raster_stats[f"{delta.stat}_minor_pt2"] = area / rate**2
+        found.extend((delta, blob) for blob in large)
+    found.sort(key=lambda item: (
+        item[0].applied is not True, -item[1].area, item[0].reason, item[1].y0, item[1].x0,
+    ))
+    for delta, blob in found:
+        if len(layers.review) >= _MAX_REVIEW:
+            complete = False
+            break
+        x0, y0 = origin[0] + blob.x0 / rate, origin[1] + blob.y0 / rate
+        try:
+            shapes = _mask_to_polygons(
+                blob.crop(), x0, y0, rate, min_px=1, simplify_pt=0,
+            ) if blob.runs else [
+                box(x0, y0, origin[0] + blob.x1 / rate, origin[1] + blob.y1 / rate)
+            ]
+        except ValueError as exc:
+            if str(exc) not in _REVIEW_BUDGETS:
+                raise
+            complete = False
+            continue
+        if len(shapes) > 1:
+            # Перемычка в сотую пикселя склеивает касания углами в один полигон.
+            shapes = _parts(unary_union(
+                [pg.buffer(.01 / rate, join_style="mitre") for pg in shapes]
+            ))
+        parts = [part for pg in shapes for part in _parts(pg.intersection(allowed))]
+        room = _MAX_REVIEW - len(layers.review)
+        complete = complete and len(parts) <= room
+        layers.review.extend(
+            Fragment("slab", delta.reason, part, applied=delta.applied) for part in parts[:room]
+        )
+    if not complete:
+        layers.review_truncated = True
+
+
+def _filled_voids(filled: np.ndarray, left: np.ndarray, min_px: float) -> list[_Blob]:
+    """Замкнутые пустоты, залитые очисткой целиком, площадью от min_px.
+
+    filled — залитые пиксели, left — оставшиеся пустыми; вместе это пустота до очистки.
+    """
+    height, width = filled.shape
+    near = np.zeros_like(left)
+    near[1:] |= left[:-1]
+    near[:-1] |= left[1:]
+    near[:, 1:] |= left[:, :-1]
+    near[:, :-1] |= left[:, 1:]
+    return [
+        blob for blob in _blobs(filled, max_runs=_MAX_VOID_RUNS)
+        if blob.area >= min_px
+        and blob.x0 > 0 and blob.y0 > 0 and blob.x1 < width and blob.y1 < height
+        and not any(near[y, a:b].any() for y, a, b in blob.runs)
+    ]
+
+
 def _slab_tiles(
     doc: pymupdf.Document, page: pymupdf.Page, win: Window, profile: MaskProfile,
     k: float, rate: float, layers: Layers, allowed: BaseGeometry, pen: float,
@@ -121,15 +295,26 @@ def _slab_tiles(
     shape = arr.shape
     del arr
 
-    def review(delta: np.ndarray, reason: str) -> None:
-        if not delta.any():
-            return
-        for pg in _mask_to_polygons(delta, x, y, rate, min_px=1, simplify_pt=0):
-            for part in _parts(pg.intersection(allowed)):
-                layers.review.append(Fragment("slab", reason, part))
-                if len(layers.review) > 4096:
-                    raise ValueError("raster_review_budget")
+    def by_size(*deltas: _Delta) -> None:
+        _review_deltas(layers, deltas, (x, y), rate, allowed)
 
+    def review(delta: np.ndarray, reason: str, applied: bool | None = None) -> None:
+        """Пока всё помещается — порядок и координаты обхода всей маски, иначе крупнейшие."""
+        try:
+            parts = [
+                part for pg in _mask_to_polygons(delta, x, y, rate, min_px=1, simplify_pt=0)
+                for part in _parts(pg.intersection(allowed))
+            ]
+        except ValueError as exc:
+            if str(exc) not in _REVIEW_BUDGETS:
+                raise
+        else:
+            if len(parts) <= _MAX_REVIEW - len(layers.review):
+                layers.review.extend(Fragment("slab", reason, part, applied) for part in parts)
+                return
+        by_size(_Delta(reason, delta, applied=applied))
+
+    overlay: list[_Delta] = []
     if layers.source == "mixed":
         visible = _visible(page, win, rate, shape)
         ink = palette.select(visible)
@@ -147,27 +332,101 @@ def _slab_tiles(
         # Тёмные подписи и штрихи на подложке сами по себе не доказывают пустоту.
         ink |= raw & (visible.max(axis=2) < profile.gray_min)
         del visible
-        review(ink ^ raw, "mixed_overlay")
+        # Мелочь тоньше ядра очистки — в статистику; сама подложка берётся целиком.
+        overlay.append(_Delta(
+            "mixed_overlay", ink ^ raw,
+            min(profile.close_px, profile.open_px) / _KERNEL_PX_PER_PT, "overlay",
+        ))
         raw = ink
     if layers.source == "single_raster" and (not raw.any() or raw.all()):
         layers.notes.append("no_plan_contrast")
         return []
-    # Шов — до двух пикселей у доказанного стыка. В остальных местах
-    # морфология только предлагает правку, не стирает исходную геометрию.
+    # Шов — до двух пикселей у доказанного стыка. Дальше тайлы и mixed идут через
+    # очистку v0.14, один растр сохраняет исходную геометрию.
     fixed = mend_seams(raw, page, win, rate, min(2, profile.close_px - 1))
-    review(fixed ^ raw, "tile_seam")
-    radius = min(math.ceil(rate * pen), math.floor(50 * rate / k))
-    close = min(profile.close_px, 2 * radius + 1)
-    opening = min(profile.open_px, 2 * radius + 1)
-    proposed = _morph_open(_morph_close(fixed, close), opening)
-    review(proposed & ~fixed, "narrow_gap")
-    review(fixed & ~proposed, "narrow_bridge")
+    single = layers.source == "single_raster"
+    if single:
+        # Один растр: морфология только предлагает правку, контур остаётся исходным.
+        radius = min(math.ceil(rate * pen), math.floor(50 * rate / k))
+        close = min(profile.close_px, 2 * radius + 1)
+        opening = min(profile.open_px, 2 * radius + 1)
+    else:
+        close = _kernel_px(profile.close_px, rate)
+        opening = _kernel_px(profile.open_px, rate)
+    if single:
+        closed = _morph_close(fixed, close)
+    else:
+        # Нули за краем окна: иначе закрытие приклеивает к краю выступ, не дошедший до него.
+        closed = _morph_close(np.pad(fixed, close), close)[close:-close, close:-close]
+    proposed = _morph_open(closed, opening)
+    unjudged = False
+    if not single:
+        added = proposed & ~fixed
+        # Пустоты, залитые целиком: проём возвращается в контур, щель — в перечень всегда.
+        gaps = np.zeros_like(added)
+        try:
+            voids = _filled_voids(
+                added, ~fixed & ~proposed, _MIN_VOID_REVIEW_M2 * 1e6 / k**2 * rate**2,
+            )
+        except ValueError as exc:
+            if str(exc) != "raster_run_budget":
+                raise
+            voids, unjudged = [], True
+        for void in voids:
+            area = void.area / rate**2 * k**2
+            long_side = max(void.x1 - void.x0, void.y1 - void.y0) / rate * k
+            is_opening = (
+                area >= profile.small_ring_m2 * 1e6 and area / long_side >= _MIN_OPENING_WIDTH_MM
+            )
+            if is_opening:
+                # У сети щелей «средняя ширина» велика: нужен и квадрат той же стороны внутри.
+                # Мельче 3 px щель от проёма не отличить: такая пустота идёт в перечень.
+                side = max(3, 2 * ((math.ceil(_MIN_OPENING_WIDTH_MM / k * rate) - 1) // 2) + 1)
+                is_opening = bool(_morph_erode(np.pad(void.crop(), side), side).any())
+            target = proposed if is_opening else gaps
+            for row, a, b in void.runs:
+                added[row, a:b] = False
+                target[row, a:b] = not is_opening
     layers.raster_stats.update(
         px_per_pt=rate, close_px=close, open_px=opening, raw_px=int(raw.sum()),
         fixed_px=int(fixed.sum()), proposed_px=int(proposed.sum()),
     )
-    polygons = _mask_to_polygons(fixed, x, y, rate, min_px=1, simplify_pt=0.5 / rate)
-    if layers.source == "single_raster":
+    if single:
+        review(fixed ^ raw, "tile_seam")
+        review(proposed & ~fixed, "narrow_gap", False)
+        review(fixed & ~proposed, "narrow_bridge", False)
+        polygons = _mask_to_polygons(fixed, x, y, rate, min_px=1, simplify_pt=0.5 / rate)
+    else:
+        start = len(layers.review)
+        # Правки, уже применённые к контуру, берут лимит перечня первыми.
+        by_size(
+            _Delta("narrow_gap", gaps, applied=True),
+            _Delta("narrow_gap", added,
+                   profile.close_px / _KERNEL_PX_PER_PT, "added", True),
+            _Delta("narrow_bridge", fixed & ~proposed,
+                   profile.open_px / _KERNEL_PX_PER_PT, "removed", True),
+        )
+        mark = len(layers.review)
+        seam = fixed ^ raw
+        by_size(*overlay)
+        review(seam, "tile_seam")
+        if layers.review_truncated:
+            # Не всё поместилось: прочие участки — общим порядком по площади.
+            del layers.review[mark:]
+            by_size(*overlay, _Delta("tile_seam", seam))
+        # Порядок перечня прежний: подложка, швы, затем правки очистки.
+        layers.review[start:] = layers.review[mark:] + layers.review[start:mark]
+        if unjudged:
+            layers.review_truncated = True
+        islands: list[int] = []
+        polygons = _mask_to_polygons(
+            proposed, x, y, rate, min_px=math.ceil(_MIN_SLAB_BLOB_PT2 * rate**2),
+            simplify_pt=_SLAB_SIMPLIFY_PT, skipped=islands,
+        )
+        layers.raster_stats.update(
+            dropped_island_count=len(islands), dropped_island_pt2=sum(islands) / rate**2,
+        )
+    if single:
         images = [box(*info["bbox"]) for info in page_cache.images(page)]
         if not any(
             pg.area * k**2 >= profile.min_slab_m2 * 1e6
@@ -202,26 +461,54 @@ def _parts(shape: BaseGeometry) -> list[Polygon]:
 def separate(
     layers: Layers, slabs: Sequence[Polygon], uprights: Sequence[Polygon],
     allowed: BaseGeometry, grid: BaseGeometry, k: float, profile: MaskProfile,
+    confirm: Callable[[Sequence[Polygon], Sequence[Polygon]], Sequence[bool]] | None = None,
 ) -> None:
-    """Вырезы — ссылки на пустоты заливки. Исключения и вертикали не становятся проёмами."""
+    """Вырезы — ссылки на пустоты заливки. Исключения и вертикали не становятся проёмами.
+
+    confirm решает по спорным вне сетки и принятым этого вида; без него все они спорные.
+    """
     material: BaseGeometry = Polygon()
     for shapes, limit, dest in (
         (slabs,profile.min_slab_m2,layers.slab),
         (uprights,profile.min_vertical_m2,layers.vertical),
     ):
         origin: Literal["slab", "vertical"] = "slab" if dest is layers.slab else "vertical"
-        for pg in _parts(unary_union(shapes).intersection(allowed)):
-            if pg.area*k*k < limit*1e6:
+        parts = _parts(unary_union(shapes).intersection(allowed))
+        sized = [pg.area*k*k >= limit*1e6 for pg in parts]
+        placed = [
+            pg.intersects(grid)
+            or material.intersection(pg).area >= profile.support_share*pg.area
+            for pg in parts
+        ]
+        # Образцы — только принятые прежним правилом: принятые за рамкой цепочку не строят.
+        samples = [pg for pg, big, at in zip(parts, sized, placed, strict=True) if big and at]
+        confirmed: set[int] = set()
+        if origin == "vertical" and confirm is not None:
+            # Обрезанный границей области контур дал бы edge_cut всему виду.
+            doubtful = [
+                pg for pg, big, at in zip(parts, sized, placed, strict=True)
+                if big and not at and not pg.intersects(allowed.boundary)
+            ]
+            if doubtful:
+                confirmed = {
+                    id(pg)
+                    for pg, ok in zip(doubtful, confirm(doubtful, samples), strict=True) if ok
+                }
+        for pg, big, at in zip(parts, sized, placed, strict=True):
+            if not big:
                 layers.review.append(Fragment(origin, "small_component", pg))
-            elif (not pg.intersects(grid)
-                  and material.intersection(pg).area < profile.support_share*pg.area):
+                continue
+            off = id(pg) in confirmed
+            if not at and not off:
                 layers.review.append(Fragment(origin, "outside_grid", pg))
             else:
-                dest.append(pg)
+                (layers.off_grid if off else dest).append(pg)
                 if pg.intersects(allowed.boundary) and "edge_cut" not in layers.notes:
                     layers.notes.append("edge_cut")
         if dest is layers.slab:
             material = unary_union(layers.slab)
+    # В конец списка: номера прежних вертикалей в id вида не сдвигаются.
+    layers.vertical.extend(layers.off_grid)
     vertical = unary_union(layers.vertical)
     seen: BaseGeometry = Polygon()
     for part in sorted(layers.slab,key=lambda p: Polygon(p.exterior).area,reverse=True):
@@ -253,8 +540,9 @@ def separate(
 def extract(
     doc: pymupdf.Document, page: pymupdf.Page, win: Window, exclusions: Sequence[Window],
     grids: Sequence[Window], scales: Sequence[ScaleInfo], kind: str, params: Params,
-    profile: MaskProfile,
+    profile: MaskProfile, *, axis_lines: AxisLines = (),
 ) -> Layers:
+    """axis_lines — по каждой сетке позиции вертикальных (x) и горизонтальных (y) осей в pt."""
     if kind not in {"foundation","horizontal","vertical","combined"}:
         raise ValueError("unknown_kind")
     if not grids or len(grids) != len(scales):
@@ -318,7 +606,16 @@ def extract(
                             result.review.append(Fragment("vertical", "mixed_overlay", part))
                     uprights = [p for p in uprights if not p.intersects(occupied)]
                 uprights.extend(vector)
-    separate(result,slabs,uprights,allowed,grid,k,profile)
+    raster = None if q.source == "vector" else (
+        lambda: _assemble_clean_raster(doc, page, win, rate)
+    )
+    separate(result,slabs,uprights,allowed,grid,k,profile,
+             OffGrid(page, profile.gray_min, profile.gray_max, axis_lines, raster))
+    if result.off_grid:
+        result.raster_stats.update(
+            off_grid_vertical_count=len(result.off_grid),
+            off_grid_vertical_pt2=sum(pg.area for pg in result.off_grid),
+        )
     subjects = [(f"slab_hole-{i}", pg) for i, pg in enumerate(result.openings)]
     subjects.extend(
         (f"review-{i}", f.shape) for i, f in enumerate(result.review)

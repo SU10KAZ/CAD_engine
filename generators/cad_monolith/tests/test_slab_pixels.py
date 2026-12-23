@@ -87,10 +87,23 @@ def _plan(
 def test_seam_and_200mm_hole(denom: int, channels: int) -> None:
     result = _plan(denom, channels=channels)
     assert not result.notes
-    assert len(result.slab) == len(result.openings) == 1
-    assert result.rings == 2  # Второй вырез шириной в пиксель тоже сохранён.
-    assert {"tile_seam", "small_ring"} <= {f.reason for f in result.review}
-    assert abs(result.openings[0].area * (denom * 25.4 / 72) ** 2 - 480000) < 40000
+    assert len(result.slab) == 1
+    # Вырез шириной в пиксель уже ядра очистки: закрыт. До 0,02 м² — в статистике.
+    assert result.raster_stats["added_minor_count"] == (0 if denom == 200 else 1)
+    assert "tile_seam" in {f.reason for f in result.review}
+    k = denom * 25.4 / 72
+    if denom == 200:
+        # 200 мм при 1:200 — 6 px, уже ядра 7 px (v0.14): не проём, а спорное место.
+        assert not result.openings and not result.rings
+        # Тот же пиксельный вырез здесь 0,056 м²: он в перечне, хоть и мельче ядра.
+        sliver, gap = sorted(
+            (f.shape for f in result.review if f.reason == "narrow_gap"), key=lambda p: p.area
+        )
+        assert abs(sliver.area * (denom * 25.4 / 72) ** 2 - 56000) < 1000
+    else:
+        assert len(result.openings) == result.rings == 1
+        (gap,) = result.openings
+    assert abs(gap.area * k**2 - 480000) < 40000
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])

@@ -172,10 +172,15 @@ def _filled_plan(layers: plan_masks.Layers, net: Window) -> bool:
 def _layer_items(layers: plan_masks.Layers, kind: str) -> list[El]:
     cls = FOUNDATION if kind == "foundation" else SLAB
     items = [El(f"s{i}", cls, shape) for i, shape in enumerate(layers.slab, 1)]
-    items.extend(El(f"v{i}", "vertical", g) for i, g in enumerate(layers.vertical, 1))
+    off_grid = {id(g) for g in layers.off_grid}
+    items.extend(
+        El(f"v{i}", "vertical", g, {"outside_grid": True} if id(g) in off_grid else {})
+        for i, g in enumerate(layers.vertical, 1)
+    )
     openings = [El(f"h{i}", SLAB_HOLE, g) for i, g in enumerate(layers.openings, 1)]
     reviews = [
-        El(f"r{i}", "review", f.shape, {"origin": f.origin, "reason": f.reason})
+        El(f"r{i}", "review", f.shape, {"origin": f.origin, "reason": f.reason}
+           | ({} if f.applied is None else {"applied": f.applied}))
         for i, f in enumerate(layers.review, 1)
     ]
     for group in (openings, reviews):
@@ -381,11 +386,16 @@ def process_page(
         elif not axes_only:
             if any("." in name for name in axes.x_labels.values()) and not plan.style:
                 rec["sheet"]["mode"] = "vector_fill"
+                lines = (list(axes.x_by_num.values()), list(axes.y_by_let.values()))
+                if axes.rotation_deg == 90:
+                    lines = lines[::-1]
                 layers = plan_masks.extract(
                     doc, page, plan.window, [], [plan.net], [scale], "combined", p,
-                    plan_masks.MaskProfile.from_params(p),
+                    plan_masks.MaskProfile.from_params(p), axis_lines=[lines],
                 )
                 page_diag["mask_notes"] = layers.notes
+                if layers.review_truncated:
+                    page_diag["review_truncated"] = True
                 items = _layer_items(layers, "combined") if _filled_plan(layers, plan.net) else []
                 page_diag["line_warning"] = "check_plan_fill" if items else "incomplete_plan_fill"
             else:
@@ -510,7 +520,7 @@ def process_page(
         try:
             layers = plan_masks.extract(
                 doc, page, bounds, hints.exclude_bboxes_pt if hints else [],
-                [grid], [scale], kind, p, profile,
+                [grid], [scale], kind, p, profile, axis_lines=[(x, y)],
             )
         except ValueError as exc:
             rec["status"] = "no_elements"
@@ -521,6 +531,8 @@ def process_page(
         )
         page_diag.update(source=layers.source, raster=layers.raster_stats)
         page_diag[notes_key] = layers.notes
+        if layers.review_truncated:
+            page_diag["review_truncated"] = True
         if layers.notes:
             rec["status"] = "no_elements"
             return rec
