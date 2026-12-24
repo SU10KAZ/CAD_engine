@@ -53,6 +53,21 @@ def path_polygon(d: dict[str, Any]) -> BaseGeometry | None:
     return None if pg.is_empty else pg
 
 
+def line_edges(item: tuple[Any, ...]) -> list[tuple[Any, Any]]:
+    """Прямые стороны элемента обводки: CAD пишет прямоугольник и линиями, и одним 'qu'/'re'."""
+    if item[0] == "l":
+        return [(item[1], item[2])]
+    if item[0] == "qu":
+        q = item[1]
+        pts = [q.ul, q.ur, q.lr, q.ll]
+    elif item[0] == "re":
+        r = item[1]
+        pts = [r.tl, r.tr, r.br, r.bl]
+    else:
+        return []
+    return [(a, b) for a, b in zip(pts, pts[1:] + pts[:1], strict=True) if a != b]
+
+
 def poly_rings(pg: Polygon) -> list[list[tuple[float, float]]]:
     return [list(pg.exterior.coords)] + [list(r.coords) for r in pg.interiors]
 

@@ -26,7 +26,7 @@ from cad_monolith import page_cache
 from cad_monolith.beams import find_beams
 from cad_monolith.context import Ctx
 from cad_monolith.elements import SLAB, SLAB_HOLE, El
-from cad_monolith.geom import parts_of, path_polygon
+from cad_monolith.geom import line_edges, parts_of, path_polygon
 from cad_monolith.holes import classify_holes
 from cad_monolith.params import Params
 from cad_monolith.thickenings import local_thickenings
@@ -248,10 +248,8 @@ def run_slab(ctx: Ctx) -> tuple[list[El], list[El], list[dict[str, Any]]]:
     for d in ctx.drawings:
         if d["type"] == "s":
             for it in d["items"]:
-                if it[0] == "l":
-                    len_by_pen[round(float(d["width"]), 2)] += math.hypot(
-                        it[1].x - it[2].x, it[1].y - it[2].y
-                    )
+                for a, b in line_edges(it):
+                    len_by_pen[round(float(d["width"]), 2)] += math.hypot(a.x - b.x, a.y - b.y)
     pens = primary if len_by_pen[primary[-1]] > p.num("slab_pen_probe_len_pt") else secondary
     log["outline_pens"] = list(pens)
     by: dict[float, list[LineString]] = collections.defaultdict(list)
@@ -262,14 +260,10 @@ def run_slab(ctx: Ctx) -> tuple[list[El], list[El], list[dict[str, Any]]]:
         if w not in pens:
             continue
         for it in d["items"]:
-            if it[0] == "l":
-                a, b = it[1], it[2]
-            elif it[0] == "c":  # скруглённый угол контура: хорда замыкает контур
-                a, b = it[1], it[4]
-            else:
-                continue
-            if win[0] <= (a.x + b.x) / 2 <= win[2] and win[1] <= (a.y + b.y) / 2 <= win[3]:
-                by[w].append(LineString([(a.x, a.y), (b.x, b.y)]))
+            # скруглённый угол контура: хорда замыкает контур
+            for a, b in [(it[1], it[4])] if it[0] == "c" else line_edges(it):
+                if win[0] <= (a.x + b.x) / 2 <= win[2] and win[1] <= (a.y + b.y) / 2 <= win[3]:
+                    by[w].append(LineString([(a.x, a.y), (b.x, b.y)]))
     segs = [s for w in pens for s in by[w]]
     if not segs:
         labels_fb = find_labels(ctx, p.text("label_elev_regex_slab"))

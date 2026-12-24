@@ -28,7 +28,7 @@ from cad_monolith.elements import (
     WALL,
     El,
 )
-from cad_monolith.geom import components, min_rect, parts_of, path_polygon
+from cad_monolith.geom import components, line_edges, min_rect, parts_of, path_polygon
 from cad_monolith.refine import refine_vertical, split_posts_by_marks
 from cad_monolith.thickness import thickness_ridge
 
@@ -42,10 +42,7 @@ def _lines_in_window(ctx: Ctx) -> list[Seg]:
     for d in ctx.drawings:
         if d["type"] != "s":
             continue
-        for it in d["items"]:
-            if it[0] != "l":
-                continue
-            a, b = it[1], it[2]
+        for a, b in (edge for it in d["items"] for edge in line_edges(it)):
             mx, my = (a.x + b.x) / 2, (a.y + b.y) / 2
             if win[0] <= mx <= win[2] and win[1] <= my <= win[3]:
                 out.append(

@@ -17,6 +17,7 @@ from shapely.ops import unary_union
 from cad_monolith import page_cache
 from cad_monolith.context import Ctx
 from cad_monolith.elements import BEAM, El
+from cad_monolith.geom import line_edges
 
 
 def _beam_labels(ctx: Ctx) -> list[dict[str, Any]]:
@@ -68,8 +69,7 @@ def find_beams(ctx: Ctx, zones: list[El], pens: tuple[float, ...]) -> list[El]:
         if d["type"] != "s" or round(d["width"], 2) not in pens:
             continue
         for it in d["items"]:
-            if it[0] == "l":
-                a, b = it[1], it[2]
+            for a, b in line_edges(it):
                 if win[0] <= (a.x + b.x) / 2 <= win[2] and win[1] <= (a.y + b.y) / 2 <= win[3]:
                     lines.append(LineString([(a.x, a.y), (b.x, b.y)]))
     cover_u = unary_union(lines).buffer(p.num("beam_line_tol_pt"))
