@@ -27,7 +27,7 @@ from cad_monolith.axis_markers import (
 )
 from cad_monolith.context import Ctx
 from cad_monolith.elements import SLAB, SLAB_HOLE, El
-from cad_monolith.geom import polygons_of
+from cad_monolith.geom import parts_of, polygons_of
 from cad_monolith.hatch_family import HatchStyle, family_style, leading_style
 from cad_monolith.opening_marks import (
     Stroke,
@@ -369,6 +369,31 @@ def stable_outline(
     return (best, True) if best and longest_gap(best, ink) <= max_gap else (None, False)
 
 
+def unconfirmed_outline(
+    strokes: list[tuple[LineString, float]],
+    medium: Sequence[tuple[LineString, float]],
+    window: Polygon,
+    walls: BaseGeometry,
+) -> tuple[Polygon, list[Polygon]] | None:
+    """Край плиты, замкнутый лишь средней линией, и его участки без толстой. Только для показа.
+
+    Требования к контуру те же, что у плиты: контур, отрезавший часть вертикалей (граница уровней
+    вместо края), не показывается — его просветы на пропущенное крыло не укажут.
+    """
+    if not strokes or not medium or walls.is_empty:
+        return None
+    mixed = [*strokes, *medium]
+    net = [g for g, _ in mixed] + round_contacts(mixed, 0.5)
+    ink = union_all([g for g, _ in strokes]).buffer(1)
+    peeled = [_slab_shape(peel_outline(net, ink, step), window) for step in _STEPS]
+    outer = _agreed(peeled, walls)
+    if outer is None:
+        return None
+    # Стык толстых линий короче пера просветом не считается.
+    gaps = [g for g in parts_of(outer.exterior.difference(ink)) if g.length > 1]
+    return outer, polygons_of(union_all(gaps).buffer(3)) if gaps else []
+
+
 def closed_by_underlay(
     lines: list[tuple[LineString, float]],
     underlay: list[tuple[LineString, float]],
@@ -575,6 +600,16 @@ def extract(ctx: Ctx, plan: Plan, k: float) -> list[El]:
         ctx.log["line_warning"] = "mixed_hatch_step"
     if outer is None:
         ctx.log["line_warning"] = "unstable_perimeter"
+        shown = unconfirmed_outline(lines, medium, window, edge) if round_pens else None
+        if shown is not None:
+            # Плиты в результате нет: полосы вдоль края видны в спорных и в объём не идут.
+            rim, gaps = shown
+            result.append(
+                El("e0", "review", rim.exterior.buffer(1), {"reason": "slab_unconfirmed"})
+            )
+            result.extend(
+                El(f"e{i}", "review", g, {"reason": "slab_edge_gap"}) for i, g in enumerate(gaps, 1)
+            )
         return result
     if rescued:
         ctx.log["line_warning"] = "contact_perimeter"

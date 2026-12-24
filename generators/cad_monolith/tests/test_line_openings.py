@@ -15,7 +15,7 @@ from cad_monolith import page_cache
 from cad_monolith.axes import Axes
 from cad_monolith.context import Ctx
 from cad_monolith.elements import El
-from cad_monolith.line_plans import Plan, _settle, closed_by_underlay, extract
+from cad_monolith.line_plans import Plan, _settle, closed_by_underlay, extract, unconfirmed_outline
 from cad_monolith.params import load_params
 from cad_monolith.plan_masks import Fragment, Layers
 from tests.test_plan_field import INNER, NET, SLAB, STYLE, K, _concrete, _line
@@ -226,6 +226,36 @@ def test_thick_edge_gap_closed_by_a_medium_pen() -> None:
     assert near.log["line_warning"] == "contact_perimeter" and len(near.of("slab")) == 1
     far = _sheet(edge=_split_edge(7, color=(0, 0, 0), width=0.5))
     assert far.log["line_warning"] == "unstable_perimeter" and not far.of("slab")
+
+
+def test_unconfirmed_slab_edge_is_shown_but_gives_no_slab() -> None:
+    """Край, замкнутый средней линией дальше предела, виден в спорных вместе с просветом."""
+    sheet = _sheet(edge=_split_edge(90, color=(0, 0, 0), width=0.5))
+    assert not sheet.of("slab") and not sheet.of("slab_hole")
+    rim, = sheet.of("review", "slab_unconfirmed")
+    assert rim.covers(SLAB.exterior) and rim.area < 0.02 * SLAB.area
+    gap, = sheet.of("review", "slab_edge_gap")
+    x0, y0, x1, y1 = gap.bounds
+    assert 297 < x0 < 301 and 389 < x1 < 393 and y0 < 620 < y1
+    # Подтверждённый край и край без средней линии ничего нового не показывают.
+    near = _split_edge(6, color=(0, 0, 0), width=0.5)
+    for edge in (None, near, _split_edge(90, color=GRAY, width=1.0)):
+        shown = _sheet(edge=edge)
+        for reason in ("slab_unconfirmed", "slab_edge_gap"):
+            assert not shown.of("review", reason)
+
+
+def test_unconfirmed_edge_that_leaves_walls_outside_is_not_shown() -> None:
+    def line(*points: tuple[float, float]) -> tuple[LineString, float]:
+        return LineString(points), 1.08
+
+    thick = [line((0, 0), (300, 0)), line((300, 0), (300, 200)), line((0, 200), (0, 0))]
+    medium = [line((300, 200), (0, 200))]
+    window = box(-20, -20, 320, 320)
+    inside, wing = box(100, 50, 200, 100), box(100, 250, 140, 270)
+    shown = unconfirmed_outline(thick, medium, window, inside)
+    assert shown is not None and len(shown[1]) == 1
+    assert unconfirmed_outline(thick, medium, window, union_all([inside, wing])) is None
 
 
 def _strips(page: pymupdf.Page) -> None:
