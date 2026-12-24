@@ -272,6 +272,35 @@ def test_column_on_drawn_axis_continuation() -> None:
         assert _confirm(page, inside, [on_axis, beside, beyond]) == [True, False, False]
 
 
+@pytest.mark.parametrize(("lines", "drawn", "y", "expected"), [
+    ([500., 600.], [500., 600.], 550, True),
+    ([500., 600.], [500.], 550, False),                             # одна сторона не прочерчена
+    ([500., 680., 780., 880.], [500., 680., 780., 880.], 590, False),  # промежуток шире ряда
+])
+def test_column_in_cell_of_axes_from_two_grids(
+    lines: list[float], drawn: list[float], y: float, expected: bool,
+) -> None:
+    """Сбоку от всех осей, но между прочерченными: ячейку замыкают оси соседней сетки."""
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=1000, height=900)
+        inside = _plan(page, reach=890)
+        for line in drawn:
+            _chain(page, (60, line), (600, line))
+        beside = _at(page, 250, y, 60, 24)
+        assert _confirm(page, inside, [beside]) == [False]
+        assert _confirm(page, inside, [beside], ([100., 200.], lines)) == [expected]
+
+
+def test_legend_samples_in_cell_are_not_promoted() -> None:
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=1000, height=900)
+        inside = _plan(page, reach=890)
+        for line in (500, 600):
+            _chain(page, (60, line), (600, line))
+        samples = [_at(page, 250, 520 + 28 * j) for j in range(3)]
+        assert not any(_confirm(page, inside, samples, ([100., 200.], [500., 600.])))
+
+
 def test_row_continuing_accepted_columns() -> None:
     with pymupdf.open() as pdf:
         page = pdf.new_page(width=1000, height=900)

@@ -1,8 +1,8 @@
 """Вертикаль за рамками осей: оформление как у принятых и подтверждение, что это часть плана.
 
 Размер с принятыми не сравнивается: за рамками бывают свои сечения. Совпадения оформления и
-размера мало — нужно место: прочерченная ось или ряд. Принятые здесь другие спорные не
-подтверждают, цепочек нет. Расстояния считаются в долях шага ближайшей сетки вида.
+размера мало — нужно место: прочерченная ось, ячейка между осями или ряд. Принятые здесь другие
+спорные не подтверждают, цепочек нет. Расстояния считаются в долях шага ближайшей сетки вида.
 """
 
 from __future__ import annotations
@@ -281,9 +281,11 @@ class OffGrid:
     def _placed(
         self, shape: Polygon, members: Sequence[Polygon], samples: Sequence[Polygon],
     ) -> bool:
-        """Место: прочерченная ось, а для повторяющегося сечения — ещё и ряд."""
+        """Место: прочерченная ось или ячейка осей, а для повторяющегося сечения — ещё и ряд."""
         step = self._step(shape)
         if any(self._on_axis(shape, axis, step) for axis in (0, 1)):
+            return True
+        if all(self._between_axes(shape, axis, step) for axis in (0, 1)):
             return True
         repeated = self._twin(shape, samples) or sum(
             _same_outline(shape, other) for other in members
@@ -394,6 +396,24 @@ class OffGrid:
                         and self._connected(axis, line, cross, centre[along], half[along], step)):
                     return True
         return False
+
+    def _between_axes(self, shape: Polygon, axis: int, step: float) -> bool:
+        """С обеих сторон от контура рядом прочерчены оси плана, и промежуток не больше шага ряда.
+
+        Оси могут быть из разных сеток: между корпусами ячейку замыкают соседние. Образец легенды
+        и таблица внутри ячейки не стоят — через них оси не чертят.
+        """
+        centre, half, along = _centre(shape), _half(shape), 1 - axis
+        sides: list[list[float]] = [[], []]
+        for grid in self._grids:
+            for line in grid.lines[axis]:
+                if (abs(line - centre[axis]) < _GAP_STEPS * step
+                        and self._drawn(axis, line, centre[along], step / 2)
+                        and self._connected(
+                            axis, line, grid.lines[along], centre[along], half[along], step)):
+                    sides[line > centre[axis]].append(line)
+        below, above = sides
+        return bool(below and above) and min(above) - max(below) <= _GAP_STEPS * step
 
     def _on_axis_strokes(self, axis: int, line: float) -> list[_Stroke]:
         """Все отрезки, прочерченные по прямой оси."""
