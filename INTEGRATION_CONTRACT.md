@@ -1271,3 +1271,19 @@ neutral_segments, inner_association_variant, default_attempt}`. Лист, под
 | `Масштаб.json` → `source` | `axis_grid`, если масштаб взят у сетки; иначе `dimension_chains`, как раньше (при `operator_scales` — прежнее значение) |
 
 Потребителям: `cad_mep.v16.1` (п. 22) читает масштаб листа при `source = dimension_chains` и `status = dimension_checks_passed`; с `cad_mep.v16.12` то же условие допускает и `source = axis_grid` (`plan.AUTO_SCALE_SOURCES`; `status = needs_review` по-прежнему отказ `scale_invalid`), `params_sha256` не меняется. Лист, подтверждённый цепочками, не меняется. Тесты: `engine/source/…/tests/test_axis_scale.py`, `generators/cad_mep/tests/test_v16_1.py`.
+
+## 47. Участки кровли: блок `roof` в `walls.json`, `cad_walls.v1.32`
+
+Добавлен верхний ключ `roof`; остальные ключи, в том числе `levels`, не меняются. Блок заполняется только на листе кровли, на прочих листах — пустой блок со статусом. `params_sha256` меняется.
+
+| Поле | Значение |
+|---|---|
+| `status`, `message` | `ok` — все подписи уклона лежат на участках; `partial` — часть подписей вне участков (`slopes_unplaced` из `slopes_total`); прочие статусы — участков нет, причина в `message`. Нулевая `area_mm2` при таком статусе значит «не определено», а не «кровли нет» |
+| `source` | `facets` — залитые скаты PDF, `lines` — контур по линиям парапета, `mixed`; `null`, если участков нет |
+| `areas[]` | `id` `r<N>`, `area_mm2`, `perimeter_mm`, `holes_perimeter_mm`, `shell`, `holes` (мм вида), `low_mm` / `high_mm` (отметки; `null` — нет), `other_marks_mm` (отметки другой группы внутри участка), `evidence` (`slope_label` / `hipped_facets`), `slopes_permille`, `facets`, `source` |
+| `rejected[]` | `area_mm2`, `reason`, `shell`; `no_slope` — нет ни подписи уклона, ни сходящихся скатов (навес, шахта); `ramp` — участок по линиям, все уклоны которого не меньше `roof_line_max_slope_permille` (50 ‰) |
+| `area_mm2` | сумма `areas[].area_mm2`: площадь в плане, без пересчёта на уклон и без заведения на парапет |
+
+По линиям участок строится только для подписей, не лёгших на заливки, и только если заливки накрыли не больше `roof_line_max_filled_share` (0,5) подписей. Такой участок требует проверки человеком. Перепады высот внутри одного залитого пятна на участки не делятся: признак — непустой `other_marks_mm`.
+
+Потребителям: участок — кандидат, в объёмы он входит после принятия человеком (ADR-0064 Quantor). Тесты: `generators/cad_walls/tests/test_v132.py`, `test_v132_lines.py`.
