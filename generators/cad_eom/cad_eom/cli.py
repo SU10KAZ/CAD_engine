@@ -42,6 +42,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--floor-height-mm", type=int, default=None)
     p.add_argument("--slab-thickness-mm", type=int, default=None)
     p.add_argument("--clear-height-mm", type=int, default=None)
+    p.add_argument(
+        "--floor-panels",
+        type=int,
+        default=None,
+        help="щитов на этаже: по одному на квартирный стояк, по схеме ВРУ",
+    )
+    p.add_argument("--floor-panel-width-mm", type=int, default=None, help="ширина корпуса щита")
     p.add_argument("--approval-id", default=None)
     p.add_argument(
         "--mep-routes3d",
@@ -69,6 +76,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         clear_height_mm=ns.clear_height_mm,
         approval_id=ns.approval_id,
         mep_routes3d=ns.mep_routes3d,
+        floor_panels=ns.floor_panels,
+        floor_panel_width_mm=ns.floor_panel_width_mm,
     )
     started = time.monotonic()
     try:

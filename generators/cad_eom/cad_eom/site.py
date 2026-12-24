@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -58,14 +60,57 @@ def heights(p: EomParams, lv: Levels) -> Heights:
     )
 
 
+DASHES = "-\u2010\u2011\u2012\u2013\u2014\u2212"
+
+
 def _norm(name: str) -> str:
-    return name.lower().replace(" ", "").replace(" ", "")
+    """Без пробелов и тире: «Кухня – ниша» и «кухня-ниша» — одно и то же."""
+    return "".join(ch for ch in name.lower() if not ch.isspace() and ch not in DASHES)
 
 
 def has_word(name: str, words: tuple[str, ...]) -> bool:
     """Слово в названии; короткие слова (≤ 2 букв, «су») — только целым названием."""
     n = _norm(name)
-    return any((w == n) if len(w) <= 2 else (w in n) for w in words)
+    return any((w == n) if len(w) <= 2 else (w in n) for w in map(_norm, words))
+
+
+@dataclass(frozen=True)
+class RoomWords:
+    """Слова названий: жилые, вспомогательные, кухня, ниша (кухня без своего помещения)."""
+
+    living: tuple[str, ...]
+    service: tuple[str, ...]
+    kitchen: tuple[str, ...]
+    niche: tuple[str, ...]
+
+
+# «Гардеробная при спальне» — вспомогательное помещение, «Холл-гостиная» — не понять
+BELONGS = re.compile(r"(?<!\w)(при|в|у|для|к|из)(?!\w)")
+
+
+def _first(name: str, words: tuple[str, ...]) -> float:
+    """Место первого из слов в названии; нет ни одного — бесконечность."""
+    n = _norm(name)
+    return min((n.find(w) for w in map(_norm, words) if has_word(name, (w,))), default=INF)
+
+
+def living_rooms(names: Iterable[str], w: RoomWords) -> tuple[int, list[str]]:
+    """Комнат в квартире без той, что объединена с кухней, и названия, по которым назначение не
+    понять. «Кухня-гостиная» жилой не считается; кухня-ниша занимает одну из жилых: четыре жилые с
+    ней — это «4Е», комнат 3; одна — студия, 0."""
+    rooms, niche, studio, unknown = 0, False, False, []
+    for q in names:
+        living, service = _first(q, w.living), _first(q, w.service)
+        if has_word(q, w.kitchen):
+            studio = studio or living < INF
+            niche = niche or (living == INF and has_word(q, w.niche))
+        elif living < service:
+            rooms += 1
+        elif service == INF or (living < INF and not BELONGS.search(q.lower())):
+            unknown.append(q or "без названия")
+    if not rooms and not studio:
+        unknown.append("жилых комнат нет")
+    return max(rooms - niche, 0), unknown
 
 
 class Site:

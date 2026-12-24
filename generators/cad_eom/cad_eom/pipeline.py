@@ -13,19 +13,21 @@ from pathlib import Path
 
 from cad_eom import checks, output, takeoff
 from cad_eom.eo import Eo
-from cad_eom.model import FloorPanel, Pt, Result
+from cad_eom.model import FloorPanel, Niche, Pt, Result
 from cad_eom.panels import entries, floor_panels, place_cabinets
 from cad_eom.params import EomParams, load_params
 from cad_eom.site import Site
 from cad_eom.ss import Ss
 from cad_eom.version import GENERATOR_VERSION
 from cad_mep import elevations, levels, rooms, route
-from cad_mep.errors import EXIT_NO_ROUTES, MepError
+from cad_mep.errors import EXIT_INPUT, EXIT_NO_ROUTES, MepError
 from cad_mep.issues import Issue
 from cad_mep.plan import build_plan_model, open_plan
 
 HEIGHT_MIN_MM = 2000
 HEIGHT_MAX_MM = 6000
+FLOOR_PANELS_MIN, FLOOR_PANELS_MAX = 1, 12
+PANEL_WIDTH_MIN_MM, PANEL_WIDTH_MAX_MM = 300, 1500
 MEP_ROUTES3D_SCHEMA = "cad_mep_routes3d.v1"
 
 JsonObj = dict[str, object]
@@ -48,6 +50,10 @@ class Args:
     approval_id: str | None = None
     # routes3d.json механики (cad_mep) того же вида: проверка пересечений; None — не проверяется
     mep_routes3d: Path | None = None
+    # этажные щиты: число — по схеме ВРУ (по одному на квартирный стояк), ширина корпуса; None —
+    # минимум по пределу квартир на щит с замечанием и ширина из таблицы параметров
+    floor_panels: int | None = None
+    floor_panel_width_mm: int | None = None
 
 
 def sha256_file(path: Path) -> str:
@@ -64,6 +70,12 @@ def _validate(args: Args) -> None:
         raise MepError(
             "height_invalid", f"высота этажа {height} мм вне {HEIGHT_MIN_MM}…{HEIGHT_MAX_MM}"
         )
+    for value, lo, hi, what in (
+        (args.floor_panels, FLOOR_PANELS_MIN, FLOOR_PANELS_MAX, "число щитов на этаже"),
+        (args.floor_panel_width_mm, PANEL_WIDTH_MIN_MM, PANEL_WIDTH_MAX_MM, "ширина щита, мм:"),
+    ):
+        if value is not None and not (lo <= value <= hi):
+            raise MepError("floor_panels_invalid", f"{what} {value} вне {lo}…{hi}", EXIT_INPUT)
     levels.validate_slab(args.slab_thickness_mm)
     levels.validate_clear(args.clear_height_mm, args.slab_thickness_mm)
     elevation = args.floor_elevation_mm
@@ -129,13 +141,13 @@ def generate(args: Args) -> JsonObj:
     res = Result()
     shift: Pt = (plan.fx0, plan.fy0)
     ents = entries(s, res)
-    panels = floor_panels(s, ents, res)
-    place_cabinets(s, panels, res)
-    eo = Eo(s, ents, panels, res)
+    niches = floor_panels(s, ents, res, args.floor_panels, args.floor_panel_width_mm)
+    place_cabinets(s, niches, res)
+    eo = Eo(s, ents, niches, res)
     eo.floor_panel_devices()
     eo.apartments()
     eo.mop()
-    ss_risers = Ss(s, ents, panels, eo.shmk, res).run()
+    ss_risers = Ss(s, ents, niches, eo.shmk, res).run()
     eo.risers(ss_risers)
     n_feed = sum(1 for q in res.polys if q.layer == "E-EO-FEED")
     if not n_feed:
@@ -209,6 +221,8 @@ def generate(args: Args) -> JsonObj:
         "mep_params_sha256": mp.sha256,
         "view_folder": args.view_folder,
         "approval_id": args.approval_id,
+        "floor_panels": args.floor_panels,
+        "floor_panel_width_mm": args.floor_panel_width_mm,
         "mep_routes3d_sha256": sha256_file(args.mep_routes3d) if args.mep_routes3d else None,
         "eom_routes_dxf_sha256": dxf_sha,
         "params": p.dump(),
@@ -218,7 +232,7 @@ def generate(args: Args) -> JsonObj:
         "status": "candidate_requires_review",
         "provenance": prov,
         "elevation": _elevation(s, resolved, lv, pm.lab.elevation_marks_mm),
-        "panels": [_panel_json(fp, s, shift) for fp in panels],
+        "panels": [_panel_json(nc, fp, s, shift) for nc in niches for fp in nc.panels],
         "apartments": _apartments_json(s, res, per),
         "quantities": takeoff.quantities(res, p),
         "assumptions": [*p.assumed(), *DECISIONS],
@@ -300,7 +314,7 @@ def _elevation(
     }
 
 
-def _panel_json(fp: FloorPanel, s: Site, shift: Pt) -> JsonObj:
+def _panel_json(nc: Niche, fp: FloorPanel, s: Site, shift: Pt) -> JsonObj:
     p: EomParams = s.p
     number = {a.idx: a.number for a in s.m.apts.values()}
 
@@ -309,16 +323,17 @@ def _panel_json(fp: FloorPanel, s: Site, shift: Pt) -> JsonObj:
 
     return {
         "name": fp.name,
-        "shaft": fp.shaft_id,
-        "niche_shafts": list(fp.shaft_ids),
+        "shaft": nc.shaft_id,
+        "niche_shafts": list(nc.shaft_ids),
         "pos_dxf_mm": dxf(fp.face),
-        "normal": [fp.normal[0], fp.normal[1]],
+        "normal": [nc.normal[0], nc.normal[1]],
         "apartments": [number[a] for a in fp.apts],
         "apartments_count": len(fp.apts),
         "width_mm": fp.width_mm,
+        "width_source": fp.width_source,
         "height_mm": round(p.num("panel_floor_h_mm")),
         "bottom_mm": round(p.num("panel_floor_bottom_mm")),
-        "ss_cabinet": {"pos_dxf_mm": dxf(fp.cabinet_face), "shaft": fp.cabinet_shaft},
+        "ss_cabinet": {"pos_dxf_mm": dxf(nc.cabinet_face), "shaft": nc.cabinet_shaft},
     }
 
 
@@ -338,9 +353,9 @@ def _apartments_json(s: Site, res: Result, per: dict[str, dict[str, float]]) -> 
 DECISIONS: list[dict[str, object]] = [
     {
         "name": "decision.panel_floor",
-        "value": "ниша ЭО = один ЩЭ",
+        "value": "по одному ЩЭ на квартирный стояк",
         "unit": "",
-        "note": "шахты ЭО в МОП ближе panel_shaft_cluster_mm — одна ниша; ЩЭ у самой крупной шахты ниши со стороны МОП; квартиры — по ближайшему по пути через МОП ЩЭ",
+        "note": "число щитов задаёт человек по схеме ВРУ, не задано — минимум по panel_floor_max_apts с замечанием; шахты ЭО в МОП ближе panel_shaft_cluster_mm — одна ниша; несколько щитов ниши — у меток стояков ЭО с шагом не меньше ширины щита, иначе вплотную посередине ниши; квартиры — по ближайшей по пути через МОП нише и поровну между её щитами, соседние двери вместе",
     },
     {
         "name": "decision.panel_shell",

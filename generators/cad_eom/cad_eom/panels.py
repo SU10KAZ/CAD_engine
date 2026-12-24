@@ -1,20 +1,30 @@
-"""Щиты: вводы квартир, ЩЭ в нишах шахт ЭО (одна ниша — один ЩЭ), квартиры по ближайшему ЩЭ,
-ЩМк в прихожей у входной двери, шкаф СС у шахты СС рядом со своим ЩЭ."""
+"""Щиты: вводы квартир, ЩЭ в нишах шахт ЭО (по одному на квартирный стояк), квартиры — по ближайшей
+нише и поровну между её щитами, ЩМк в прихожей у входной двери, шкаф СС рядом со щитами ниши."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations, pairwise
 
 from shapely.geometry import LineString, Point
+from shapely.ops import nearest_points
 
 from cad_eom import geo
-from cad_eom.model import FloorPanel, Pt, Result
+from cad_eom.model import FloorPanel, Niche, Pt, Result
+from cad_eom.params import EomParams
 from cad_eom.site import Site
+from cad_eom.walls import Spot, clash, clear_wall
 from cad_mep.dxfin import Door
 from cad_mep.errors import EXIT_NO_ROUTES, MepError
 from cad_mep.rooms import Apartment, Shaft
 from cad_mep.route import node_path
+
+# щит напротив шахты и ряд посередине ниши сдвигаются вдоль стены не дальше 1 м
+ROW_SHIFTS_MM = sorted((100.0 * i for i in range(-10, 11)), key=lambda v: (abs(v), v))
+SETTLE_LIMIT = 20_000  # проб при расстановке рядов соседних ниш
+RISER_EDGE_MM = 60.0  # стояк не ближе этого к стенке шахты, если подпись стоит вне её
 
 
 @dataclass
@@ -79,7 +89,7 @@ def entries(s: Site, res: Result) -> dict[int, Entry]:
     return out
 
 
-# ---------- ЩЭ
+# ---------- ниша ЭО
 def _clusters(shafts: list[Shaft], gap: float) -> list[list[Shaft]]:
     parent = list(range(len(shafts)))
 
@@ -123,8 +133,142 @@ def shaft_face(s: Site, sh: Shaft) -> tuple[Pt, Pt, int] | None:
     return (face or ex, n, comp)
 
 
-def floor_panels(s: Site, ents: dict[int, Entry], res: Result) -> list[FloorPanel]:
-    p, rg = s.p, s.rg
+# ---------- сколько щитов и чьи квартиры
+def panel_quota(loads: Sequence[int], count: int | None, cap: int) -> list[int]:
+    """Щитов в каждой нише. Не задано — минимум, по cap квартир на щит; задано — по одному на нишу,
+    остальные туда, где на щит приходится больше квартир (count не меньше числа ниш)."""
+    if count is None:
+        return [max(1, math.ceil(n / cap)) for n in loads]
+    out = [1] * len(loads)
+    for _ in range(count - len(loads)):
+        out[max(range(len(loads)), key=lambda i: (loads[i] / out[i], -i))] += 1
+    return out
+
+
+def door_groups(
+    far: Mapping[tuple[int, int], float], doors: Sequence[int], k: int
+) -> list[list[int]]:
+    """Квартиры ниши — на k групп поровну (разница не больше одной), соседние двери вместе.
+
+    far — расстояние по коридору между дверями. Двери выстраиваются вдоль коридора — по разности
+    расстояний до двух самых далёких друг от друга, — группы берутся подряд; кому достаётся лишняя
+    квартира, решает сумма расстояний внутри групп.
+    """
+    order = sorted(doors)
+    if len(order) > 1:
+        a, b = max(combinations(order, 2), key=lambda q: far[q])
+        order.sort(key=lambda d: (far[d, a] - far[d, b], d))
+    small, extra = divmod(len(order), k)
+    best: tuple[float, list[list[int]]] | None = None
+    for big in combinations(range(k), extra):
+        groups: list[list[int]] = []
+        i = 0
+        for g in range(k):
+            size = small + (g in big)
+            groups.append(order[i : i + size])
+            i += size
+        cost = sum(far[q] for g in groups for q in combinations(g, 2))
+        if best is None or cost < best[0] - 1e-6:
+            best = (cost, groups)
+    return best[1] if best is not None else [[] for _ in range(k)]
+
+
+def mark_offsets(marks: Sequence[float], k: int, room_mm: float) -> list[list[float]]:
+    """Места k щитов у меток стояков вдоль стены с шагом не меньше room_mm, самый тесный набор —
+    первым. Метка ближе ширины щита к соседней — не место щита (стояк СПЗ)."""
+    picks = [
+        list(q)
+        for q in combinations(sorted(set(marks)), k)
+        if all(b - a >= room_mm for a, b in pairwise(q))
+    ]
+    return sorted(picks, key=lambda q: (round(q[-1] - q[0], 3), q))
+
+
+def drawn_width(p: EomParams, width_mm: int | None) -> int:
+    """Ширина щита на чертеже: не определена — наибольшая из таблицы."""
+    if width_mm is not None:
+        return width_mm
+    return round(max(p.num_map("panel_floor_width_by_apts").values()))
+
+
+# ---------- ниши и щиты
+def floor_panels(
+    s: Site,
+    ents: dict[int, Entry],
+    res: Result,
+    count: int | None = None,
+    width_mm: int | None = None,
+) -> list[Niche]:
+    """Ниши шахт ЭО и щиты в них. count — щитов на этаже (столько, сколько квартирных стояков
+    приходит на этаж по схеме ВРУ), width_mm — ширина корпуса; оба задаёт человек."""
+    p = s.p
+    niches = _niches(s, res)
+    _nearest(s, ents, niches)
+    busy = [nc for nc in niches if nc.apts]
+    if busy:
+        for nc in niches:
+            if not nc.apts:
+                res.issue(
+                    "niche_without_apartments",
+                    f"ниша ЭО у шахты {nc.shaft_id}: ближайших квартир нет, щит не ставится",
+                )
+        niches = busy
+    if count is not None and count < len(niches):
+        # стояков меньше, чем ниш: щиты там, где ближе больше квартир
+        ranked = sorted(range(len(niches)), key=lambda i: (-len(niches[i].apts), i))[:count]
+        niches = [niches[i] for i in sorted(ranked)]
+        _nearest(s, ents, niches)
+    served = {a for nc in niches for a in nc.apts}
+    for ai, e in sorted(ents.items()):
+        if ai not in served:
+            res.issue(
+                "apt_no_panel_path", f"{e.apt.number}: путь от ЩЭ по МОП не найден", e.apt.number
+            )
+    cap = p.count("panel_floor_max_apts")
+    quota = panel_quota([len(nc.apts) for nc in niches], count, cap)
+    name = p.text("panel_floor_name")
+    rows: list[_Row] = []
+    for nc, n in zip(niches, quota, strict=True):
+        groups = door_groups(_door_far(s, ents, nc.apts), nc.apts, n) if n > 1 else [nc.apts]
+        rows.append(_row(s, nc, groups, width_mm))
+    k = 0
+    for row, place in zip(rows, _settle(s, rows, res), strict=True):
+        row.nc.panels = _stand(s, ents, row, place, "operator" if width_mm is not None else "table")
+        for fp in row.nc.panels:
+            k += 1
+            fp.name = f"{name}-{k}"
+            if not fp.apts:
+                res.issue("panel_floor_no_apartments", f"{fp.name}: квартир нет, щит проверить")
+            if len(fp.apts) > cap:
+                res.issue(
+                    "panel_over_capacity",
+                    f"{fp.name}: {len(fp.apts)} кв. — на щит не больше {cap} (ГОСТ 32395-2020)",
+                )
+            if fp.apts and fp.width_mm is None:
+                res.issue(
+                    "panel_floor_size_unknown",
+                    f"{fp.name}: {len(fp.apts)} кв. — ширина щита не задана и в таблице "
+                    "(4, 5–6 кв.) её нет",
+                )
+    known = [fp for nc in niches for fp in nc.panels if fp.width_source == "table"]
+    if known:
+        res.issue(
+            "panel_width_assumed",
+            "ширина щитов не задана, взята по таблице: "
+            + ", ".join(f"{fp.name} — {fp.width_mm} мм" for fp in known)
+            + "; сверить с РД или чертежом изготовителя",
+        )
+    if count is None:
+        res.issue(
+            "panel_count_assumed",
+            f"число щитов на этаже не задано: взято {k}, в каждой нише по {cap} квартир на щит; "
+            "сверить со схемой ВРУ (щитов столько, сколько квартирных стояков приходит на этаж)",
+        )
+    return niches
+
+
+def _niches(s: Site, res: Result) -> list[Niche]:
+    p = s.p
     eo = [
         sh
         for sh in s.m.shafts
@@ -136,113 +280,369 @@ def floor_panels(s: Site, ents: dict[int, Entry], res: Result) -> list[FloorPane
             "на плане нет шахт ЭО с выходом в МОП: ЩЭ поставить некуда",
             EXIT_NO_ROUTES,
         )
-    panels: list[FloorPanel] = []
-    name = p.text("panel_floor_name")
-    for k, grp in enumerate(_clusters(eo, p.num("panel_shaft_cluster_mm")), start=1):
+    out: list[Niche] = []
+    for grp in _clusters(eo, p.num("panel_shaft_cluster_mm")):
         sh = max(grp, key=lambda q: (q.area_m2, -q.centroid[0]))
         hit = shaft_face(s, sh)
         if hit is None:
             continue
         face, n, _comp = hit
-        node = rg.node(*geo.add(face, n, 100.0), r_mm=600.0, only_mop=True)
+        node = s.rg.node(*geo.add(face, n, 100.0), r_mm=600.0, only_mop=True)
         if node is None:
-            res.issue("panel_floor_no_corridor", f"{name} у шахты {sh.id}: нет МОП рядом")
+            res.issue("panel_floor_no_corridor", f"ниша ЭО у шахты {sh.id}: нет МОП рядом")
             continue
-        panels.append(FloorPanel(f"{name}-{k}", sh.id, [q.id for q in grp], face, n, node))
-    if not panels:
+        out.append(Niche(sh.id, [q.id for q in grp], face, n, node))
+    if not out:
         raise MepError("no_floor_panel", "ни одной ниши ЭО с выходом в МОП", EXIT_NO_ROUTES)
-    # квартиры — по ближайшему по пути ЩЭ (одно лесное дерево по МОП, квартиры закрыты)
-    by_node = {fp.node: fp for fp in panels}
-    targets = {e.n_mop for e in ents.values()}
-    forest = s.tree(s.rg_eo, list(by_node), targets, s.mop_only())
+    return out
+
+
+def _nearest(s: Site, ents: dict[int, Entry], niches: list[Niche]) -> None:
+    """Квартиры — по ближайшей по пути нише (одно лесное дерево по МОП, квартиры закрыты)."""
+    by_node = {nc.node: nc for nc in niches}
+    for nc in niches:
+        nc.apts = []
+    forest = s.tree(s.rg_eo, list(by_node), {e.n_mop for e in ents.values()}, s.mop_only())
     for ai, e in sorted(ents.items()):
         path = node_path(forest, e.n_mop)
-        if not path:
-            res.issue(
-                "apt_no_panel_path", f"{e.apt.number}: путь от ЩЭ по МОП не найден", e.apt.number
-            )
-            continue
-        by_node[path[0]].apts.append(ai)
-    widths = p.num_map("panel_floor_width_by_apts")
-    for fp in panels:
-        n_apt = len(fp.apts)
-        w = widths.get(str(n_apt))
-        fp.width_mm = round(w) if w is not None else None
-        if w is None:
-            res.issue(
-                "panel_floor_size_unknown",
-                f"{fp.name}: {n_apt} кв. — габарит ЩЭ в таблице ИОС1.1 (4, 5–6 кв.) не задан, "
-                "ширина не определена",
-            )
-    return panels
+        if path:
+            by_node[path[0]].apts.append(ai)
 
 
-def place_cabinets(s: Site, panels: list[FloorPanel], res: Result) -> None:
-    """Шкаф СС — у шахты СС того же узла ниш, не вплотную к ЩЭ; нет — рядом с ЩЭ на той же стене."""
+def _door_far(s: Site, ents: dict[int, Entry], apts: Sequence[int]) -> dict[tuple[int, int], float]:
+    """Длина пути по МОП между дверями квартир, мм (квартиры закрыты)."""
+    targets = {ents[a].n_mop for a in apts}
+    out: dict[tuple[int, int], float] = {}
+    for a in apts:
+        tree = s.tree(s.rg_eo, [ents[a].n_mop], targets, s.mop_only())
+        for b in apts:
+            out[a, b] = max(len(node_path(tree, ents[b].n_mop)) - 1, 0) * s.rg_eo.step
+    return {(a, b): (v + out[b, a]) / 2 for (a, b), v in out.items()}
+
+
+@dataclass
+class _Row:
+    """Ряд щитов ниши: чьи квартиры, ширины корпусов и места вдоль стены, куда его можно ставить."""
+
+    nc: Niche
+    groups: list[list[int]]
+    widths: list[int | None]
+    drawn: int
+    shafts: list[Shaft]
+    places: list[tuple[list[float], bool]]  # от середины грани ниши; True — у меток ЭО
+    free: list[int]  # места на ровной стене без дверей, лучшее — первым
+
+
+def _spots(p: EomParams, nc: Niche, offs: Sequence[float], drawn: float) -> list[Spot]:
+    t = geo.perp(nc.normal)
+    depth = p.num("panel_floor_d_mm")
+    return [Spot(geo.add(nc.face, t, o), nc.normal, drawn / 2, depth) for o in offs]
+
+
+def _row(s: Site, nc: Niche, groups: list[list[int]], width_mm: int | None) -> _Row:
+    """Места ряда. Один щит — напротив шахты; несколько — у меток стояков ЭО, а если меток не
+    хватает или стена под ними занята — вплотную посередине ниши; не вышло — со сдвигом до 1 м."""
+    p, k = s.p, len(groups)
+    table = p.num_map("panel_floor_width_by_apts")
+    widths = [width_mm if width_mm is not None else _table_width(table, len(g)) for g in groups]
+    drawn = max(drawn_width(p, w) for w in widths)
+    shafts = [sh for sh in s.m.shafts if sh.id in nc.shaft_ids]
+    if k == 1:
+        places = [([d], False) for d in ROW_SHIFTS_MM]
+    else:
+        t = geo.perp(nc.normal)
+        step = drawn + p.num("panel_floor_gap_mm")
+        places = [
+            (q, True) for q in mark_offsets([_along(nc, t, x.label_pt) for x in shafts], k, step)
+        ]
+        lo, hi = _span(shafts, nc, t)
+        middle = [(lo + hi) / 2 + (i - (k - 1) / 2) * step for i in range(k)]
+        places += [([o + d for o in middle], False) for d in ROW_SHIFTS_MM]
+    comp = geo.comp_at(s.m, geo.add(nc.face, nc.normal, 150.0))
+    clear = p.num("panel_floor_door_clear_mm")
+    free = [
+        i
+        for i, (offs, _marks) in enumerate(places)
+        if all(clear_wall(s, q, comp, clear) for q in _spots(p, nc, offs, drawn))
+    ]
+    return _Row(nc, groups, widths, drawn, shafts, places, free)
+
+
+def _settle(s: Site, rows: list[_Row], res: Result) -> list[int]:
+    """Место каждого ряда: первый по порядку набор, где щиты разных ниш не мешают друг другу."""
+    p = s.p
+    gap = p.num("panel_floor_gap_mm")
+    spots = [[_spots(p, r.nc, offs, r.drawn) for offs, _marks in r.places] for r in rows]
+    pick: list[int] = []
+    tried = 0
+
+    def fits(i: int, j: int) -> bool:
+        return not any(
+            clash(a, b, gap) for q, u in enumerate(pick) for a in spots[q][u] for b in spots[i][j]
+        )
+
+    def go(i: int) -> bool:
+        nonlocal tried
+        if i == len(rows):
+            return True
+        for j in rows[i].free or [0]:
+            tried += 1
+            if tried > SETTLE_LIMIT:
+                return False
+            if fits(i, j):
+                pick.append(j)
+                if go(i + 1):
+                    return True
+                pick.pop()
+        return False
+
+    together = go(0)
+    if not together:
+        pick.clear()
+        for i, r in enumerate(rows):
+            pick.append(next((j for j in r.free if fits(i, j)), (r.free or [0])[0]))
+    for i, r in enumerate(rows):
+        _place_issues(r, pick[i], res)
+        near = {
+            rows[q].nc.shaft_id
+            for q in range(len(rows))
+            if q != i
+            and any(clash(a, b, gap) for a in spots[q][pick[q]] for b in spots[i][pick[i]])
+        }
+        if near:
+            res.issue(
+                "panel_row_clash",
+                f"ниша {r.nc.shaft_id}: щиты не помещаются рядом со щитами ниши "
+                f"{', '.join(sorted(near))} — место проверить",
+            )
+    return pick
+
+
+def _place_issues(r: _Row, place: int, res: Result) -> None:
+    k = len(r.groups)
+    offs, at_marks = r.places[place]
+    if not r.free:
+        what = "под щит" if k == 1 else f"под весь ряд из {k} щитов"
+        res.issue(
+            "panel_row_wall",
+            f"ниша {r.nc.shaft_id}, ширина щита {r.drawn} мм: ровной стены без дверей {what} нет — "
+            "место проверить",
+        )
+    if k > 1 and not at_marks:
+        res.issue(
+            "panel_not_at_marks",
+            f"ниша {r.nc.shaft_id}: щиты стоят не напротив подписей стояков ЭО (подписей "
+            f"{len(r.shafts)}, щитов {k}) — места щитов и их стояков условные",
+        )
+    if k == 1 and offs[0]:
+        res.issue(
+            "panel_shifted",
+            f"ниша {r.nc.shaft_id}: щит сдвинут вдоль стены на {abs(offs[0]):.0f} мм от шахты — "
+            "напротив неё дверь, выступ стены или другой щит",
+        )
+
+
+def _stand(s: Site, ents: dict[int, Entry], row: _Row, place: int, source: str) -> list[FloorPanel]:
+    """Щиты ряда на выбранном месте: узлы сетки, чьи квартиры у какого щита, стояки."""
+    nc, groups, k = row.nc, row.groups, len(row.groups)
+    t = geo.perp(nc.normal)
+    offs, at_marks = row.places[place]
+    nc.row_center = geo.add(nc.face, t, (offs[0] + offs[-1]) / 2)
+    nc.row_half_mm = (offs[-1] - offs[0]) / 2 + row.drawn / 2
+    nodes: list[int] = []
+    for o in offs:
+        q = s.rg.node(*geo.add(geo.add(nc.face, t, o), nc.normal, 100.0), r_mm=600.0, only_mop=True)
+        nodes.append(q if q is not None else nc.node)
+    size = dict(zip(map(tuple, groups), row.widths, strict=True))
+    if k == 1:
+        order = groups
+        risers = [next(sh for sh in row.shafts if sh.id == nc.shaft_id).centroid]
+    else:
+        # группа, которой ближе левый край ряда, — у левого щита: линии соседних щитов не
+        # перекрещены
+        targets = {ents[a].n_mop for a in nc.apts}
+        left = s.tree(s.rg_eo, [nodes[0]], targets, s.mop_only())
+        right = s.tree(s.rg_eo, [nodes[-1]], targets, s.mop_only())
+
+        def lean(g: list[int]) -> tuple[bool, float, list[int]]:
+            d = [left[ents[a].n_mop] - right[ents[a].n_mop] for a in g]
+            d = [v for v in d if math.isfinite(v)]
+            return (not g, sum(d) / len(d) if d else 0.0, g)
+
+        order = sorted(groups, key=lean)
+        risers = _riser_points(row.shafts, nc, t, offs, at_marks=at_marks)
+    out: list[FloorPanel] = []
+    for o, node, riser, g in zip(offs, nodes, risers, order, strict=True):
+        w = size[tuple(g)]
+        face = geo.add(nc.face, t, o)
+        out.append(
+            FloorPanel("", face, node, riser, sorted(g), w, source if w is not None else None)
+        )
+    return out
+
+
+def _table_width(table: dict[str, float], n_apts: int) -> int | None:
+    w = table.get(str(n_apts))
+    return round(w) if w is not None else None
+
+
+def _along(nc: Niche, t: Pt, q: Pt) -> float:
+    """Место точки вдоль стены от середины лицевой грани ниши, мм."""
+    return round(geo.dot(geo.sub(q, nc.face), t))
+
+
+def _span(shafts: list[Shaft], nc: Niche, t: Pt) -> tuple[float, float]:
+    """Края ниши вдоль стены: контуры всех её шахт."""
+    v = [
+        _along(nc, t, (float(c[0]), float(c[1])))
+        for sh in shafts
+        if sh.contour is not None
+        for c in sh.contour.exterior.coords
+    ]
+    return (min(v), max(v)) if v else (0.0, 0.0)
+
+
+def _in_shaft(sh: Shaft, q: Pt) -> Pt:
+    """Точка q; подпись стоит рядом с шахтой — ближайшая точка внутри неё."""
+    if sh.contour is None or sh.contour.contains(Point(q)):
+        return q
+    inner = sh.contour.buffer(-RISER_EDGE_MM)
+    if inner.is_empty:
+        return sh.centroid
+    near = nearest_points(inner, Point(q))[0]
+    return (float(near.x), float(near.y))
+
+
+def _riser_points(
+    shafts: list[Shaft], nc: Niche, t: Pt, offs: Sequence[float], at_marks: bool
+) -> list[Pt]:
+    """Стояки щитов: метки ЭО, напротив которых стоят щиты, иначе — поровну вдоль самой крупной
+    шахты ниши."""
+    if at_marks:
+        by = {_along(nc, t, sh.label_pt): _in_shaft(sh, sh.label_pt) for sh in shafts}
+        return [by[o] for o in offs]
+    main = next(sh for sh in shafts if sh.id == nc.shaft_id)
+    lo, hi = _span([main], nc, t)
+    mid = _along(nc, t, main.centroid)
+    out: list[Pt] = []
+    for i in range(len(offs)):
+        q = geo.add(main.centroid, t, lo + (i + 0.5) * (hi - lo) / len(offs) - mid)
+        inside = main.contour is not None and main.contour.contains(Point(q))
+        out.append(q if inside else main.centroid)
+    return out
+
+
+def place_cabinets(s: Site, niches: list[Niche], res: Result) -> None:
+    """Шкаф СС — один на нишу: у шахты СС того же узла ниш, не вплотную к щитам; нет — рядом со
+    щитами на той же стене; нет и там места — на месте щитов с замечанием. Щиты и шкафы других
+    ниш и двери не закрываются."""
     p, rg = s.p, s.rg
-    cab_w = p.size("ss_cabinet_size_mm")[0]
+    cab_w, _cab_h, cab_d = p.size("ss_cabinet_size_mm")
     gap = p.num("ss_cabinet_gap_mm")
     far = p.num("ss_cabinet_max_from_panel_mm")
-    widest = max(p.num_map("panel_floor_width_by_apts").values())
+    clear = p.num("panel_floor_door_clear_mm")
+    depth = p.num("panel_floor_d_mm")
+    busy = [
+        Spot(fp.face, nc.normal, drawn_width(p, fp.width_mm) / 2, depth)
+        for nc in niches
+        for fp in nc.panels
+    ]
     by_id = {sh.id: sh for sh in s.m.shafts}
     ss = [
         sh
         for sh in s.m.shafts
         if "СС" in sh.systems and sh.place == "mop" and sh.has_contour and sh.mop_exit
     ]
-    for fp in panels:
-        need = (fp.width_mm or widest) / 2 + gap + cab_w / 2
-        best: tuple[float, Pt, Pt, str] | None = None
+
+    def best_shaft(nc: Niche) -> tuple[tuple[bool, float], Spot, str] | None:
+        need = nc.row_half_mm + gap + cab_w / 2
+        best: tuple[tuple[bool, float], Spot, str] | None = None
         for sh in ss:
             hit = shaft_face(s, sh)
             if hit is None:
                 continue
-            face, n, _c = hit
-            dd = geo.dist(face, fp.face)
-            if dd < need or dd > far:
+            face, n, comp = hit
+            spot = Spot(face, n, cab_w / 2, cab_d)
+            dd = geo.dist(face, nc.row_center)
+            if dd < need or dd > far or any(clash(spot, q, gap) for q in busy):
                 continue
-            key = dd if sh.id in fp.shaft_ids else dd + far
+            key = (
+                not clear_wall(s, spot, comp, clear),
+                dd if sh.id in nc.shaft_ids else dd + far,
+            )
             if best is None or key < best[0]:
-                best = (key, face, n, sh.id)
+                best = (key, spot, sh.id)
+        return best
+
+    left = list(niches)
+    while left:
+        # шахта СС — той нише, к которой ближе; места остальных считаются заново
+        found = [(best_shaft(nc), i) for i, nc in enumerate(left)]
+        near = [(b[0], i) for b, i in found if b is not None]
+        i = min(near)[1] if near else 0
+        best, nc = found[i][0], left.pop(i)
         shaft_id: str | None
         if best is not None:
-            _k, face, n, shaft_id = best
+            (rough, _dd), spot, shaft_id = best
+            if rough:
+                res.issue(
+                    "ss_cabinet_wall",
+                    f"шкаф СС {nc.name} у шахты {shaft_id}: под ним дверь или неровная стена — "
+                    "место проверить",
+                )
         else:
-            shaft_id = next((q for q in fp.shaft_ids if "СС" in by_id[q].systems), None)
-            face, n = _beside(s, fp, need)
-            if face == fp.face:
+            shaft_id = next((q for q in nc.shaft_ids if "СС" in by_id[q].systems), None)
+            beside = _beside(s, nc, nc.row_half_mm + gap + cab_w / 2, busy)
+            # у ряда щитов слаботочные отсеки обращены друг к другу: место СС — посередине ряда
+            spot = beside or Spot(nc.row_center, nc.normal, cab_w / 2, cab_d)
+            if beside is None:
+                place = "на место ЩЭ" if len(nc.panels) == 1 else "посередине ряда щитов"
                 res.issue(
                     "ss_cabinet_beside_panel",
-                    f"шкаф СС {fp.name}: шахты СС рядом нет и стена у ЩЭ занята — "
-                    "поставлен на место ЩЭ (проверить)",
+                    f"шкаф СС {nc.name}: шахты СС рядом нет и стена у ЩЭ занята — "
+                    f"поставлен {place} (проверить)",
                 )
-        node = rg.node(*geo.add(face, n, 100.0), r_mm=600.0, only_mop=True)
-        fp.cabinet_face, fp.cabinet_normal, fp.cabinet_node = face, n, node
-        fp.cabinet_shaft = shaft_id
+        busy.append(spot)
+        node = rg.node(*geo.add(spot.face, spot.normal, 100.0), r_mm=600.0, only_mop=True)
+        nc.cabinet_face, nc.cabinet_normal, nc.cabinet_node = spot.face, spot.normal, node
+        nc.cabinet_shaft = shaft_id
         if node is None:
-            res.issue("ss_cabinet_no_corridor", f"шкаф СС {fp.name}: нет МОП рядом")
+            res.issue("ss_cabinet_no_corridor", f"шкаф СС {nc.name}: нет МОП рядом")
 
 
-def _beside(s: Site, fp: FloorPanel, need: float) -> tuple[Pt, Pt]:
-    """Ровная стена МОП рядом с нишей ЩЭ (по обе стороны, сдвиг от need до need + 1 м, глубина
-    грани в пределах 0,6 м от грани ЩЭ); нет — место ЩЭ."""
+def _beside(s: Site, nc: Niche, need: float, busy: Sequence[Spot]) -> Spot | None:
+    """Свободная ровная стена МОП рядом со щитами ниши (по обе стороны, сдвиг от need до need + 1 м,
+    глубина грани в пределах 0,6 м от грани щитов); нет — None."""
     p = s.p
-    t = geo.perp(fp.normal)
-    back = (-fp.normal[0], -fp.normal[1])
-    comp = geo.comp_at(s.m, geo.add(fp.face, fp.normal, 150.0))
-    half = p.size("ss_cabinet_size_mm")[0] / 2
-    tol = p.num("wall_flat_tol_mm")
+    t = geo.perp(nc.normal)
+    back = (-nc.normal[0], -nc.normal[1])
+    comp = geo.comp_at(s.m, geo.add(nc.row_center, nc.normal, 150.0))
+    cab_w, _cab_h, cab_d = p.size("ss_cabinet_size_mm")
+    gap = p.num("ss_cabinet_gap_mm")
+    clear = p.num("panel_floor_door_clear_mm")
     k = 0.0
     while k <= 1000.0:
         for sgn in (1.0, -1.0):
-            cand = geo.add(fp.face, t, sgn * (need + k))
-            f2 = geo.face_along(s.m, comp, geo.add(cand, fp.normal, 900.0), back, 1600.0)
-            if f2 is None or abs(geo.dot(geo.sub(f2, fp.face), fp.normal)) > 600.0:
+            cand = geo.add(nc.row_center, t, sgn * (need + k))
+            f2 = geo.face_along(s.m, comp, geo.add(cand, nc.normal, 900.0), back, 1600.0)
+            if f2 is None or abs(geo.dot(geo.sub(f2, nc.row_center), nc.normal)) > 600.0:
                 continue
-            if geo.flat_face(s.m, comp, f2, fp.normal, half, tol):
-                return f2, fp.normal
+            spot = Spot(f2, nc.normal, cab_w / 2, cab_d)
+            if any(clash(spot, q, gap) for q in busy):
+                continue
+            if clear_wall(s, spot, comp, clear):
+                return spot
         k += 100.0
-    return fp.face, fp.normal
+    return None
+
+
+# ---------- стояки ЭО
+def eo_riser_points(nc: Niche, shared: bool, offset_mm: float) -> list[Pt]:
+    """Квартирные стояки щитов ниши. Один щит стоит у центра шахты; там же и стояк СС (shared) —
+    стояк ЭО отодвинут от центра."""
+    if shared and len(nc.panels) == 1:
+        return [geo.add(nc.panels[0].riser, geo.perp(nc.normal), -offset_mm)]
+    return [fp.riser for fp in nc.panels]
 
 
 # ---------- ЩМк

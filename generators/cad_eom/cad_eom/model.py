@@ -119,18 +119,38 @@ class Count:
 
 @dataclass
 class FloorPanel:
+    """Этажный щит: место на лицевой грани ниши и свои квартиры."""
+
     name: str
+    face: Pt
+    node: int
+    riser: Pt  # стояк ЭО этого щита в шахте
+    apts: list[int] = field(default_factory=list)
+    width_mm: int | None = None
+    width_source: str | None = None  # operator | table; None — ширина не определена
+
+
+@dataclass
+class Niche:
+    """Ниша шахт ЭО: щиты в ряд, один шкаф СС и одна группа освещения МОП на нишу."""
+
     shaft_id: str
     shaft_ids: list[str]
     face: Pt
     normal: Pt  # в МОП
     node: int
     apts: list[int] = field(default_factory=list)
-    width_mm: int | None = None
+    panels: list[FloorPanel] = field(default_factory=list)
+    row_center: Pt = (0.0, 0.0)
+    row_half_mm: float = 0.0
     cabinet_face: Pt | None = None
     cabinet_normal: Pt | None = None
     cabinet_node: int | None = None
     cabinet_shaft: str | None = None
+
+    @property
+    def name(self) -> str:
+        return ", ".join(fp.name for fp in self.panels)
 
 
 @dataclass
@@ -140,7 +160,6 @@ class Result:
     lines: list[Line] = field(default_factory=list)
     carriers: list[Carrier] = field(default_factory=list)
     counts: list[Count] = field(default_factory=list)
-    panels: list[FloorPanel] = field(default_factory=list)
     apts: dict[int, dict[str, object]] = field(default_factory=dict)
     issues: list[Issue] = field(default_factory=list)
     # деревья для проверки: имя -> (слой, корень, концевые точки приборов)

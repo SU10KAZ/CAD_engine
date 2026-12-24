@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 
-from cad_eom.eo import SYS_FEED, SYS_LT, SYS_MOP, SYS_PE
+from cad_eom.eo import SYS_DEVICES, SYS_FEED, SYS_LT, SYS_MOP, SYS_PE
 from cad_eom.model import Line, Result
 from cad_eom.params import EomParams
 
@@ -34,6 +34,7 @@ def quantities(res: Result, p: EomParams) -> list[JsonObj]:
     for c in res.counts:
         counts[(c.system, c.item)] += c.qty
     for (system, item), qty in sorted(counts.items()):
+        rule = "по одному на квартиру" if system == SYS_DEVICES else "по плану"
         out.append(
             {
                 "system": system,
@@ -41,7 +42,7 @@ def quantities(res: Result, p: EomParams) -> list[JsonObj]:
                 "unit": "шт",
                 "qty": qty,
                 "route_m": None,
-                "formula": f"по плану: {qty} шт",
+                "formula": f"{rule}: {qty} шт",
                 "source": "plan",
             }
         )

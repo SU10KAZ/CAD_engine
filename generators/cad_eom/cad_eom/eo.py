@@ -9,12 +9,13 @@ from collections.abc import Sequence
 from itertools import pairwise
 
 from cad_eom import geo
-from cad_eom.model import Carrier, Count, Elem, FloorPanel, Line, Poly, Pt, Pt3, Result
-from cad_eom.panels import Entry, ShellPanel, shell_panel
-from cad_eom.site import Site, has_word
+from cad_eom.model import Carrier, Count, Elem, FloorPanel, Line, Niche, Poly, Pt, Pt3, Result
+from cad_eom.panels import Entry, ShellPanel, drawn_width, eo_riser_points, shell_panel
+from cad_eom.site import RoomWords, Site, has_word, living_rooms
 from cad_mep.route import RouteGrid, node_path, tree_chains
 
 SYS_PANELS = "ЭОМ: щиты"
+SYS_DEVICES = "ЭОМ: начинка этажных щитов"
 SYS_FEED = "ЭОМ: питающие линии"
 SYS_LT = "ЭОМ: временное освещение"
 SYS_PE = "ЭОМ: уравнивание потенциалов"
@@ -32,10 +33,9 @@ NAME_RISER = "Стояк ЭО в шахте (трасса на высоту эт
 NAME_SHE = "Щит этажный учётно-распределительный"
 
 
-def she_item(name: str, width: int | None, height: float) -> str:
-    if width is None:
-        return f"{NAME_SHE} {name} (габарит по числу квартир не определён)"
-    return f"{NAME_SHE} {name} {height:.0f}×{width}"
+def she_item(kind: str, n_apts: int, width: int | None) -> str:
+    size = f"ширина {width} мм" if width is not None else "ширина не определена"
+    return f"{NAME_SHE} {kind} на {n_apts} кв., {size}"
 
 
 def wall_dev(
@@ -129,10 +129,8 @@ def vertical(xy: Pt, z0: float, z1: float) -> list[Pt3]:
 
 
 class Eo:
-    def __init__(
-        self, s: Site, ents: dict[int, Entry], panels: list[FloorPanel], res: Result
-    ) -> None:
-        self.s, self.ents, self.panels, self.res = s, ents, panels, res
+    def __init__(self, s: Site, ents: dict[int, Entry], niches: list[Niche], res: Result) -> None:
+        self.s, self.ents, self.niches, self.res = s, ents, niches, res
         p = s.p
         self.tol = p.num("chain_simplify_mm")
         self.k = p.num("cable_reserve")
@@ -143,6 +141,7 @@ class Eo:
         self.shmk_z = p.num("panel_shell_z_mm")
         self.shmk_top = self.shmk_z + sh / 2
         self.shmk_bottom = self.shmk_z - sh / 2
+        self.no_rooms: list[str] = []  # квартиры, чьи комнаты по названиям определены не все
         self.p16 = p.text("conduit_p16")
         self.p16_od = round(p.num("conduit_p16_od_mm"))
 
@@ -151,26 +150,50 @@ class Eo:
         p, res = self.s.p, self.res
         h = p.num("panel_floor_h_mm")
         z = p.num("panel_floor_bottom_mm") + h / 2
-        for fp in self.panels:
-            w = (
-                fp.width_mm
-                if fp.width_mm is not None
-                else round(max(p.num_map("panel_floor_width_by_apts").values()))
-            )
-            name = she_item(fp.name, fp.width_mm, h)
-            res.elems.append(
-                wall_dev(
-                    "panel_floor",
-                    "E-EO-DEV",
-                    fp.face,
-                    fp.normal,
-                    z,
-                    (w, h, p.num("panel_floor_d_mm")),
-                    fp.name,
-                    None,
+        kind = p.text("panel_floor_type")
+        for nc in self.niches:
+            for fp in nc.panels:
+                res.elems.append(
+                    wall_dev(
+                        "panel_floor",
+                        "E-EO-DEV",
+                        fp.face,
+                        nc.normal,
+                        z,
+                        (drawn_width(p, fp.width_mm), h, p.num("panel_floor_d_mm")),
+                        f"{fp.name} на {len(fp.apts)} кв.",
+                        None,
+                    )
                 )
+                res.counts.append(
+                    Count(SYS_PANELS, she_item(kind, len(fp.apts), fp.width_mm), None)
+                )
+                for a in fp.apts:
+                    for item in (*p.texts("panel_floor_apt_devices"), self._breaker(a)):
+                        res.counts.append(Count(SYS_DEVICES, item, self.ents[a].apt.number))
+        if self.no_rooms:
+            res.issue(
+                "apt_rooms_unknown",
+                "число комнат по экспликации не определено: "
+                + "; ".join(self.no_rooms)
+                + " — автомат квартирной линии проверить",
             )
-            res.counts.append(Count(SYS_PANELS, name, None))
+
+    def _breaker(self, a: int) -> str:
+        """Автомат квартирной линии — по числу комнат квартиры."""
+        p, ap = self.s.p, self.ents[a].apt
+        names = {r.room_id: r.name for c in ap.comps for r in self.s.rooms_of(c)}
+        words = RoomWords(
+            p.texts("apt_living_words"),
+            p.texts("apt_service_words"),
+            p.texts("apt_kitchen_words"),
+            p.texts("apt_open_kitchen_words"),
+        )
+        rooms, unknown = living_rooms(names.values(), words)
+        if unknown:
+            self.no_rooms.append(f"{ap.number} ({', '.join(sorted(set(unknown)))})")
+        big = rooms >= p.count("apt_big_rooms")
+        return p.text_map("panel_floor_breakers")["big" if big else "small"]
 
     # ---------- квартиры
     def apartments(self) -> None:
@@ -188,7 +211,7 @@ class Eo:
         """Путь питающей линии по МОП от ЩЭ до двери каждой квартиры (квартиры закрыты)."""
         s = self.s
         out: dict[int, tuple[FloorPanel, list[int]]] = {}
-        for fp in self.panels:
+        for fp in (q for nc in self.niches for q in nc.panels):
             targets = {self.ents[a].n_mop for a in fp.apts}
             if not targets:
                 continue
@@ -482,7 +505,7 @@ class Eo:
                 "mop_no_lights", "в МОП не найдено коридоров и холлов по названиям экспликации"
             )
             return
-        by_node = {fp.node: fp for fp in self.panels}
+        by_node = {nc.node: nc for nc in self.niches}
         targets = {n for n, _ in lights}
         rg = s.rg_eo
         forest = s.tree(rg, list(by_node), targets, s.mop_only())
@@ -510,19 +533,19 @@ class Eo:
                 continue
             groups.setdefault(by_node[path[0]].name, []).append((forest[n], n, path))
         item = f"{p.text('lt_cable')} в {self.p16}"
-        for fp in self.panels:
-            group = sorted(groups.get(fp.name, []))
+        for nc in self.niches:
+            group = sorted(groups.get(nc.name, []))
             if not group:
                 continue
-            gt = geo.GridTree(fp.node)
+            gt = geo.GridTree(nc.node)
             for _c, _n, path in group:
                 gt.add(path)
             paths = gt.tails
-            tree = f"mop:{fp.name}"
+            tree = f"mop:{nc.name}"
             polys, line = chains_to_polys(
                 rg, paths, self.tol, s.z.z_eo, "E-EO-MOP", self.p16_od, item, None, tree
             )
-            root = geo.node_xy(rg, fp.node)
+            root = geo.node_xy(rg, nc.node)
             res.polys.append(
                 Poly(
                     "E-EO-MOP",
@@ -555,7 +578,7 @@ class Eo:
             res.lines.append(
                 Line(SYS_MOP, p.text("lt_cable"), None, s.z.z_eo - self.she_top, line, drop)
             )
-            for b in junctions(rg, paths, fp.node, ends, p.num("jbox_merge_mm")):
+            for b in junctions(rg, paths, nc.node, ends, p.num("jbox_merge_mm")):
                 res.elems.append(
                     ceil_dev(
                         "junction_box",
@@ -658,27 +681,24 @@ class Eo:
 
     # ---------- стояк ЭО
     def risers(self, ss_shafts: dict[str, str | None]) -> None:
+        """Квартирный стояк — у каждого щита свой."""
         s, p, res = self.s, self.s.p, self.res
-        by_id = {sh.id: sh for sh in s.m.shafts}
         off = p.num("riser_pair_offset_mm")
-        for fp in self.panels:
-            sh = by_id[fp.shaft_id]
-            xy = sh.centroid
-            if ss_shafts.get(fp.name) == fp.shaft_id:
-                xy = geo.add(xy, geo.perp(fp.normal), -off)
-            res.polys.append(
-                Poly(
-                    "E-EO-RISER",
-                    vertical(xy, 0.0, s.z.floor_height),
-                    "round",
-                    None,
-                    None,
-                    None,
-                    NAME_RISER,
-                    None,
+        for nc in self.niches:
+            for xy in eo_riser_points(nc, ss_shafts.get(nc.name) == nc.shaft_id, off):
+                res.polys.append(
+                    Poly(
+                        "E-EO-RISER",
+                        vertical(xy, 0.0, s.z.floor_height),
+                        "round",
+                        None,
+                        None,
+                        None,
+                        NAME_RISER,
+                        None,
+                    )
                 )
-            )
-            res.carriers.append(Carrier(SYS_RISER, NAME_RISER, None, s.z.floor_height))
+                res.carriers.append(Carrier(SYS_RISER, NAME_RISER, None, s.z.floor_height))
 
 
 def _exit_rank(cls: set[str]) -> int | None:

@@ -4,14 +4,15 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
-from shapely.geometry import Polygon
+from shapely.geometry import Point, Polygon
 
 from cad_eom import geo
 from cad_eom.eo import chains_to_polys, vertical, wall_dev
-from cad_eom.model import Carrier, Count, Elem, FloorPanel, Line, Poly, Pt, Pt3, Result
-from cad_eom.panels import Entry, ShellPanel, entry_wall_point
+from cad_eom.model import Carrier, Count, Elem, Line, Niche, Poly, Pt, Pt3, Result
+from cad_eom.panels import Entry, ShellPanel, entry_wall_point, eo_riser_points
 from cad_eom.site import Site
 from cad_mep.route import node_path
 
@@ -42,6 +43,7 @@ SYSTEMS: dict[str, tuple[str, str, str, str]] = {
         "Радиорозетка накладная у щита механизации",
     ),
 }
+RISER_STEP_MM = 20.0  # шаг поиска места стояка СС в шахте
 NAME_CAB = "Шкаф слаботочный этажный"
 NAME_SLEEVE = "Гильза из стальной трубы Ø{d} мм (ввод кабелей СС в квартиру)"
 NAME_BELL = "Выводы под дверной звонок (кнопка снаружи, звонок внутри)"
@@ -67,11 +69,11 @@ class Ss:
         self,
         s: Site,
         ents: dict[int, Entry],
-        panels: list[FloorPanel],
+        niches: list[Niche],
         shmk: dict[int, ShellPanel],
         res: Result,
     ) -> None:
-        self.s, self.ents, self.panels, self.shmk, self.res = s, ents, panels, shmk, res
+        self.s, self.ents, self.niches, self.shmk, self.res = s, ents, niches, shmk, res
         p = s.p
         self.tol = p.num("chain_simplify_mm")
         cw, ch, _cd = p.size("ss_cabinet_size_mm")
@@ -92,18 +94,18 @@ class Ss:
     # ---------- шкаф
     def _cabinets(self) -> None:
         p, res = self.s.p, self.res
-        for fp in self.panels:
-            if fp.cabinet_face is None or fp.cabinet_normal is None:
+        for nc in self.niches:
+            if nc.cabinet_face is None or nc.cabinet_normal is None:
                 continue
             res.elems.append(
                 wall_dev(
                     "ss_floor_cabinet",
                     "E-SS-DEV",
-                    fp.cabinet_face,
-                    fp.cabinet_normal,
+                    nc.cabinet_face,
+                    nc.cabinet_normal,
                     p.num("ss_cabinet_z_mm"),
                     p.size("ss_cabinet_size_mm"),
-                    f"Шкаф СС ({fp.name})",
+                    f"Шкаф СС ({nc.name})",
                     None,
                 )
             )
@@ -266,15 +268,15 @@ class Ss:
         tw, th = (round(v) for v in p.size("ss_tray_size_mm"))
         item = f"{p.text('ss_tray')} {tw}×{th}"
         k = 0
-        for fp in self.panels:
-            apts = [a for a in fp.apts if a in self.apt]
-            if fp.cabinet_node is None or not apts:
+        for nc in self.niches:
+            apts = [a for a in nc.apts if a in self.apt]
+            if nc.cabinet_node is None or not apts:
                 continue
             k += 1
-            tree_name = f"tray:{fp.name}"
-            tree = s.tree(rg, [fp.cabinet_node], {self.apt[a].n_mop for a in apts}, s.mop_only())
-            gt = geo.GridTree(fp.cabinet_node)
-            root = geo.node_xy(rg, fp.cabinet_node)
+            tree_name = f"tray:{nc.name}"
+            tree = s.tree(rg, [nc.cabinet_node], {self.apt[a].n_mop for a in apts}, s.mop_only())
+            gt = geo.GridTree(nc.cabinet_node)
+            root = geo.node_xy(rg, nc.cabinet_node)
             for a in sorted(apts, key=lambda q: (tree[self.apt[q].n_mop], q)):
                 ss = self.apt[a]
                 path = node_path(tree, ss.n_mop)
@@ -379,13 +381,29 @@ class Ss:
             s.z.slab_thickness if s.z.slab_thickness is not None else s.mp.num("slab_thickness_mm")
         )
         zc = s.z.slab_bottom + slab / 2
-        for fp in self.panels:
-            sid = fp.cabinet_shaft or fp.shaft_id
-            out[fp.name] = sid
+        for nc in self.niches:
+            out[nc.name] = nc.cabinet_shaft or nc.shaft_id
+        power = [
+            q for nc in self.niches for q in eo_riser_points(nc, out[nc.name] == nc.shaft_id, off)
+        ]
+        taken: list[Pt] = []  # гильзы стояков СС соседних ниш в той же шахте
+        for nc in self.niches:
+            sid = nc.cabinet_shaft or nc.shaft_id
             sh = by_id[sid]
             xy = sh.centroid
-            if sid == fp.shaft_id:
-                xy = geo.add(xy, geo.perp(fp.normal), off)
+            if sid == nc.shaft_id:
+                xy = geo.add(xy, geo.perp(nc.normal), off)
+            d = _long_axis(sh.contour) if sh.contour is not None else (1.0, 0.0)
+            row = [(i - (n_sl - 1) / 2) * pitch for i in range(n_sl)]
+            keep = [(q, 2 * off) for q in power] + [(q, pitch) for q in taken]
+            xy, fits = riser_row(sh.contour, xy, d, row, keep, od / 2)
+            if not fits:
+                res.issue(
+                    "ss_riser_no_room",
+                    f"шахта {sid}: ряд гильз стояка СС не помещается в шахту или не отстоит от "
+                    f"стояков ЭО на {2 * off:.0f} мм — проверить и разделить нишу",
+                )
+            taken += [geo.add(xy, d, k) for k in row]
             res.polys.append(
                 Poly(
                     "E-SS-RISER",
@@ -399,9 +417,8 @@ class Ss:
                 )
             )
             res.carriers.append(Carrier(SYS_RISER, NAME_RISER, None, s.z.floor_height))
-            d = _long_axis(sh.contour) if sh.contour is not None else (1.0, 0.0)
-            for i in range(n_sl):
-                q = geo.add(xy, d, (i - (n_sl - 1) / 2) * pitch)
+            for k in row:
+                q = geo.add(xy, d, k)
                 res.elems.append(
                     Elem(
                         "sleeve",
@@ -420,6 +437,52 @@ class Ss:
                 )
                 res.counts.append(Count(SYS_RISER, NAME_RISER_SLEEVE.format(d=od), None))
         return out
+
+
+def riser_row(
+    shaft: Polygon | None,
+    at: Pt,
+    d: Pt,
+    row: Sequence[float],
+    keep: Sequence[tuple[Pt, float]],
+    radius: float,
+) -> tuple[Pt, bool]:
+    """Середина ряда гильз СС (вдоль d) и подходит ли она: гильзы радиуса radius целиком в шахте и
+    не ближе заданного к чужим стоякам keep. Место at, если оно подходит, иначе ближайшее к нему;
+    такого нет — место внутри шахты, где до чужих стояков дальше всего."""
+    room = shaft.buffer(-radius) if shaft is not None else None
+
+    def spare(q: Pt) -> float:
+        """Запас до ближайшего стояка (меньше нуля — тесно); вне шахты — минус бесконечность."""
+        pts = [geo.add(q, d, k) for k in row]
+        if room is not None and not all(room.contains(Point(a)) for a in pts):
+            return -math.inf
+        return min((geo.dist(a, e) - far for a in pts for e, far in keep), default=math.inf)
+
+    if spare(at) >= -1e-6:
+        return at, True
+    if room is None or room.is_empty:
+        return at, False
+    n = geo.perp(d)
+    rel = [geo.sub((float(x), float(y)), at) for x, y in room.envelope.exterior.coords]
+    along, across = [geo.dot(q, d) for q in rel], [geo.dot(q, n) for q in rel]
+    best: tuple[bool, float, float] | None = None  # подходит, запас или близость к at, расстояние
+    place = at
+    for i in range(
+        math.floor(min(along) / RISER_STEP_MM), math.ceil(max(along) / RISER_STEP_MM) + 1
+    ):
+        for j in range(
+            math.floor(min(across) / RISER_STEP_MM), math.ceil(max(across) / RISER_STEP_MM) + 1
+        ):
+            q = geo.add(geo.add(at, d, i * RISER_STEP_MM), n, j * RISER_STEP_MM)
+            gap, dd = spare(q), geo.dist(q, at)
+            if gap == -math.inf:
+                continue
+            ok = gap >= -1e-6
+            key = (ok, -dd if ok else gap, -dd)
+            if best is None or key > best:
+                best, place = key, q
+    return place, best is not None and best[0]
 
 
 def _long_axis(poly: Polygon) -> Pt:
