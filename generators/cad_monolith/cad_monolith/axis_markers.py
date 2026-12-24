@@ -208,6 +208,26 @@ def _periodic(segments: set[tuple[float, float]], resolution: float,
     return False
 
 
+def crossing_dashes(segments: set[tuple[float, float]], resolution: float,
+                    extent: tuple[float, float]) -> bool:
+    """Короткая ось небольшого плана: ровная цепочка штрихов через всю сетку.
+
+    Крайние штрихи обрезаны где угодно, внутренние равны между собой, зазоры тоже.
+    """
+    lo, hi = extent
+    before = [q for q in segments if q[0] <= lo]
+    after = [q for q in segments if sum(q) >= hi]
+    if hi <= lo or not before or not after:
+        return False
+    seq = sorted(q for q in segments if max(before) <= q <= min(after))
+    if len(seq) < 4:
+        return False
+    inner = [length for _, length in seq[1:-1]]
+    gaps = [b-a-length for (a, length), (b, _) in pairwise(seq)]
+    return (max(inner)-min(inner) <= resolution and max(gaps)-min(gaps) <= resolution
+            and min(gaps) > 0 and max(gaps) < min(inner))
+
+
 def refine(grid: Axes, evidence: Evidence, x: dict[int, float], y: dict[str, float],
            p: Params, matched: set[str], tracks: DashTracks) -> None:
     """Уточнить только привязанные к слову позиции. В остальных случаях остаётся snap_axes."""

@@ -8,11 +8,13 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import pairwise
+from typing import Final
 
 import pymupdf
 
 from cad_monolith import page_cache
 from cad_monolith.axes import Window
+from cad_monolith.tick_ends import contested
 
 
 @dataclass(frozen=True)
@@ -28,11 +30,47 @@ class Control:
         return self.value / (self.end - self.start)
 
 
-def controls(page: pymupdf.Page, clip: Window, *, bold_ticks: bool = False) -> list[Control]:
-    """Две встречные половины засечки, общая линия и подпись по центру."""
+type Halves = dict[tuple[float, float], set[tuple[bool, bool]]]
+type Runs = dict[tuple[bool, float], list[tuple[float, float]]]
+
+# Общая вершина двух отрезков дальше 2048 pt расходится при округлении на сотые доли pt.
+_JOINT_PT: Final = .03
+
+
+def _joined(values: Iterable[float]) -> dict[float, float]:
+    """Одна координата для чисел, разошедшихся только при округлении."""
+    result: dict[float, float] = {}
+    base = -math.inf
+    for v in sorted(set(values)):
+        if v-base > _JOINT_PT:
+            base = v
+        result[v] = base
+    return result
+
+
+def _joints(halves: Halves, runs: Runs) -> tuple[Halves, Runs]:
+    xs = _joined([x for x, _ in halves] + [at for vertical, at in runs if vertical])
+    ys = _joined([y for _, y in halves] + [at for vertical, at in runs if not vertical])
+    points: Halves = defaultdict(set)
+    tracks: Runs = defaultdict(list)
+    for (x, y), signs in halves.items():
+        points[xs[x], ys[y]] |= signs
+    for (vertical, at), spans in runs.items():
+        tracks[vertical, xs[at] if vertical else ys[at]].extend(spans)
+    return points, tracks
+
+
+def controls(
+    page: pymupdf.Page, clip: Window, *, bold_ticks: bool = False, sure_ends: bool = False,
+) -> list[Control]:
+    """Две встречные половины засечки, общая линия и подпись по центру.
+
+    sure_ends отбрасывает размер, у конца которого вплотную стоит вторая засечка, меняющая
+    масштаб сверх допуска (tick_ends.contested).
+    """
     box = pymupdf.Rect(clip)
-    halves: dict[tuple[float, float], set[tuple[bool, bool]]] = defaultdict(set)
-    runs: dict[tuple[bool, float], list[tuple[float, float]]] = defaultdict(list)
+    halves: Halves = defaultdict(set)
+    runs: Runs = defaultdict(list)
     for path in page_cache.drawings(page, clip=box):
         if path["type"] != "s" or path["width"] > (.9 if bold_ticks else .6):
             continue
@@ -50,13 +88,25 @@ def controls(page: pymupdf.Page, clip: Window, *, bold_ticks: bool = False) -> l
                 vertical = dx == 0
                 u, v = (a.y, b.y) if vertical else (a.x, b.x)
                 runs[vertical, a.x if vertical else a.y].append((min(u,v), max(u,v)))
+    words = page_cache.words(page, clip=box)
+    exact = _read(words, halves, runs, sure_ends)
+    # Допуск на стык — только подписям, которым точных засечек не нашлось.
+    rest = [w for i, w in enumerate(words) if i not in exact]
+    found = {*exact.values(), *_read(rest, *_joints(halves, runs), sure_ends).values()}
+    return sorted(found, key=lambda c: (c.vertical,c.track,c.start,c.end,c.value))
+
+
+def _read(
+    words: list[page_cache.Word], halves: Halves, runs: Runs, sure_ends: bool,
+) -> dict[int, Control]:
+    """Размеры по номеру подписи: засечки на концах, линия между ними, число посередине."""
     ticks: dict[tuple[bool, float], set[float]] = defaultdict(set)
     for (x,y), signs in halves.items():
         if any((not sx, not sy) in signs for sx, sy in signs):
             ticks[True,x].add(y)
             ticks[False,y].add(x)
-    result = []
-    for word in page_cache.words(page, clip=box):
+    result: dict[int, Control] = {}
+    for i, word in enumerate(words):
         x0,y0,x1,y1,text = word[:5]
         if not (3 <= len(text) <= 6 and text.isascii() and text.isdigit()
                 and 500 <= int(text) <= 200000):
@@ -72,11 +122,13 @@ def controls(page: pymupdf.Page, clip: Window, *, bold_ticks: bool = False) -> l
             for a,b in pairwise(sorted(positions)):
                 if b-a < 25 or abs(mid-(a+b)/2) > 1:
                     continue
+                if sure_ends and contested(sorted(positions), a, b, mid):
+                    continue
                 if any(lo <= a+.15 and hi >= b-.15 for lo,hi in runs.get(key, [])):
                     options.append(Control(vertical, key[1], a, b, int(text)))
         if len(options) == 1:
-            result.extend(options)
-    return sorted(set(result), key=lambda c: (c.vertical,c.track,c.start,c.end,c.value))
+            result[i] = options[0]
+    return result
 
 
 def consensus(items: Iterable[Control], tolerance: float) -> tuple[float, list[Control]] | None:

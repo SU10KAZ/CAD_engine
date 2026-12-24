@@ -234,9 +234,9 @@ def test_combined_sheet_and_coord_base_cli(tmp_path: Path) -> None:
     assert axes_page["elements"] == [] and axes_page["totals"] == {}
 
 
-def test_unhatched_double_contour_wall_recovered(tmp_path: Path) -> None:
-    """Дефект 1: стена, нарисованная двойным контуром основного пера без косой штриховки,
-    подхватывается на листе вертикалей."""
+def test_unhatched_double_contour_is_found_but_left_to_review(tmp_path: Path) -> None:
+    """Дефект 1: двойной контур основного пера без косой штриховки на листе вертикалей не
+    пропадает. Балка это или стена, по рисунку не видно: решает человек."""
     pdf = tmp_path / "unhatched_wall.pdf"
     doc = pymupdf.open()
     page = doc.new_page(width=1000, height=800)
@@ -260,9 +260,9 @@ def test_unhatched_double_contour_wall_recovered(tmp_path: Path) -> None:
     data = extract_pages(pdf, [1], {1: scale_path}, None)
     pg = data["pages"][0]
     assert pg["status"] == STATUS_OK
-    assert pg["diagnostics"]["unhatched_walls_recovered"] == 1
-    walls = [e for e in pg["elements"] if e["class"] == "wall"]
-    assert len(walls) == 2
+    assert pg["diagnostics"]["unhatched_walls_recovered"] == 0
+    assert [e["class"] for e in pg["elements"]] == ["wall", "review"]
+    assert pg["elements"][1]["details"] == {"reason": "unhatched_strip"}
 
 
 def test_unfilled_foundation_zone_recovered(tmp_path: Path) -> None:

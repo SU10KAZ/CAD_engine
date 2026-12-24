@@ -17,7 +17,7 @@ from shapely.ops import unary_union
 from cad_monolith import page_cache
 from cad_monolith.context import Ctx
 from cad_monolith.elements import BEAM, El
-from cad_monolith.geom import line_edges
+from cad_monolith.geom import is_outline, line_edges
 
 
 def _beam_labels(ctx: Ctx) -> list[dict[str, Any]]:
@@ -66,7 +66,7 @@ def find_beams(ctx: Ctx, zones: list[El], pens: tuple[float, ...]) -> list[El]:
         return []
     lines = []
     for d in ctx.drawings:
-        if d["type"] != "s" or round(d["width"], 2) not in pens:
+        if not is_outline(d) or round(d["width"], 2) not in pens:
             continue
         for it in d["items"]:
             for a, b in line_edges(it):

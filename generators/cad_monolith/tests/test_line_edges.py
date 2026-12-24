@@ -60,6 +60,13 @@ def test_curve_has_no_straight_edges_and_repeated_corner_is_dropped() -> None:
     assert line_edges(("qu", pymupdf.Quad(a, b, a, c))) == [(a, b), (b, c), (c, a)]
 
 
+def test_each_side_is_returned_once() -> None:
+    """Штрих туда и обратно дважды одним путём PyMuPDF отдаёт как 'qu' с двумя вершинами."""
+    a, b = pymupdf.Point(0, 0), pymupdf.Point(5, 5)
+    assert line_edges(("qu", pymupdf.Quad(a, b, b, a))) == [(a, b)]
+    assert len(line_edges(("re", pymupdf.Rect(0, 0, 5, 4)))) == 4
+
+
 def _strokes(page: pymupdf.Page, *, ticks: int, hatch: int) -> None:
     shape = page.new_shape()
     for i in range(ticks):  # засечка — две половины встык
@@ -80,6 +87,16 @@ def test_dimension_ticks_do_not_vote_for_hatch() -> None:
         style = leading_style(_context(page))
         assert style is not None
         assert (style.pen, style.angle) == (0.24, 45)
+
+
+def test_ticks_do_not_choose_hatch_without_hint() -> None:
+    """Подбор штриховки листа отсеивает засечки так же, как голос за стиль семейства."""
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=400)
+        _strokes(page, ticks=40, hatch=30)
+        ctx = _context(page)
+        run_hatch(ctx)
+        assert ctx.log["hatch_selected"] == {"pen": 0.24, "angle": 45, "color": [0, 0, 0]}
 
 
 def test_only_ticks_give_no_style() -> None:

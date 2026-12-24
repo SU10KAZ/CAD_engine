@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pymupdf
+from shapely.geometry import Polygon
 
 from cad_monolith.axes import Frame, Window
 from cad_monolith.params import Params
@@ -21,3 +22,5 @@ class Ctx:
     frame: Frame | None
     log: dict[str, Any] = field(default_factory=dict)
     title: str | None = None
+    # Грани, которые похожи на стену, но приняты быть не могут: (причина, контур) — в спорные.
+    doubtful: list[tuple[str, Polygon]] = field(default_factory=list)

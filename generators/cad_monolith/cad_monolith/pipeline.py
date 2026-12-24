@@ -20,7 +20,14 @@ import pymupdf
 from shapely.errors import ShapelyError
 from shapely.geometry import box as shapely_box
 
-from cad_monolith import axis_markers, geometry_source, line_plans, page_cache, plan_masks
+from cad_monolith import (
+    axis_markers,
+    geometry_source,
+    line_plans,
+    mark_grid,
+    page_cache,
+    plan_masks,
+)
 from cad_monolith.axes import (
     Axes,
     DashTracks,
@@ -605,7 +612,8 @@ def process_page(
         h.out(to_mm, k) for h in holes if h.cls == SLAB_HOLE
     ]
     rec["totals"] = _totals(elements + holes, k)
-    if k is not None and source != "tiles" and not elements:
+    # Одни спорные контуры — ещё не разобранный лист.
+    if k is not None and source != "tiles" and all(e.cls == "review" for e in elements):
         rec["status"] = "no_elements"
         ctx.log["reason"] = "no_elements"
     rec["assumptions"] = _assumptions(ctx, elements, holes)
@@ -685,9 +693,30 @@ def _region_page(
             )
         candidates.append(candidate)
 
+    mark_rings: list[mark_grid.Ring] | None = None
+    for i, bounds in enumerate(regions):
+        # Запасной путь только после отказа штатного чтения: марки местных осей со своей линией.
+        if mark_grid.confirmed(candidates[i]):
+            continue
+        if mark_rings is None:
+            mark_rings = mark_grid.rings(drawings)
+        rect = page.rect
+        visual = pymupdf.Rect(bounds[0] * rect.width, bounds[1] * rect.height,
+                              bounds[2] * rect.width, bounds[3] * rect.height)
+        clip = visual * page.derotation_matrix
+        area = (clip.x0, clip.y0, clip.x1, clip.y1)
+        local = mark_grid.locate(
+            mark_grid.marks(plan_words(page, bounds), mark_rings, area), drawings, area, p)
+        if isinstance(local, mark_grid.MarkGrid):
+            candidates[i] = mark_grid.replace_candidate(candidates[i], local)
+        elif local.reason not in ("no_local_marks", "few_marks"):
+            candidates[i]["mark_grid_refusal"] = {"reason": local.reason, "details": local.details}
+
     kind, title = sheet_kind(page, p)
     found = any(c["axes"] is not None for c in candidates)
-    single_grid = len(candidates) == 1 and not candidates[0].get("multi_building")
+    # Сетка по маркам одна на вид, сколько бы корпусов ни насчитало штатное чтение.
+    single_grid = len(candidates) == 1 and (
+        not candidates[0].get("multi_building") or "mark_grid" in candidates[0])
     return {
         "page": number,
         "status": STATUS_SCALE_UNCONFIRMED if found else STATUS_NO_PLAN,

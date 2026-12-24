@@ -5,10 +5,11 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from itertools import pairwise
+from typing import Final
 
 import pymupdf
 
-from cad_monolith.axes import Axes, Window, Word
+from cad_monolith.axes import GOST_AXIS_LETTERS, Axes, Window, Word
 from cad_monolith.axis_markers import Bubble, Marks, recover, region_marks
 from cad_monolith.params import Params
 
@@ -21,16 +22,58 @@ def closed_ring(center: Bubble, segments: Iterable[tuple[Point, Point]]) -> bool
     adj: dict[Point, set[Point]] = defaultdict(set)
     if not math.isfinite(r) or r <= 0:
         return False
+    vertices: list[Point] = []
+
+    def vertex(q: Point) -> Point:
+        # Каждая хорда округлена отдельно: общий угол соседних хорд расходится на сотые доли pt.
+        known = next((v for v in vertices if math.dist(v, q) <= .01*r), None)
+        if known is None:
+            vertices.append(q)
+            return q
+        return known
+
     for a, b in segments:
         if .04*r < math.dist(a, b) < .55*r and all(
             abs(math.hypot(x-center.x, y-center.y)-r) < .03*r for x, y in (a, b)
         ):
+            a, b = vertex(a), vertex(b)
             adj[a].add(b)
             adj[b].add(a)
     if len(adj) < 12 or any(len(v) != 2 for v in adj.values()):
         return False
     pts = sorted(adj, key=lambda a: math.atan2(a[1]-center.y, a[0]-center.x))
     return all(b in adj[a] for a, b in pairwise(pts + pts[:1]))
+
+
+def _square(items: list[tuple[object, ...]], rect: pymupdf.Rect) -> bool:
+    """Квадратный фон: один `re` либо три-четыре ребра подряд через все четыре угла.
+
+    PDF хранит координаты с точностью float32, поэтому дальше 2048 pt от начала листа тот же
+    прямоугольник приходит отдельными отрезками.
+    """
+    if abs(rect.height-rect.width) >= .02*rect.width:
+        return False
+    if len(items) == 1:
+        return items[0][0] == "re"
+    points: list[Point] = []
+    for item in items:
+        if item[0] != "l" or len(items) not in (3, 4):
+            return False
+        a, b = item[1], item[2]
+        if not isinstance(a, pymupdf.Point) or not isinstance(b, pymupdf.Point):
+            return False
+        if not points:
+            points.append((a.x, a.y))
+        elif math.dist(points[-1], (a.x, a.y)) > .001*rect.width:
+            return False
+        points.append((b.x, b.y))
+    tol = .02*rect.width
+    corners = [(abs(x-rect.x0) <= tol, abs(y-rect.y0) <= tol) for x, y in points]
+    on_box = all((left or abs(x-rect.x1) <= tol) and (top or abs(y-rect.y1) <= tol)
+                 for (x, y), (left, top) in zip(points, corners, strict=True))
+    # Соседние углы различаются ровно по одной стороне: диагональ — не прямоугольник.
+    return (on_box and len(set(corners)) == 4 and (len(points) == 4 or corners[0] == corners[-1])
+            and all((a[0] != b[0]) != (a[1] != b[1]) for a, b in pairwise(corners)))
 
 
 def polygon_marks(drawings: Iterable[Mapping[str, object]], ws: list[Word], clip: Window) -> Marks:
@@ -41,8 +84,7 @@ def polygon_marks(drawings: Iterable[Mapping[str, object]], ws: list[Word], clip
         items, rect = path.get("items"), path.get("rect")
         if not isinstance(items, list) or not isinstance(rect, pymupdf.Rect):
             continue
-        if (path.get("type") == "f" and len(items) == 1 and items[0][0] == "re"
-                and abs(rect.height-rect.width) < .02*rect.width):
+        if path.get("type") == "f" and items and _square(items, rect):
             boxes.append(Bubble((rect.x0+rect.x1)/2, (rect.y0+rect.y1)/2, rect.width/2))
         if path.get("type") in ("s", "fs"):
             for item in items:
@@ -81,14 +123,11 @@ def prefix_grid(marks: Marks, p: Params) -> Axes | None:
     return replace(grid, x_labels=xs, y_labels=ys)
 
 
-def isolate_prefix(marks: Marks, p: Params) -> tuple[Axes, Marks, Window] | None:
-    """Выделить одну полную сетку; вторые марки допустимы только вне её окна."""
-    trial = _trial(marks, p)
-    if not trial:
-        return None
-    along = [*trial.x_by_num.values(), *trial.col_xs]
-    across = [*trial.y_by_let.values(), *trial.row_ys]
-    xs, ys = (across, along) if trial.rotation_deg == 90 else (along, across)
+def _inside(grid: Axes, marks: Marks) -> tuple[Marks, Window]:
+    """Марки, попавшие в окно сетки вместе с её собственными рядами марок."""
+    along = [*grid.x_by_num.values(), *grid.col_xs]
+    across = [*grid.y_by_let.values(), *grid.row_ys]
+    xs, ys = (across, along) if grid.rotation_deg == 90 else (along, across)
     margin = 2*max(b.radius for rings in marks.values() for b in rings)
     left, top = min(xs)-margin, min(ys)-margin
     right, bottom = max(xs)+margin, max(ys)+margin
@@ -98,10 +137,105 @@ def isolate_prefix(marks: Marks, p: Params) -> tuple[Axes, Marks, Window] | None
             if (left-b.radius <= b.x <= right+b.radius
                     and top-b.radius <= b.y <= bottom+b.radius):
                 local.setdefault(label, []).append(b)
+    return local, (left, top, right, bottom)
+
+
+def isolate_prefix(marks: Marks, p: Params) -> tuple[Axes, Marks, Window] | None:
+    """Выделить одну полную сетку; вторые марки допустимы только вне её окна."""
+    trial = _trial(marks, p)
+    if not trial:
+        return None
+    local, window = _inside(trial, marks)
     grid = prefix_grid(local, p)
     if (not grid or grid.rotation_deg != trial.rotation_deg
             or grid.building_suffix != trial.building_suffix
             or grid.x_by_num != trial.x_by_num or grid.y_by_let != trial.y_by_let
             or set(local) != set(grid.x_labels.values()) | set(grid.y_labels.values())):
         return None
-    return grid, local, (left, top, right, bottom)
+    return grid, local, window
+
+
+# Порядок букв на чертежах: исключённые ГОСТ 21.101 знаки иногда всё же используют.
+_ALPHABET: Final = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
+_LATIN: Final = str.maketrans("ABCEHKMPT", "АВСЕНКМРТ")
+
+
+def cyrillic_axis(label: str) -> str:
+    """Буква оси, набранная латинским двойником: `5/A` и `5/А` — одна марка."""
+    building, sep, axis = label.partition("/")
+    if sep and building.isascii() and building.isdigit() and len(axis) == 1:
+        return f"{building}/{axis.translate(_LATIN)}"
+    return label
+
+
+def _contiguous(order: list[str]) -> bool:
+    """Между соседними буквами могут отсутствовать только исключённые ГОСТ знаки."""
+    return not any(ch in GOST_AXIS_LETTERS for a, b in pairwise(order)
+                   for ch in _ALPHABET[_ALPHABET.index(a)+1:_ALPHABET.index(b)])
+
+
+def _monotone(values: list[float]) -> bool:
+    return (all(a < b for a, b in pairwise(values))
+            or all(a > b for a, b in pairwise(values)))
+
+
+def plan_grids(marks: Marks, p: Params) -> list[tuple[Axes, Marks, Window]]:
+    """Все возможные сетки листа, где марки разрезов стоят рядом с марками плана.
+
+    Ряд цифр и ряд букв лежат на двух соседних сторонах плана, поэтому буквы берутся только по
+    одну сторону от ряда цифр. Выбор между сетками здесь не делается: его решают линии осей.
+    Вторым элементом идут все марки внутри окна сетки, в том числе посторонние и повторные.
+    """
+    result: list[tuple[Axes, Marks, Window]] = []
+    seen: set[tuple[object, ...]] = set()
+    for building in sorted({label.partition("/")[0] for label in marks}):
+        if not (building.isascii() and building.isdigit()):
+            continue
+        for rot in (0, 90):
+            digits: list[tuple[int, float, float, float]] = []
+            letters: list[tuple[str, float, float, float]] = []
+            for label, rings in marks.items():
+                head, _, axis = label.partition("/")
+                if head != building:
+                    continue
+                for b in rings:
+                    x, y = (b.y, b.x) if rot == 90 else (b.x, b.y)
+                    if (axis.isascii() and axis.isdigit() and str(int(axis)) == axis
+                            and 1 <= int(axis) <= p.count("axis_digit_max")):
+                        digits.append((int(axis), x, y, b.radius))
+                    elif len(axis) == 1 and axis in _ALPHABET:
+                        letters.append((axis, x, y, b.radius))
+            for _, _, edge, radius in digits:
+                # Марка, сдвинутая меньше чем на радиус, остаётся в том же ряду.
+                row = [d for d in digits if abs(d[2]-edge) < radius and _same(d[3], radius)]
+                xs = {n: x for n, x, _, _ in row}
+                order = sorted(xs)
+                if (len(xs) < 4 or len(xs) != len(row)
+                        or any(b-a != 1 for a, b in pairwise(order))
+                        or not _monotone([xs[n] for n in order])):
+                    continue
+                for sign, half in ((s, h) for s in (-1, 1) for h in (-1, 1)):
+                    outer = max(sign*x for x in xs.values())
+                    side = [c for c in letters if sign*c[1] > outer and half*(c[2]-edge) > 0
+                            and _same(c[3], radius)]
+                    first = min((sign*c[1] for c in side), default=0.)
+                    column = [c for c in side if sign*c[1]-first < 2*radius]
+                    ys = {ch: y for ch, _, y, _ in column}
+                    names = sorted(ys, key=_ALPHABET.index)
+                    if (len(ys) < 4 or len(ys) != len(column) or not _contiguous(names)
+                            or not _monotone([ys[ch] for ch in names])):
+                        continue
+                    grid = Axes(xs, ys, [edge], sorted({c[1] for c in column}),
+                                adaptive_fallback=True, rotation_deg=rot, building_suffix=building,
+                                x_labels={n: f"{building}/{n}" for n in xs},
+                                y_labels={ch: f"{building}/{ch}" for ch in ys})
+                    key = (building, rot, tuple(sorted(xs.items())), tuple(sorted(ys.items())))
+                    if key not in seen:
+                        seen.add(key)
+                        result.append((grid, *_inside(grid, marks)))
+    return result
+
+
+def _same(a: float, b: float) -> bool:
+    return abs(a-b) <= .1*b
+

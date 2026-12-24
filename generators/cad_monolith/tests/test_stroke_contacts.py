@@ -1,9 +1,11 @@
+from itertools import pairwise
+
 import pytest
 from shapely import union_all
-from shapely.geometry import LineString
+from shapely.geometry import LineString, box
 from shapely.ops import polygonize
 
-from cad_monolith.stroke_contacts import round_contacts
+from cad_monolith.stroke_contacts import longest_gap, peel_outline, round_contacts
 
 
 def test_contact_closes_corner_without_moving_walls() -> None:
@@ -27,3 +29,17 @@ def test_no_bridge_between_parallel_edges_or_across_open_gap() -> None:
         round_contacts([(base,float("nan"))],.5)
     with pytest.raises(ValueError):
         round_contacts([],1.1)
+
+
+def test_peel_removes_medium_pen_annex_but_keeps_broken_edge() -> None:
+    def path(*pts: tuple[float, float]) -> list[LineString]:
+        return [LineString(p) for p in pairwise(pts)]
+
+    thick = path((100, 0), (0, 0), (0, 100), (100, 100)) + path((100, 0), (100, 48))
+    thick += path((100, 52), (100, 100))
+    medium = path((100, 0), (100, 100)) + path((0, 20), (-30, 20), (-30, 80), (0, 80))
+    ink = union_all(thick).buffer(1)
+    cover = peel_outline(thick + medium, ink, .12)
+    assert cover.symmetric_difference(box(0, 0, 100, 100)).area < 10
+    assert longest_gap(cover, ink) == pytest.approx(2, abs=.1)
+    assert peel_outline(thick[:2], ink, .12).is_empty

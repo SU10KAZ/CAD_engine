@@ -274,9 +274,21 @@ class OffGrid:
         return [id(shape) in accepted for shape in candidates]
 
     def _step(self, shape: Polygon) -> float:
-        """Шаг той сетки вида, к которой контур ближе."""
+        """Шаг той сетки вида, к которой контур ближе.
+
+        Общие оси одного направления — не сетка: до них расстояние поперёк не определено.
+        """
         at = _centre(shape)
-        return min(self._grids, key=lambda grid: grid.distance(*at)).step
+        full = [grid for grid in self._grids if all(grid.lines)]
+        return min(full or self._grids, key=lambda grid: grid.distance(*at)).step
+
+    def _joined(
+        self, grid: _Grid, axis: int, line: float, at: float, half: float, step: float,
+    ) -> bool:
+        """Ось связана со своей сеткой, а общая ось одного направления — с одной из сеток вида."""
+        own = grid.lines[1 - axis]
+        crosses = [own] if own else [g.lines[1 - axis] for g in self._grids if g.lines[1 - axis]]
+        return any(self._connected(axis, line, cross, at, half, step) for cross in crosses)
 
     def _placed(
         self, shape: Polygon, members: Sequence[Polygon], samples: Sequence[Polygon],
@@ -389,11 +401,10 @@ class OffGrid:
         centre, half = _centre(shape), _half(shape)
         along = 1 - axis
         for grid in self._grids:
-            cross = grid.lines[along]
             for line in grid.lines[axis]:
                 if (abs(centre[axis] - line) <= half[axis]
                         and self._drawn(axis, line, centre[along], step / 2)
-                        and self._connected(axis, line, cross, centre[along], half[along], step)):
+                        and self._joined(grid, axis, line, centre[along], half[along], step)):
                     return True
         return False
 
@@ -409,8 +420,7 @@ class OffGrid:
             for line in grid.lines[axis]:
                 if (abs(line - centre[axis]) < _GAP_STEPS * step
                         and self._drawn(axis, line, centre[along], step / 2)
-                        and self._connected(
-                            axis, line, grid.lines[along], centre[along], half[along], step)):
+                        and self._joined(grid, axis, line, centre[along], half[along], step)):
                     sides[line > centre[axis]].append(line)
         below, above = sides
         return bool(below and above) and min(above) - max(below) <= _GAP_STEPS * step

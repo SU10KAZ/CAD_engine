@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from shapely.geometry import Polygon, box
@@ -54,7 +54,9 @@ def path_polygon(d: dict[str, Any]) -> BaseGeometry | None:
 
 
 def line_edges(item: tuple[Any, ...]) -> list[tuple[Any, Any]]:
-    """Прямые стороны элемента обводки: CAD пишет прямоугольник и линиями, и одним 'qu'/'re'."""
+    """Прямые стороны элемента обводки: CAD пишет прямоугольник и линиями, и одним 'qu'/'re'.
+
+    Каждая сторона — один раз: штрих, прочерченный туда и обратно, PyMuPDF отдаёт как 'qu'."""
     if item[0] == "l":
         return [(item[1], item[2])]
     if item[0] == "qu":
@@ -65,7 +67,13 @@ def line_edges(item: tuple[Any, ...]) -> list[tuple[Any, Any]]:
         pts = [r.tl, r.tr, r.br, r.bl]
     else:
         return []
-    return [(a, b) for a, b in zip(pts, pts[1:] + pts[:1], strict=True) if a != b]
+    sides = [(a, b) for a, b in zip(pts, pts[1:] + pts[:1], strict=True) if a != b]
+    return [(a, b) for i, (a, b) in enumerate(sides) if (b, a) not in sides[:i]]
+
+
+def is_outline(d: Mapping[str, object]) -> bool:
+    """Путь с видимой обводкой: линии или фигура, у которой есть и заливка, и обводка."""
+    return d["type"] == "s" or (d["type"] == "fs" and bool(d["width"]))
 
 
 def poly_rings(pg: Polygon) -> list[list[tuple[float, float]]]:
