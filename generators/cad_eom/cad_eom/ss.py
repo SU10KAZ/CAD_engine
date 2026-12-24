@@ -383,12 +383,20 @@ class Ss:
         zc = s.z.slab_bottom + slab / 2
         for nc in self.niches:
             out[nc.name] = nc.cabinet_shaft or nc.shaft_id
+            if nc.cabinet_shaft is None and nc.shaft_id in s.riser_rooms and nc.cabinet_face:
+                # стояки в помещении МОП стоят врозь: место СС — у подписи, ближней к шкафу
+                cab = nc.cabinet_face
+                out[nc.name] = min(nc.shaft_ids, key=lambda q: geo.dist(by_id[q].label_pt, cab))
         power = [
             q for nc in self.niches for q in eo_riser_points(nc, out[nc.name] == nc.shaft_id, off)
         ]
+        # подпись ЭО в помещении МОП — отверстие стояка, даже если щита у неё нет
+        power += [
+            by_id[q].label_pt for nc in self.niches for q in nc.shaft_ids if q in s.riser_rooms
+        ]
         taken: list[Pt] = []  # гильзы стояков СС соседних ниш в той же шахте
         for nc in self.niches:
-            sid = nc.cabinet_shaft or nc.shaft_id
+            sid = out[nc.name] or nc.shaft_id
             sh = by_id[sid]
             xy = sh.centroid
             if sid == nc.shaft_id:

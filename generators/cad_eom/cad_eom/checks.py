@@ -51,8 +51,14 @@ def wall_crossings(s: Site, res: Result, shift: Pt) -> JsonObj:
     ok = raster_polys(gr, [d.barrier(0.0, mp.num("door_zone_half_t_mm")) for d in s.doors])
     ok = dilate(ok, mp.count("check_zone_dilate_cells"))
     exit_mm = mp.num("check_shaft_exit_mm")
+    # полоса стояков в помещении МОП — не шахта: выхода сквозь стену у неё нет
     ok |= raster_polys(
-        gr, [sh.contour.buffer(exit_mm) for sh in m.shafts if sh.contour is not None]
+        gr,
+        [
+            sh.contour.buffer(exit_mm)
+            for sh in m.shafts
+            if sh.contour is not None and sh.id not in s.riser_rooms
+        ],
     )
     core = m.walls
     for _ in range(mp.count("check_wall_touch_cells")):

@@ -19,11 +19,16 @@ import pytest
 from shapely.geometry import Point, box
 
 from cad_eom import geo
+from cad_eom.checks import wall_crossings
+from cad_eom.model import Poly, Result
 from cad_eom.panels import door_groups, mark_offsets, panel_quota
 from cad_eom.params import DEFAULT_PARAMS_PATH, load_params
-from cad_eom.site import RoomWords, living_rooms
+from cad_eom.riser_room import near_groups, riser_marks, riser_walls, use_wall
+from cad_eom.site import RoomWords, Site, living_rooms
 from cad_eom.ss import riser_row
 from cad_eom.walls import Spot, clash
+from cad_mep import levels, rooms, route
+from cad_mep.plan import build_plan_model, open_plan
 from tests import synth
 
 RUNNER = Path(__file__).resolve().parents[1] / "run_eom.py"
@@ -43,15 +48,29 @@ def _write(
     sides: str = "WES",
     t_we: float = 120.0,
     extra: tuple[tuple[str, float], ...] = (),
+    room: tuple[tuple[str, float, float], ...] = (),
+    closet: Rect | None = None,
 ) -> dict[str, Path]:
     """Этаж с нишей ЭО на северной стене коридора между дверями квартир. boxes — короба шахт,
-    walls — лишние стены (пилястры), extra — прочие подписи в коробах."""
-    floor = synth.mep.build_floor(shaft_labels=synth.SHAFTS_NO_EO)
+    walls — лишние стены (пилястры), extra — прочие подписи в коробах, room — подписи (текст, x, y)
+    стояков в холле за дверью в торце коридора, без шахт; closet — помещение ревизии внутри
+    коридора у его северной стены, дверь в южной перегородке."""
+    floor = synth.mep.build_floor(shaft_labels=synth.SHAFTS_NO_EO, hall=bool(room))
     for x0, y0, x1, y1 in boxes:
         synth.mep._shaft(floor, x0, y0, x1, y1, sides=sides, t_we=t_we)
     floor.walls += list(walls)
-    for text, x in [*(("ЭО", x) for x in marks), *extra]:
-        floor.labels.append((text, x, (boxes[0][1] + boxes[0][3]) / 2 + 50.0))
+    if boxes:
+        for text, x in [*(("ЭО", x) for x in marks), *extra]:
+            floor.labels.append((text, x, (boxes[0][1] + boxes[0][3]) / 2 + 50.0))
+    floor.labels += list(room)
+    if closet is not None:
+        x0, y0, x1, y1 = closet
+        c = (x0 + x1) / 2
+        floor.walls += [(x0 - 120, y0, x0, y1), (x1, y0, x1 + 120, y1)]
+        floor.walls += [(x0 - 120, y0 - 120, c - 350, y0), (c + 350, y0 - 120, x1 + 120, y0)]
+        floor.doors.append(synth.mep.Door((c - 350, y0 - 60), (c + 350, y0 - 60)))
+        floor.labels.append(("1-0.3", x1 - 700, y0 + 260))
+        floor.expl.append(("1-0.3", "Помещение ревизии", 3.0))
     files: dict[str, Path] = synth.mep.write_inputs(floor, folder)
     return files
 
@@ -300,6 +319,15 @@ def test_a_cabinet_without_room_stands_in_the_middle_of_the_row_with_a_remark(
 # проёмы дверей квартир в северной стене коридора и две шахты заподлицо с ней, мм здания
 DOORS = ((8550.0, 9450.0), (14550.0, 15450.0))
 TWO = ((9900.0, 7000.0, 10800.0, 7500.0), (11640.0, 7000.0, 12540.0, 7500.0))
+# стояки в холле (x 500–2940, y 5060–6940, дверь в восточной стене): ЭО у южной стены, СС у западной
+ROOM = (("ЭО", 1000.0, 5260.0), ("ЭО", 1900.0, 5260.0), ("СС", 650.0, 6100.0))
+
+
+def _eo(*at: tuple[float, float]) -> dict[str, Any]:
+    """Подписи ЭО в холле или коридоре, шахт ЭО нет."""
+    return {"boxes": (), "room": tuple(("ЭО", x, y) for x, y in at)}
+
+
 SCENES: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {
     "two_900": ({"marks": (10350.0, 12090.0), "boxes": TWO, "sides": "WEN"}, ("4", "900")),
     "two_800": ({"marks": (10350.0, 12090.0), "boxes": TWO, "sides": "WEN"}, ("4", "800")),
@@ -328,6 +356,47 @@ SCENES: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {
         ("2", "600"),
     ),
     "no_width": ({}, ("1",)),
+    "room": ({"boxes": (), "room": ROOM}, ("2", "800")),
+    # угол холла мешает левому щиту; ряд подписей ближе к западной стене, чем к своей южной
+    "room_corner": (_eo((750.0, 5310.0), (1650.0, 5310.0)), ("2", "800")),
+    "room_across": (_eo((650.0, 5860.0), (1450.0, 5860.0)), ("2", "600")),
+    # в коридоре: подписей меньше, чем щитов; у двух стен холла
+    "room_one_mark": (_eo((10500.0, 6700.0)), ("2", "800")),
+    "room_two_walls": (_eo((1000.0, 5260.0), (2400.0, 5260.0), (1000.0, 6740.0)), ("3", "600")),
+    "room_opposite": (_eo((1000.0, 5260.0), (1000.0, 6740.0)), ("2", "600")),
+    "room_far_marks": (_eo((10200.0, 6700.0), (13800.0, 6700.0)), ("2", "600")),
+    # один щит на несколько подписей; шкаф СС встаёт рядом с ним
+    "room_single": (_eo((1000.0, 5260.0), (1900.0, 5260.0)), ("1", "600")),
+    "room_long": (_eo((7600.0, 6700.0), (10400.0, 6700.0), (13200.0, 6700.0)), ("1", "600")),
+    # своя шахта СС с выходом в коридор, подпись — рядом с ней
+    "room_ss_shaft": (
+        {
+            "marks": (),
+            "boxes": ((12000.0, 6540.0, 12900.0, 6940.0),),
+            "room": (("ЭО", 10500.0, 6700.0), ("СС", 12450.0, 6300.0)),
+        },
+        ("1", "600"),
+    ),
+    # подписей ЭО больше, чем щитов: свободное отверстие ЭО стояку СС не достаётся
+    "room_spare_mark": (_eo((10000.0, 6700.0), (11000.0, 6700.0), (11800.0, 6700.0)), ("2", "800")),
+    # подпись СС рядом с чужой шахтой, у неё своя подпись внутри
+    "room_ss_near_shaft": (
+        {
+            "marks": (),
+            "boxes": ((12000.0, 6540.0, 12900.0, 6940.0),),
+            "room": (("ЭО", 10500.0, 6700.0), ("ПК", 12450.0, 6740.0), ("СС", 13200.0, 6700.0)),
+        },
+        ("1", "600"),
+    ),
+    # помещение глубиной 900 мм, подписи одного ряда по разные стороны от середины
+    "room_narrow": (
+        {
+            "boxes": (),
+            "closet": (7200.0, 6040.0, 12200.0, 6940.0),
+            "room": (("ЭО", 8000.0, 6430.0), ("ЭО", 9000.0, 6510.0)),
+        },
+        ("2", "600"),
+    ),
 }
 
 
@@ -462,6 +531,164 @@ def test_a_low_voltage_shaft_goes_to_the_nearest_niche(scenes: dict[str, Built])
     assert shaft["ЩЭ-1"] is None, "у первой ниши шахты СС рядом не осталось"
     riser = max(q["pts"][0][0] - synth.SHIFT[0] for q in b.lines("E-SS-RISER"))
     assert riser == pytest.approx(13300.0, abs=60)
+
+
+def test_risers_in_a_common_room_put_the_panels_at_its_wall(scenes: dict[str, Built]) -> None:
+    """Своей шахты у стояков нет: щиты — у стены того же помещения, линии идут через его дверь."""
+    b = scenes["room"]
+    pos = sorted(
+        (e["pos"][0] - synth.SHIFT[0], e["pos"][1] - synth.SHIFT[1])
+        for e in b.elements("panel_floor")
+    )
+    assert [x for x, _y in pos] == [pytest.approx(1000.0, abs=2), pytest.approx(1900.0, abs=2)]
+    assert all(y == pytest.approx(5060.0, abs=60) for _x, y in pos), pos
+    assert b.cand["checks"]["apartments_served"]["passed"]
+    assert "riser_in_mop_room" in b.codes() and "panel_row_wall" not in b.codes()
+    risers = sorted(q["pts"][0][0] - synth.SHIFT[0] for q in b.lines("E-EO-RISER"))
+    assert risers == [pytest.approx(1000.0, abs=2), pytest.approx(1900.0, abs=2)]
+
+
+def test_the_cabinet_stands_at_its_own_riser_of_the_room(scenes: dict[str, Built]) -> None:
+    """Подпись СС — у другой стены того же помещения: шкаф и стояк СС там, а не рядом со щитами."""
+    b = scenes["room"]
+    (cab,) = b.elements("ss_floor_cabinet")
+    x, y = cab["pos"][0] - synth.SHIFT[0], cab["pos"][1] - synth.SHIFT[1]
+    assert x == pytest.approx(500.0, abs=60) and y == pytest.approx(6100.0, abs=30)
+    (riser,) = b.lines("E-SS-RISER")
+    at = (riser["pts"][0][0] - synth.SHIFT[0], riser["pts"][0][1] - synth.SHIFT[1])
+    assert geo.dist(at, (650.0, 6100.0)) < 300.0, at
+    assert "ss_cabinet_beside_panel" not in b.codes() and "ss_riser_no_room" not in b.codes()
+
+
+def _risers(b: Built) -> list[tuple[float, float]]:
+    return sorted(
+        (q["pts"][0][0] - synth.SHIFT[0], q["pts"][0][1] - synth.SHIFT[1])
+        for q in b.lines("E-EO-RISER")
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "marks"),
+    [
+        ("room_corner", [(750.0, 5310.0), (1650.0, 5310.0)]),
+        ("room_across", [(650.0, 5860.0), (1450.0, 5860.0)]),
+        ("room_two_walls", [(1000.0, 5260.0), (1000.0, 6740.0), (2400.0, 5260.0)]),
+        ("room_opposite", [(1000.0, 5260.0), (1000.0, 6740.0)]),
+        ("room_far_marks", [(10200.0, 6700.0), (13800.0, 6700.0)]),
+    ],
+)
+def test_risers_of_a_room_stay_at_their_marks(
+    scenes: dict[str, Built], name: str, marks: list[tuple[float, float]]
+) -> None:
+    """Одиночному щиту ниши стояк ЭО отодвинут на 60 мм от стояка СС."""
+    got = _risers(scenes[name])
+    assert len(got) == len(marks)
+    for x, y in marks:
+        assert min(math.hypot(x - a, y - b) for a, b in got) < 90.0, (got, (x, y))
+    if name == "room_across":  # ряд подписей — вдоль южной стены, хотя западная ближе
+        panels = scenes[name].elements("panel_floor")
+        assert all(e["pos"][1] - synth.SHIFT[1] < 5300.0 for e in panels), panels
+
+
+def test_one_panel_stands_at_one_of_the_marks(scenes: dict[str, Built]) -> None:
+    b = scenes["room_single"]
+    (x,), ((rx, _ry),) = _xs(b), _risers(b)
+    assert min(abs(x - 1000.0), abs(x - 1900.0)) < 5.0 and abs(rx - x) < 90.0, (x, rx)
+    assert not b.codes() & {"panel_shifted", "panel_not_at_marks"}
+
+
+def test_the_low_voltage_riser_is_near_its_cabinet(scenes: dict[str, Built]) -> None:
+    b = scenes["room_long"]
+    (cab,), (riser,) = b.elements("ss_floor_cabinet"), b.lines("E-SS-RISER")
+    assert abs(cab["pos"][0] - riser["pts"][0][0]) < 1500.0
+
+
+def test_a_real_low_voltage_shaft_is_kept(scenes: dict[str, Built]) -> None:
+    sleeves = scenes["room_ss_shaft"].elements("sleeve_50")
+    ys = [e["pos"][1] - synth.SHIFT[1] for e in sleeves if e["pos"][0] - synth.SHIFT[0] > 11000.0]
+    assert ys and all(6540.0 < y < 6940.0 for y in ys), ys
+
+
+def _sleeves(b: Built) -> list[tuple[float, float]]:
+    """Гильзы стояка СС, мм здания."""
+    at = [(e["pos"][0], e["pos"][1]) for e in b.elements("sleeve_50")]
+    return sorted((x - synth.SHIFT[0], y - synth.SHIFT[1]) for x, y in at)
+
+
+def test_a_power_mark_without_a_panel_is_not_given_to_low_voltage(
+    scenes: dict[str, Built],
+) -> None:
+    """Подписей ЭО три, щитов два: гильзы СС не ближе двух отступов ко всем трём отверстиям."""
+    b = scenes["room_spare_mark"]
+    y = max(y for _x, y in _risers(b))  # середина подписи, а не её базовая линия
+    sleeves = _sleeves(b)
+    marks = [(x, y) for x in (10000.0, 11000.0, 11800.0)]
+    assert sleeves and min(geo.dist(q, m) for q in sleeves for m in marks) > 119.0, (sleeves, y)
+    assert "ss_riser_no_room" not in b.codes()
+
+
+def test_a_low_voltage_mark_beside_a_foreign_shaft_keeps_out_of_it(
+    scenes: dict[str, Built],
+) -> None:
+    sleeves = _sleeves(scenes["room_ss_near_shaft"])
+    assert sleeves and all(x > 12900.0 or x < 12000.0 for x, _y in sleeves), sleeves
+    assert "riser_off_wall" not in scenes["room_ss_near_shaft"].codes()
+
+
+def test_a_row_of_marks_in_a_narrow_room_stands_at_one_wall(scenes: dict[str, Built]) -> None:
+    b = scenes["room_narrow"]
+    ys = [e["pos"][1] for e in b.elements("panel_floor")]
+    assert _xs(b) == [pytest.approx(8000.0, abs=5), pytest.approx(9000.0, abs=5)]
+    assert len(ys) == 2 and ys[0] == pytest.approx(ys[1], abs=2)
+    assert [x for x, _y in _risers(b)] == [
+        pytest.approx(8000.0, abs=90),
+        pytest.approx(9000.0, abs=90),
+    ]
+
+
+def test_an_extra_panel_of_a_room_has_its_riser_beside_the_mark(scenes: dict[str, Built]) -> None:
+    b = scenes["room_one_mark"]
+    risers, xs = _risers(b), _xs(b)
+    assert min(abs(x - 10500.0) for x, _y in risers) < 30.0, risers
+    assert max(abs(x - 10500.0) for x, _y in risers) < 1500.0, risers
+    assert all(abs(x - q[0]) < 900.0 for x, q in zip(xs, risers, strict=True)), (xs, risers)
+    assert "panel_not_at_marks" in b.codes()
+
+
+def test_panels_take_the_nearest_marks_in_order() -> None:
+    assert riser_marks([100.0, 900.0], [850.0]) == [1]
+    assert riser_marks([500.0], [0.0, 900.0, 600.0]) == [None, None, 0]
+    assert riser_marks([900.0, 100.0], [0.0, 1000.0]) == [1, 0]
+
+
+def _site(files: dict[str, Path]) -> tuple[Site, tuple[float, float]]:
+    """Модель этажа, как в pipeline.generate, и сдвиг: точка здания + сдвиг = точка модели."""
+    plan = open_plan(files["pdf"], 0, files["dxf"], files["scale"], files["preview"], None)
+    pm = build_plan_model(plan)
+    rooms.classify_shafts(pm.model, plan.params)
+    rg = route.build_grid(pm.model, pm.doors, plan.params)
+    lv = levels.compute(plan.params, 47600.0, 3300.0, None, None)
+    s = Site(pm.model, pm.lab, pm.doors, rg, load_params(DEFAULT_PARAMS_PATH), plan.params, lv)
+    return s, (synth.SHIFT[0] - plan.fx0, synth.SHIFT[1] - plan.fy0)
+
+
+def test_a_strip_of_risers_does_not_hide_a_wall_crossing(tmp_path: Path) -> None:
+    """Выход сквозь стену есть у шахты, у стояков в помещении МОП его нет: проверка стен рядом с
+    подписью работает."""
+    s, (dx, dy) = _site(_write(tmp_path, **_eo((10500.0, 6700.0))))
+    (wall,), lost = riser_walls(s, "ЭО")
+    assert not lost
+    use_wall(s, wall)
+    res, x = Result(), 10500.0 + dx
+    line = [(x, 6700.0 + dy, 2900.0), (x, 7400.0 + dy, 2900.0)]
+    res.polys.append(Poly("E-EO-FEED", line, "round", None, None, None, "проба", None))
+    assert not wall_crossings(s, res, (0.0, 0.0))["passed"]
+
+
+def test_risers_apart_from_each_other_are_separate_groups() -> None:
+    pts = [(0.0, 0.0), (2000.0, 0.0), (9000.0, 0.0), (4000.0, 0.0), (9000.0, 1000.0)]
+    assert near_groups(pts, 3000.0) == [[0, 1, 3], [2, 4]]
+    assert near_groups([], 3000.0) == []
 
 
 def test_width_from_the_table_and_an_unknown_width_are_remarks(

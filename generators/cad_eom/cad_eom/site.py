@@ -132,6 +132,9 @@ class Site:
         self.node_mop: NDArray[np.bool_] = rg.mop[ys, xs]
         node_d = rg.d[ys, xs]
         self.apt_of_comp = {c.id: c.apt for c in m.comps.values() if c.apt is not None}
+        # стояки без шахты, у стены помещения МОП (riser_room): id -> (грань напротив подписи,
+        # нормаль в помещение, помещение)
+        self.riser_rooms: dict[str, tuple[Pt, Pt, int]] = {}
         self.rg_eo = dataclasses.replace(rg, weight=self._lane(node_d, p.num("eo_lane_mm")))
         self.rg_ss = dataclasses.replace(rg, weight=self._lane(node_d, p.num("ss_lane_mm")))
         self._mop_only: dict[int, float] | None = None
