@@ -56,6 +56,24 @@ def _doorway(side: LineString, left: BaseGeometry, walls: BaseGeometry, reach: f
     )
 
 
+# Проём в стене толстым пунктиром: просвет между штрихами и доля штрихов на стороне шахты.
+_DASH_GAP_MM = 300.
+_DASH_SHARE = .6
+
+
+def _dashed_opening(
+    side: LineString, share: float, left: BaseGeometry, walls: BaseGeometry, mm_per_pt: float,
+) -> bool:
+    """Сторону между двумя стенами закрывает проём, начерченный пунктиром."""
+    gaps = _parts(left)
+    return (
+        share >= _DASH_SHARE
+        and len(gaps) >= 2
+        and all(g.length*mm_per_pt <= _DASH_GAP_MM for g in gaps)
+        and all(walls.distance(Point(end)) < .5 for end in (side.coords[0], side.coords[-1]))
+    )
+
+
 def _cell(
     rect: Polygon, mark: LineString, edges: Sequence[LineString], slack: float
 ) -> Polygon | None:
@@ -115,18 +133,24 @@ def shaft_marks(
         if not (.025 < min(u, v) < .35 and .65 < max(u, v) < .975):
             continue
         shape = box(a[0], min(a[1], b[1]), b[0], max(a[1], b[1]))
-        sides, gaps = [], []
+        sides, gaps, dashed = [], [], []
         for start, end in pairwise(shape.exterior.coords):
             side = LineString([start, end])
             left = side
+            bold = side
             for idx in tree.query(side.buffer(.35)):
                 edge, width = edges[int(idx)]
                 if width > pen and edge.distance(side) < .35:
                     left = left.difference(edge.buffer(.35, cap_style=2))
+                    if width >= 3*pen:
+                        bold = bold.difference(edge.buffer(.35, cap_style=2))
             sides.append(1-left.length/side.length)
-            if sides[-1] < .90:
+            # Пунктир обязан быть толстым, как обводка стен; сплошной средней линией чертят край.
+            dashed.append(_dashed_opening(
+                side, 1-bold.length/side.length, left, wall_band, mm_per_pt))
+            if sides[-1] < .90 and not dashed[-1]:
                 gaps.append((side, left))
-        framed = min(sides) >= _FRAME_SHARE
+        framed = all(s >= _FRAME_SHARE or d for s, d in zip(sides, dashed, strict=True))
         if not framed and small < min_side_mm:
             if unframed is not None:
                 unframed.append(shape)

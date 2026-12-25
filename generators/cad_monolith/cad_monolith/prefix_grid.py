@@ -137,7 +137,7 @@ def prefix_grid(marks: Marks, p: Params) -> Axes | None:
     return replace(grid, x_labels=xs, y_labels=ys)
 
 
-def _inside(grid: Axes, marks: Marks) -> tuple[Marks, Window]:
+def _inside(grid: Axes, marks: Marks, *, tight: bool = False) -> tuple[Marks, Window]:
     """Марки, попавшие в окно сетки вместе с её собственными рядами марок."""
     along = [*grid.x_by_num.values(), *grid.col_xs]
     across = [*grid.y_by_let.values(), *grid.row_ys]
@@ -145,11 +145,12 @@ def _inside(grid: Axes, marks: Marks) -> tuple[Marks, Window]:
     margin = 2*max(b.radius for rings in marks.values() for b in rings)
     left, top = min(xs)-margin, min(ys)-margin
     right, bottom = max(xs)+margin, max(ys)+margin
+    pad = margin if tight else 0.
     local: Marks = {}
     for label, rings in marks.items():
         for b in rings:
-            if (left-b.radius <= b.x <= right+b.radius
-                    and top-b.radius <= b.y <= bottom+b.radius):
+            if (left+pad-b.radius <= b.x <= right-pad+b.radius
+                    and top+pad-b.radius <= b.y <= bottom-pad+b.radius):
                 local.setdefault(label, []).append(b)
     return local, (left, top, right, bottom)
 
@@ -194,14 +195,15 @@ def _monotone(values: list[float]) -> bool:
 
 
 def plan_grids(
-    marks: Marks, p: Params, *, two_sides: bool = False,
+    marks: Marks, p: Params, *, two_sides: bool = False, tight: bool = False,
 ) -> list[tuple[Axes, Marks, Window]]:
     """Все возможные сетки листа, где марки разрезов стоят рядом с марками плана.
 
     Ряд цифр и ряд букв лежат на двух соседних сторонах плана, поэтому буквы берутся только по
     одну сторону от ряда цифр. Выбор между сетками здесь не делается: его решают линии осей.
     Вторым элементом идут все марки внутри окна сетки, в том числе посторонние и повторные.
-    С `two_sides` ряд букв может быть поделён между двумя сторонами плана.
+    С `two_sides` ряд букв может быть поделён между двумя сторонами плана. С `tight` марка,
+    стоящая целиком за рядом марок плана, к плану не относится: там бывает компоновочная схема.
     """
     result: list[tuple[Axes, Marks, Window]] = []
     seen: set[tuple[object, ...]] = set()
@@ -251,7 +253,7 @@ def plan_grids(
                         key = (building, rot, tuple(sorted(xs.items())), tuple(sorted(ys.items())))
                         if key not in seen:
                             seen.add(key)
-                            local, window = _inside(grid, marks)
+                            local, window = _inside(grid, marks, tight=tight)
                             result.append((grid, _single(local, grid), window))
     return result
 
