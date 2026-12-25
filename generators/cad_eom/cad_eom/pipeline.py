@@ -14,6 +14,7 @@ from pathlib import Path
 from cad_eom import checks, output, takeoff
 from cad_eom.eo import Eo
 from cad_eom.model import FloorPanel, Niche, Pt, Result
+from cad_eom.mop import Mop
 from cad_eom.panels import entries, floor_panels, place_cabinets
 from cad_eom.params import EomParams, load_params
 from cad_eom.site import Site
@@ -22,7 +23,8 @@ from cad_eom.version import GENERATOR_VERSION
 from cad_mep import elevations, levels, rooms, route
 from cad_mep.errors import EXIT_INPUT, EXIT_NO_ROUTES, MepError
 from cad_mep.issues import Issue
-from cad_mep.plan import build_plan_model, open_plan
+from cad_mep.labels import to_word
+from cad_mep.plan import PlanInput, build_plan_model, open_plan
 
 HEIGHT_MIN_MM = 2000
 HEIGHT_MAX_MM = 6000
@@ -137,7 +139,7 @@ def generate(args: Args) -> JsonObj:
         float(args.slab_thickness_mm) if args.slab_thickness_mm is not None else None,
         float(args.clear_height_mm) if args.clear_height_mm is not None else None,
     )
-    s = Site(pm.model, pm.lab, pm.doors, rg, p, mp, lv)
+    s = Site(pm.model, pm.lab, pm.doors, rg, p, mp, lv, _riser_labels(plan, p))
     res = Result()
     shift: Pt = (plan.fx0, plan.fy0)
     ents = entries(s, res)
@@ -146,8 +148,8 @@ def generate(args: Args) -> JsonObj:
     eo = Eo(s, ents, niches, res)
     eo.floor_panel_devices()
     eo.apartments()
-    eo.mop()
     ss_risers = Ss(s, ents, niches, eo.shmk, res).run()
+    mop_rooms = Mop(s, niches, res).run()  # после лотков СС: светильники — в стороне от них
     eo.risers(ss_risers)
     n_feed = sum(1 for q in res.polys if q.layer == "E-EO-FEED")
     if not n_feed:
@@ -176,16 +178,15 @@ def generate(args: Args) -> JsonObj:
             else {"checked": False}
         ),
         "eo_ss_clashes_mop": checks.clashes(
-            checks.ours_dxf(res, shift, {"E-EO-FEED", "E-EO-MOP"}),
+            checks.ours_dxf(res, shift, {"E-EO-FEED", "E-EO-MOP", "E-EO-EM"}),
             checks.ours_dxf(res, shift, {"E-SS-TRAY"}),
             p.count("clash_samples"),
         ),
         "per_apartment_plausibility": checks.plausibility(per, p),
         "mop_lighting": {
-            "passed": all(
-                int(str(r["lights"])) > 0 for r in eo.mop_rooms if "corridor" in str(r["classes"])
-            ),
-            "rooms": eo.mop_rooms,
+            "passed": bool(mop_rooms)
+            and all(int(str(r[k])) > 0 for r in mop_rooms for k in ("lights", "emergency")),
+            "rooms": mop_rooms,
         },
     }
     _check_issues(chk, res)
@@ -249,6 +250,15 @@ def generate(args: Args) -> JsonObj:
     }
 
 
+def _riser_labels(plan: PlanInput, p: EomParams) -> list[Pt]:
+    """Подписи стояков противопожарных линий в рамке плана."""
+    x0, y0, x1, y1 = plan.zone
+    texts = set(p.texts("em_riser_labels"))
+    words = [w for w in plan.page.words if w.text in texts]
+    inside = [w for w in words if x0 <= w.x0 <= x1 and y0 <= w.y0 <= y1]
+    return [to_word(w, plan.frame).c for w in inside]
+
+
 def _ceiling_space(s: Site, res: Result) -> None:
     z, p = s.z, s.p
     tray_low = z.z_tray - p.size("ss_tray_size_mm")[1] / 2
@@ -268,6 +278,7 @@ def _check_issues(chk: JsonObj, res: Result) -> None:
         "feeders_in_own_apartment": "питающая линия заходит в чужую квартиру",
         "trees": "дерево трасс с петлёй, разрывом или висячим концом",
         "eo_ss_clashes_mop": "трассы ЭО и лоток СС пересекаются в МОП",
+        "mop_lighting": "в помещении МОП нет рабочего или аварийного светильника",
         "per_apartment_plausibility": "удельные количества на квартиру вне диапазона эталона",
     }
     for key, msg in text.items():
@@ -394,10 +405,26 @@ DECISIONS: list[dict[str, object]] = [
         "note": "выводы звонка над дверью считаются штуками, кабель звонка не трассируется",
     },
     {
-        "name": "decision.mop_lighting_cable",
-        "value": "ППГнг(А)-HF 3×1.5 в П16",
+        "name": "decision.mop_lighting",
+        "value": "две сети: рабочая ППГнг(А)-HF и аварийная ППГнг(А)-FRHF",
         "unit": "",
-        "note": "группа освещения МОП от ЩЭ — та же марка, что временное освещение (марку и аварийные цепи FRHF уточнить по ИОС1.1); указатели «Выход» с автономным питанием, без кабеля",
+        "note": "обе — от стояков групповых линий ВРУ, не от этажного щита; группы: коридор, "
+        "лифтовой холл, технические помещения, лестница, указатели; число светильников — по "
+        "освещённости и площади, светильник условный до дизайн-проекта",
+    },
+    {
+        "name": "decision.mop_lighting_stairs",
+        "value": "свои стояки в торце клетки",
+        "unit": "",
+        "note": "на площадке этажа и на промежуточной — по рабочему и аварийному светильнику; "
+        "длина стояка дана трассой без марки кабеля, его сечение — по схеме ВРУ",
+    },
+    {
+        "name": "decision.exit_signs",
+        "value": "над дверями на пути к лестнице",
+        "unit": "",
+        "note": "указатели со встроенным источником питаются группой аварийной сети; указатели "
+        "направления и у пожарных кранов, не подписанных на листе, не ставятся",
     },
     {
         "name": "decision.alert_speaker",

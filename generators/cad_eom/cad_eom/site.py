@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -32,6 +32,7 @@ class Heights:
     ceiling: float  # подвесной потолок МОП
     slab_thickness: float | None
     z_eo: float  # ЭО в МОП за потолком
+    z_em: float  # аварийное освещение в МОП за потолком
     z_tray: float  # центр лотка СС
     z_feed_apt: float  # питающая линия в квартире по плите
     z_cond_apt: float  # гофра П16 в квартире по плите
@@ -53,6 +54,7 @@ def heights(p: EomParams, lv: Levels) -> Heights:
         ceiling=lv.ceiling_mm - lv.floor_mm,
         slab_thickness=lv.slab_thickness_mm,
         z_eo=bottom - p.num("eo_below_slab_mm"),
+        z_em=bottom - p.num("em_below_slab_mm"),
         z_tray=bottom - p.num("ss_tray_below_slab_mm"),
         z_feed_apt=bottom - p.num("apt_feeder_below_slab_mm"),
         z_cond_apt=bottom - p.num("apt_conduit_below_slab_mm"),
@@ -123,7 +125,9 @@ class Site:
         p: EomParams,
         mp: Params,
         lv: Levels,
+        em_labels: Sequence[Pt] = (),
     ) -> None:
+        self.em_labels = list(em_labels)  # подписи стояков противопожарных линий
         self.m, self.lab, self.doors, self.rg, self.p, self.mp = m, lab, doors, rg, p, mp
         self.levels = lv
         self.z = heights(p, lv)
@@ -136,6 +140,7 @@ class Site:
         # нормаль в помещение, помещение)
         self.riser_rooms: dict[str, tuple[Pt, Pt, int]] = {}
         self.rg_eo = dataclasses.replace(rg, weight=self._lane(node_d, p.num("eo_lane_mm")))
+        self.rg_em = dataclasses.replace(rg, weight=self._lane(node_d, p.num("em_lane_mm")))
         self.rg_ss = dataclasses.replace(rg, weight=self._lane(node_d, p.num("ss_lane_mm")))
         self._mop_only: dict[int, float] | None = None
         self._own: dict[int, dict[int, float]] = {}
@@ -191,16 +196,27 @@ class Site:
     def comp_name(self, comp: int) -> str:
         return ", ".join(r.name or r.room_id for r in self.rooms_of(comp))
 
-    def mop_classes(self, comp: int) -> set[str]:
-        """corridor | stair | airlock по названиям экспликации (у слитого помещения — несколько)."""
+    def mop_kind(self, comp: int) -> str | None:
+        """Назначение помещения МОП по экспликации: corridor | hall | stair | airlock | tech |
+        other, шахта и лифт — unlit; у слитого помещения — первое из них. Без названия — None."""
         names = [r.name for r in self.rooms_of(comp) if r.name]
+        if not names:
+            return None
         p = self.p
-        out: set[str] = set()
-        for cls, key in (
-            ("stair", "mop_stair_words"),
-            ("airlock", "mop_airlock_words"),
-            ("corridor", "mop_corridor_words"),
-        ):
-            if any(has_word(n, p.texts(key)) for n in names):
-                out.add(cls)
-        return out
+        unlit = re.compile(p.text("mop_unlit_regex"), re.IGNORECASE)
+        lit = [n for n in names if not unlit.search(n)]
+        for kind in ("corridor", "hall", "stair", "airlock", "tech"):
+            words = p.texts(f"mop_{kind}_words")
+            if any(self.is_stair(n) if kind == "stair" else has_word(n, words) for n in lit):
+                return kind
+        return "other" if lit else "unlit"
+
+    def is_stair(self, name: str) -> bool:
+        """Лестничная клетка: шифр «ЛК-4.1» или слово «лестн» раньше прочих — «Лестнично-лифтовой
+        холл» её содержит, «Тамбур лестничной клетки» — нет."""
+        p = self.p
+        if re.match(p.text("mop_stair_regex"), name, re.IGNORECASE):
+            return True
+        kinds = ("corridor", "hall", "airlock", "tech")
+        others = tuple(w for k in kinds for w in p.texts(f"mop_{k}_words"))
+        return _first(name, p.texts("mop_stair_words")) < _first(name, others)

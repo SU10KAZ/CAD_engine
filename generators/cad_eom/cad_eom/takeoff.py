@@ -10,8 +10,9 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 
-from cad_eom.eo import SYS_DEVICES, SYS_FEED, SYS_LT, SYS_MOP, SYS_PE
+from cad_eom.eo import SYS_DEVICES, SYS_FEED, SYS_LT, SYS_PE
 from cad_eom.model import Line, Result
+from cad_eom.mop import SYS_EM, SYS_MOP
 from cad_eom.params import EomParams
 
 JsonObj = dict[str, object]
@@ -77,6 +78,7 @@ def quantities(res: Result, p: EomParams) -> list[JsonObj]:
         (SYS_LT, p.text("conduit_p16")),
         (SYS_PE, p.text("conduit_p16")),
         (SYS_MOP, p.text("conduit_p16")),
+        (SYS_EM, p.text("conduit_p16")),
     )
     for system, item in conduits:
         qty = round(cable_by_sys.get(system, 0.0), 2)

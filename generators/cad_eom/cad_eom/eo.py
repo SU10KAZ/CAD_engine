@@ -1,9 +1,8 @@
 """ЭОМ «без отделки»: ЩЭ, ЩМк, питающие линии, временное освещение, КУП и уравнивание потенциалов,
-освещение МОП, указатели «Выход», стояк ЭО."""
+стояк ЭО. Освещение мест общего пользования — в mop.py."""
 
 from __future__ import annotations
 
-import heapq
 import math
 from collections.abc import Sequence
 from itertools import pairwise
@@ -19,7 +18,6 @@ SYS_DEVICES = "ЭОМ: начинка этажных щитов"
 SYS_FEED = "ЭОМ: питающие линии"
 SYS_LT = "ЭОМ: временное освещение"
 SYS_PE = "ЭОМ: уравнивание потенциалов"
-SYS_MOP = "ЭОМ: освещение МОП"
 SYS_RISER = "ЭОМ: стояк"
 
 NAME_SHMK = "Щит механизации квартирный ЩМк (навесной)"
@@ -27,8 +25,6 @@ NAME_SWITCH = "Выключатель временного освещения н
 NAME_LIGHT = "Светильник временный накладной LED 15 Вт IP65 (ДПО-1004-К или аналог)"
 NAME_JBOX = "Коробка распаечная"
 NAME_KUP = "Коробка уравнивания потенциалов (КУП)"
-NAME_MOP_LIGHT = "Светильник МОП светодиодный"
-NAME_EXIT = "Указатель «Выход» с автономным питанием"
 NAME_RISER = "Стояк ЭО в шахте (трасса на высоту этажа)"
 NAME_SHE = "Щит этажный учётно-распределительный"
 
@@ -135,7 +131,6 @@ class Eo:
         self.tol = p.num("chain_simplify_mm")
         self.k = p.num("cable_reserve")
         self.shmk: dict[int, ShellPanel] = {}
-        self.mop_rooms: list[dict[str, object]] = []
         self.she_top = p.num("panel_floor_bottom_mm") + p.num("panel_floor_h_mm")
         sw, sh, _sd = p.size("panel_shell_size_mm")
         self.shmk_z = p.num("panel_shell_z_mm")
@@ -482,203 +477,6 @@ class Eo:
                 out.append((face, nrm, n, nm + (" у стояка ВК" if near else "")))
         return out
 
-    # ---------- МОП
-    def mop(self) -> None:
-        s, p, res = self.s, self.s.p, self.res
-        lights: list[tuple[int, int]] = []  # (узел, помещение)
-        for cid in sorted(c.id for c in s.m.comps.values() if c.kind == "mop"):
-            cls = s.mop_classes(cid)
-            nodes = self._mop_light_nodes(cid) if "corridor" in cls else []
-            lights += [(n, cid) for n in nodes]
-            self.mop_rooms.append(
-                {
-                    "comp": cid,
-                    "name": s.comp_name(cid),
-                    "classes": sorted(cls),
-                    "area_m2": round(s.m.comps[cid].area_m2, 2),
-                    "lights": len(nodes),
-                }
-            )
-        self._exit_signs()
-        if not lights:
-            res.issue(
-                "mop_no_lights", "в МОП не найдено коридоров и холлов по названиям экспликации"
-            )
-            return
-        by_node = {nc.node: nc for nc in self.niches}
-        targets = {n for n, _ in lights}
-        rg = s.rg_eo
-        forest = s.tree(rg, list(by_node), targets, s.mop_only())
-        groups: dict[str, list[tuple[float, int, list[int]]]] = {}
-        size = p.size("mop_light_size_mm")
-        for n, cid in lights:
-            res.elems.append(
-                ceil_dev(
-                    "light_mop",
-                    "E-EO-DEV",
-                    geo.node_xy(rg, n),
-                    s.z.ceiling,
-                    size,
-                    f"Светильник МОП ({s.comp_name(cid)})",
-                    None,
-                )
-            )
-            res.counts.append(Count(SYS_MOP, NAME_MOP_LIGHT, None))
-            path = node_path(forest, n)
-            if not path:
-                res.issue(
-                    "mop_light_unreached",
-                    f"светильник МОП в «{s.comp_name(cid)}» не подключён к ЩЭ",
-                )
-                continue
-            groups.setdefault(by_node[path[0]].name, []).append((forest[n], n, path))
-        item = f"{p.text('lt_cable')} в {self.p16}"
-        for nc in self.niches:
-            group = sorted(groups.get(nc.name, []))
-            if not group:
-                continue
-            gt = geo.GridTree(nc.node)
-            for _c, _n, path in group:
-                gt.add(path)
-            paths = gt.tails
-            tree = f"mop:{nc.name}"
-            polys, line = chains_to_polys(
-                rg, paths, self.tol, s.z.z_eo, "E-EO-MOP", self.p16_od, item, None, tree
-            )
-            root = geo.node_xy(rg, nc.node)
-            res.polys.append(
-                Poly(
-                    "E-EO-MOP",
-                    vertical(root, self.she_top, s.z.z_eo),
-                    "round",
-                    self.p16_od,
-                    None,
-                    None,
-                    item,
-                    None,
-                    tree,
-                )
-            )
-            res.polys.extend(polys)
-            ends = [n for _c, n, _p in group]
-            for n in ends:
-                res.polys.append(
-                    Poly(
-                        "E-EO-MOP",
-                        vertical(geo.node_xy(rg, n), s.z.z_eo, s.z.ceiling),
-                        "round",
-                        self.p16_od,
-                        None,
-                        None,
-                        item,
-                        None,
-                    )
-                )
-            drop = (s.z.z_eo - s.z.ceiling) * len(ends)
-            res.lines.append(
-                Line(SYS_MOP, p.text("lt_cable"), None, s.z.z_eo - self.she_top, line, drop)
-            )
-            for b in junctions(rg, paths, nc.node, ends, p.num("jbox_merge_mm")):
-                res.elems.append(
-                    ceil_dev(
-                        "junction_box",
-                        "E-EO-DEV",
-                        geo.node_xy(rg, b),
-                        s.z.z_eo,
-                        p.size("jbox_size_mm"),
-                        NAME_JBOX,
-                        None,
-                        "box",
-                    )
-                )
-                res.counts.append(Count(SYS_MOP, NAME_JBOX, None))
-            res.trees[tree] = ("E-EO-MOP", root, [geo.node_xy(rg, n) for n in ends])
-
-    def _mop_light_nodes(self, cid: int) -> list[int]:
-        """Светильники по оси коридора/холла с шагом не более mop_light_step_mm.
-
-        Ось — самый длинный путь по помещению (веса cad_mep тянут к оси) и ветви к далёким от неё
-        точкам; на каждой ветви — равный шаг.
-        """
-        s, p = self.s, self.s.p
-        rg = s.rg
-        nodes = [int(i) for i in (s.node_comp == cid).nonzero()[0]]
-        if not nodes:
-            return []
-        allowed = set(nodes)
-        c = s.m.comps[cid]
-        c0 = rg.node(*c.centroid, r_mm=3000.0, comp=cid) or nodes[0]
-        d0, _ = _dijkstra(rg, allowed, [c0])
-        a = max(d0, key=lambda k: (d0[k], -k))
-        da, pa = _dijkstra(rg, allowed, [a])
-        b = max(da, key=lambda k: (da[k], -k))
-        branches = [_unwind(pa, b)]
-        covered = set(branches[0])
-        cover = p.num("mop_spine_cover_mm")
-        for _ in range(8):
-            ds, ps = _dijkstra(rg, allowed, sorted(covered))
-            far = max(ds, key=lambda k: (ds[k], -k))
-            if ds[far] <= cover:
-                break
-            br = _unwind(ps, far)
-            branches.append(br)
-            covered |= set(br)
-        step = p.num("mop_light_step_mm")
-        out: list[int] = []
-        for i, br in enumerate(branches):
-            pts = [geo.node_xy(rg, n) for n in br]
-            length = geo.plan_len(pts)
-            if i == 0:
-                k = max(1, math.ceil(length / step))
-                marks = [(j + 0.5) * length / k for j in range(k)]
-            else:
-                if length <= step / 2:
-                    continue
-                k = max(1, math.ceil((length - step / 2) / step))
-                marks = [length - (j + 0.5) * (length - step / 2) / k for j in range(k)]
-            for sm in marks:
-                q = _at(pts, sm)
-                n = rg.node(*q, r_mm=300.0, comp=cid)
-                if n is not None and n not in out:
-                    out.append(n)
-        return out
-
-    def _exit_signs(self) -> None:
-        s, p, res = self.s, self.s.p, self.res
-        size = p.size("exit_sign_size_mm")
-        zz = p.num("exit_sign_z_mm")
-        for lk in s.m.door_links:
-            if lk.a is None or lk.b is None or lk.a == lk.b:
-                continue
-            ca, cb = s.m.comps.get(lk.a), s.m.comps.get(lk.b)
-            if ca is None or cb is None or ca.kind != "mop" or cb.kind != "mop":
-                continue
-            ra, rb = _exit_rank(s.mop_classes(lk.a)), _exit_rank(s.mop_classes(lk.b))
-            if ra is None or rb is None or ra == rb or max(ra, rb) < 1:
-                continue
-            inner = lk.a if ra < rb else lk.b  # указатель — со стороны, откуда выходят
-            d = lk.door
-            nrm = d.normal()
-            if geo.comp_at(s.m, geo.add(d.mid, nrm, 600.0)) != inner:
-                nrm = (-nrm[0], -nrm[1])
-            face = geo.face_along(s.m, inner, geo.add(d.mid, nrm, 600.0), (-nrm[0], -nrm[1]), 900.0)
-            if face is None:
-                continue
-            other = lk.b if inner == lk.a else lk.a
-            res.elems.append(
-                wall_dev(
-                    "exit_sign",
-                    "E-EO-DEV",
-                    face,
-                    nrm,
-                    zz,
-                    size,
-                    f"«Выход» к «{s.comp_name(other)}»",
-                    None,
-                )
-            )
-            res.counts.append(Count(SYS_MOP, NAME_EXIT, None))
-
     # ---------- стояк ЭО
     def risers(self, ss_shafts: dict[str, str | None]) -> None:
         """Квартирный стояк — у каждого щита свой."""
@@ -699,18 +497,6 @@ class Eo:
                     )
                 )
                 res.carriers.append(Carrier(SYS_RISER, NAME_RISER, None, s.z.floor_height))
-
-
-def _exit_rank(cls: set[str]) -> int | None:
-    """Путь эвакуации: коридор/холл (0) -> тамбур (1) -> лестница (2); указатель «Выход» — над
-    дверью к помещению с большим рангом, на стороне меньшего."""
-    if "stair" in cls:
-        return 2
-    if "airlock" in cls:
-        return 1
-    if "corridor" in cls:
-        return 0
-    return None
 
 
 def _bbox_dist(b: tuple[float, float, float, float], q: Pt) -> float:
@@ -739,47 +525,3 @@ def _wall_spot(s: Site, comp: int, anchor: Pt) -> tuple[Pt, Pt] | None:
             x += 100.0
         y += 100.0
     return (best[1], best[2]) if best is not None else None
-
-
-def _dijkstra(
-    rg: RouteGrid, allowed: set[int], sources: Sequence[int]
-) -> tuple[dict[int, float], dict[int, int]]:
-    """Кратчайшие пути по узлам помещения (4 соседа, веса клеток cad_mep)."""
-    dist: dict[int, float] = dict.fromkeys(sources, 0.0)
-    pred: dict[int, int] = {}
-    heap = [(0.0, n) for n in sources]
-    heapq.heapify(heap)
-    half = rg.step * 0.5
-    w = rg.weight
-    while heap:
-        d, n = heapq.heappop(heap)
-        if d > dist.get(n, math.inf):
-            continue
-        for k in range(4):
-            nb = rg.nbr[k][n]
-            if nb < 0 or nb not in allowed:
-                continue
-            nd = d + half * (w[n] + w[nb])
-            if nd < dist.get(nb, math.inf):
-                dist[nb] = nd
-                pred[nb] = n
-                heapq.heappush(heap, (nd, nb))
-    return dist, pred
-
-
-def _unwind(pred: dict[int, int], end: int) -> list[int]:
-    out = [end]
-    while out[-1] in pred:
-        out.append(pred[out[-1]])
-    return out[::-1]
-
-
-def _at(pts: Sequence[Pt], s: float) -> Pt:
-    acc = 0.0
-    for a, b in pairwise(pts):
-        seg = geo.dist(a, b)
-        if acc + seg >= s and seg > 0:
-            t = (s - acc) / seg
-            return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
-        acc += seg
-    return pts[-1]

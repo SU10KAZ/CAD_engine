@@ -21,6 +21,7 @@ EO_LAYERS: dict[str, int] = {
     "E-EO-PE": 3,
     "E-EO-RISER": 6,
     "E-EO-DEV": 7,
+    "E-EO-EM": 240,
 }
 SS_LAYERS: dict[str, int] = {
     "E-SS-TRAY": 5,
@@ -41,6 +42,9 @@ SUBTYPES = (
     "junction_box",
     "bonding_box",
     "light_mop",
+    "light_em",
+    "switch_mop",
+    "motion_sensor",
     "exit_sign",
     "ss_floor_cabinet",
     "ss_optical_socket",
@@ -132,7 +136,7 @@ class FloorPanel:
 
 @dataclass
 class Niche:
-    """Ниша шахт ЭО: щиты в ряд, один шкаф СС и одна группа освещения МОП на нишу."""
+    """Ниша шахт ЭО: щиты в ряд, один шкаф СС и начало сети освещения МОП на нишу."""
 
     shaft_id: str
     shaft_ids: list[str]

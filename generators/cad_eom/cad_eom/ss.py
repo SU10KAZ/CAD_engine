@@ -338,7 +338,9 @@ class Ss:
     def _speaker(self) -> None:
         s, p, res = self.s, self.s.p, self.res
         cors = [
-            c for c in s.m.comps.values() if c.kind == "mop" and "corridor" in s.mop_classes(c.id)
+            c
+            for c in s.m.comps.values()
+            if c.kind == "mop" and s.mop_kind(c.id) in ("corridor", "hall")
         ]
         if not cors:
             cors = [c for c in s.m.comps.values() if c.kind == "mop"]

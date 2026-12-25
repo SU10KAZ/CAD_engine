@@ -11,6 +11,7 @@ import math
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -50,11 +51,14 @@ def _write(
     extra: tuple[tuple[str, float], ...] = (),
     room: tuple[tuple[str, float, float], ...] = (),
     closet: Rect | None = None,
+    names: dict[str, str] | None = None,
+    tweak: Callable[[Any], None] | None = None,
 ) -> dict[str, Path]:
     """Этаж с нишей ЭО на северной стене коридора между дверями квартир. boxes — короба шахт,
     walls — лишние стены (пилястры), extra — прочие подписи в коробах, room — подписи (текст, x, y)
     стояков в холле за дверью в торце коридора, без шахт; closet — помещение ревизии внутри
-    коридора у его северной стены, дверь в южной перегородке."""
+    коридора у его северной стены, дверь в южной перегородке; names — названия помещений вместо
+    обычных: «1-0.1» — коридор, «1-0.2» — холл, «1-0.3» — closet; tweak — прочие правки этажа."""
     floor = synth.mep.build_floor(shaft_labels=synth.SHAFTS_NO_EO, hall=bool(room))
     for x0, y0, x1, y1 in boxes:
         synth.mep._shaft(floor, x0, y0, x1, y1, sides=sides, t_we=t_we)
@@ -71,6 +75,9 @@ def _write(
         floor.doors.append(synth.mep.Door((c - 350, y0 - 60), (c + 350, y0 - 60)))
         floor.labels.append(("1-0.3", x1 - 700, y0 + 260))
         floor.expl.append(("1-0.3", "Помещение ревизии", 3.0))
+    if tweak is not None:
+        tweak(floor)
+    floor.expl = [(m, (names or {}).get(m, name), area) for m, name, area in floor.expl]
     files: dict[str, Path] = synth.mep.write_inputs(floor, folder)
     return files
 
@@ -794,8 +801,11 @@ def test_second_panel_adds_no_low_voltage_cabinet_tray_or_lighting(built: dict[s
     assert len(two.elements("ss_floor_cabinet")) == len(one.elements("ss_floor_cabinet")) == 1
     assert len(two.lines("E-SS-RISER")) == len(one.lines("E-SS-RISER")) == 1
     assert len(two.elements("sleeve_50")) == len(one.elements("sleeve_50"))
-    assert two.lines("E-EO-MOP") == one.lines("E-EO-MOP"), "группа освещения МОП одна"
-    assert two.qty("ЭОМ: освещение МОП") == one.qty("ЭОМ: освещение МОП")
+    # сеть освещения МОП одна и от того же стояка; светильники сдвигает от лотка СС на клетку-две
+    starts = [{tuple(q["pts"][0]) for q in b.lines("E-EO-MOP")[:1]} for b in (one, two)]
+    assert starts[0] == starts[1]
+    few, more = (b.qty("ЭОМ: освещение МОП") for b in (one, two))
+    assert few == pytest.approx(more, abs=0.5)
     # стояков ЭО столько же, сколько щитов
     assert (len(one.lines("E-EO-RISER")), len(two.lines("E-EO-RISER"))) == (1, 2)
     assert (
