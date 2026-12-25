@@ -291,6 +291,37 @@ def test_column_in_cell_of_axes_from_two_grids(
         assert _confirm(page, inside, [beside], ([100., 200.], lines)) == [expected]
 
 
+def test_shared_axes_of_one_direction_keep_the_grid_step() -> None:
+    """Общие оси только одного направления — не сетка: их шаг не заменяет шаг осей корпуса."""
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=1000, height=900)
+        inside = _plan(page, reach=890)
+        row = [_at(page, 200, y, 60, 24) for y in (550, 650, 750)]
+        between = _at(page, 600, 700, 60, 26)
+        assert _confirm(page, inside, [*row, between]) == [True, True, True, False]
+        for shared in ([180., 205.], [150., 650.]):
+            assert _confirm(page, inside, [*row, between], (shared, [])) == [
+                True, True, True, False]
+
+
+@pytest.mark.parametrize(("drawn", "reach", "expected"), [
+    (True, 60, True), (False, 60, False),
+    (True, 450, False),                                    # линия не доходит до сетки корпуса
+])
+def test_column_on_shared_axis_of_one_direction(
+    drawn: bool, reach: float, expected: bool,
+) -> None:
+    """Общая ось подтверждает колонну, только если прочерчена и связана с осями корпуса."""
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=1000, height=900)
+        inside = _plan(page)
+        if drawn:
+            _chain(page, (500, reach), (500, 700))
+        column = _at(page, 500, 560, 60, 24)
+        assert _confirm(page, inside, [column]) == [False]
+        assert _confirm(page, inside, [column], ([500., 600.], [])) == [expected]
+
+
 def test_legend_samples_in_cell_are_not_promoted() -> None:
     with pymupdf.open() as pdf:
         page = pdf.new_page(width=1000, height=900)

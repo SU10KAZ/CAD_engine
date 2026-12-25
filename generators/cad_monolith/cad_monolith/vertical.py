@@ -10,16 +10,20 @@ from __future__ import annotations
 import collections
 import math
 import statistics
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
 import shapely
-from shapely.geometry import LineString, MultiLineString, Point, Polygon
+from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize, unary_union
 from shapely.strtree import STRtree
 
 from cad_monolith import page_cache
+from cad_monolith.axes import Window
 from cad_monolith.build import Comp, build_elements
 from cad_monolith.context import Ctx
 from cad_monolith.elements import (
@@ -28,19 +32,88 @@ from cad_monolith.elements import (
     WALL,
     El,
 )
-from cad_monolith.geom import components, line_edges, min_rect, parts_of, path_polygon
+from cad_monolith.geom import (
+    components,
+    line_edges,
+    min_rect,
+    parts_of,
+    path_polygon,
+    polygons_of,
+)
+from cad_monolith.key_plan import overview_box
 from cad_monolith.refine import refine_vertical, split_posts_by_marks
 from cad_monolith.thickness import thickness_ridge
+from cad_monolith.tick_halves import Seg, tick_halves
+from cad_monolith.unhatched import opening_reason
 
-Seg = tuple[float, float, float, float, float, tuple[float, ...]]
+Signature = tuple[float, int, tuple[float, ...]]
+
+
+# Концы одного угла дальше 2048 pt от начала листа расходятся при округлении на сотые доли pt.
+_WELD_PT = 0.04
+# Шаг штриха к шагу бетона листа: у своих сечений 0,57–1,15, у штриховки зон плиты 1,89.
+_FOREIGN_STEP = 1.4
+# Два шага на одном листе. У бетона разных сечений они бывают в 1,40 раза, пропуск каждого второго
+# штриха даёт 1,5, зона плиты — 1,89: дальше этого отношения редкая группа бетоном не считается.
+_MIXED_STEP = 1.65
+# Группа шагов: доля граней листа и их наименьшее число. Случайный частый шаг — до 0,083 граней.
+_STEP_GROUP_SHARE = 0.15
+_STEP_GROUP_MIN = 3
+# Шаги одной группы совпадают с этой точностью.
+_STEP_SPREAD = 1.1
+# Параллели ближе этого — один штрих, прочерченный дважды или кусками.
+_SAME_ROW_PT = 0.3
 
 
 # ---------- режим hatch ----------
-def _lines_in_window(ctx: Ctx) -> list[Seg]:
-    win = ctx.win
+@dataclass
+class _Hits:
+    """Штрихи одной грани: длина и смещение каждого поперёк штриховки."""
+
+    lengths: list[float] = field(default_factory=list)
+    offsets: list[float] = field(default_factory=list)
+
+    @property
+    def total(self) -> float:
+        return sum(self.lengths)
+
+    def gaps(self) -> list[float]:
+        """Просветы между соседними параллелями. По одному просвету шаг ещё не доказан."""
+        rows: list[float] = []
+        for at in sorted(self.offsets):
+            if not rows or at - rows[-1] > _SAME_ROW_PT:
+                rows.append(at)
+        return [b - a for a, b in pairwise(rows)]
+
+
+def _weld_ends(segs: list[Seg]) -> list[Seg]:
+    """Свести свободные концы, разошедшиеся при округлении. Просвет шире допуска остаётся."""
+    ends = collections.Counter(end for s in segs for end in {s[:2], s[2:4]})
+    free = [end for end, n in ends.items() if n == 1]
+    if not free:
+        return segs
+    points = [Point(end) for end in free]
+    near = STRtree(points).query(points, predicate="dwithin", distance=_WELD_PT)
+    mates: dict[int, list[int]] = collections.defaultdict(list)
+    for i, j in near.T.tolist():
+        if i != j:
+            mates[i].append(j)
+    # Только взаимная пара: в узле из трёх концов выбор был бы произвольным.
+    moved = {
+        free[i]: free[own[0]] for i, own in mates.items()
+        if len(own) == 1 and mates[own[0]] == [i] and own[0] < i
+    }
+    return [
+        (*moved.get(s[:2], s[:2]), *moved.get(s[2:4], s[2:4]), *s[4:]) for s in segs
+    ] if moved else segs
+
+
+def _lines_in_window(ctx: Ctx, area: Window | None = None, *, kind: str = "s") -> list[Seg]:
+    """Стороны путей в окне: `s` — линии, `fs` — контуры фигур с заливкой и обводкой."""
+    win = area or ctx.win
     out: list[Seg] = []
     for d in ctx.drawings:
-        if d["type"] != "s":
+        if d["type"] != kind or (kind == "fs" and not d["width"]):
             continue
         for a, b in (edge for it in d["items"] for edge in line_edges(it)):
             mx, my = (a.x + b.x) / 2, (a.y + b.y) / 2
@@ -58,23 +131,73 @@ def _lines_in_window(ctx: Ctx) -> list[Seg]:
     return out
 
 
-def _hatch_signature(
-    segs: list[Seg], ctx: Ctx
-) -> list[tuple[tuple[float, int, tuple[float, ...]], int]]:
-    """Доминирующая сигнатура коротких косых тонких линий: (перо, угол, цвет). Перо ниже порога
-    исключает метки осей."""
+def _hatch_votes(segs: list[Seg], ctx: Ctx) -> collections.Counter[Signature]:
+    """Коротких косых тонких линий по (перо, угол, цвет). Перо ниже порога исключает метки осей.
+
+    Половины засечек не считаются: их бывает больше, чем штрихов бетона. Настоящая штриховка
+    в той же корзине свой счёт сохраняет."""
     p = ctx.p
-    c: collections.Counter[tuple[float, int, tuple[float, ...]]] = collections.Counter()
-    for x0, y0, x1, y1, w, col in segs:
-        length = math.hypot(x1 - x0, y1 - y0)
+    max_len, max_pen = p.num("hatch_len_max_pt"), p.num("hatch_pen_max")
+    ticks = tick_halves(
+        segs,
+        _lines_in_window(ctx, kind="fs"),
+        max_len=max_len,
+        max_pen=max_pen,
+        snap=p.num("hatch_end_snap_pt"),
+    )
+    c: collections.Counter[Signature] = collections.Counter()
+    for i, (x0, y0, x1, y1, w, col) in enumerate(segs):
         ang = round(math.degrees(math.atan2(y1 - y0, x1 - x0)) % 180)
         if (
-            length < p.num("hatch_len_max_pt")
+            math.hypot(x1 - x0, y1 - y0) < max_len
             and ang not in (0, 90, 180)
-            and w < p.num("hatch_pen_max")
+            and w < max_pen
+            and i not in ticks
         ):
             c[(w, ang, col)] += 1
-    return c.most_common(5)
+    return c
+
+
+def _hatch_signature(segs: list[Seg], ctx: Ctx) -> list[tuple[Signature, int]]:
+    """Пять самых частых сигнатур штриховки."""
+    return _hatch_votes(segs, ctx).most_common(5)
+
+
+def _pick_signature(
+    votes: collections.Counter[Signature], style: Signature | None, ctx: Ctx
+) -> Signature | None:
+    """Штриховка листа: точный стиль семейства, затем подсказка тома, затем самая частая."""
+    p, log = ctx.p, ctx.log
+    enough = p.count("hatch_face_min_strokes")
+    if style is not None and votes[style] >= enough:
+        log["hatch_signature_matched_hint"] = True
+        return style
+    ranked = votes.most_common()
+    target_angle = p.hint("hatch_target_angle_deg")
+    target_pen = p.hint("hatch_target_pen_pt")
+    if target_angle is not None or target_pen is not None:
+        ang_tol = max(p.num("hatch_angle_tol_deg"), 3.0)
+        for cand, n in ranked:
+            ang_ok = target_angle is None or abs(cand[1] - target_angle) <= ang_tol
+            pen_ok = target_pen is None or abs(cand[0] - target_pen) <= 0.05
+            if n >= enough and ang_ok and pen_ok:
+                log["hatch_signature_matched_hint"] = True
+                return cand
+    return ranked[0][0] if ranked else None
+
+
+def _mixed_step(steps: Sequence[float]) -> float | None:
+    """Предел шага бетона, когда на листе две группы шагов, иначе None.
+
+    Медиана листа здесь не опора: при многих зонах плиты она сама уходит к редкому шагу.
+    """
+    enough = max(_STEP_GROUP_MIN, _STEP_GROUP_SHARE * len(steps))
+    for low in sorted(steps):
+        dense = [s for s in steps if low <= s <= _STEP_SPREAD * low]
+        if len(dense) >= enough:
+            limit = _MIXED_STEP * statistics.median(dense)
+            return limit if sum(s > limit for s in steps) >= enough else None
+    return None
 
 
 def _hatch_ends_pens(hat: list[Seg], other: list[Seg], p: Any) -> collections.Counter[float]:
@@ -95,40 +218,48 @@ def _hatch_ends_pens(hat: list[Seg], other: list[Seg], p: Any) -> collections.Co
     return ends
 
 
-def run_hatch(ctx: Ctx) -> list[Comp]:
+def run_hatch(
+    ctx: Ctx,
+    area: Window | None = None,
+    foreign: list[Polygon] | None = None,
+    *,
+    style: Signature | None = None,
+) -> list[Comp]:
+    """Монолит по штриховке. `style` — точный стиль однотипных листов, если он известен.
+
+    area — область шире окна ctx.win, где контуры собираются тем же стилем: стена за окном не
+    режется, а засечки и узлы за окном на выбор штриховки, перьев и плотности не влияют.
+    foreign — сюда складываются грани с тем же штрихом, но более редким шагом: это не бетон
+    вертикалей, а зона плиты. Без списка шаг проверяется, только если на листе две группы шагов;
+    тогда редкая группа уходит в ctx.doubtful.
+    """
     p, log = ctx.p, ctx.log
     segs = _lines_in_window(ctx)
-    sig = _hatch_signature(segs, ctx)
+    votes = _hatch_votes(segs, ctx)
     log["hatch_signature_top"] = [
-        {"pen": s[0][0], "angle": s[0][1], "color": list(s[0][2]), "n": s[1]} for s in sig
+        {"pen": s[0][0], "angle": s[0][1], "color": list(s[0][2]), "n": s[1]}
+        for s in votes.most_common(5)
     ]
-    if not sig:
+    chosen = _pick_signature(votes, style, ctx)
+    if chosen is None:
         log["warning"] = "hatch_signature_not_found"
         return []
-    target_angle = p.hint("hatch_target_angle_deg")
-    target_pen = p.hint("hatch_target_pen_pt")
-    chosen = sig[0][0]
-    if target_angle is not None or target_pen is not None:
-        ang_tol_pick = max(p.num("hatch_angle_tol_deg"), 3.0)
-        for cand, _ in sig:
-            cw, cang, _ccol = cand
-            ang_ok = target_angle is None or abs(cang - target_angle) <= ang_tol_pick
-            pen_ok = target_pen is None or abs(cw - target_pen) <= 0.05
-            if ang_ok and pen_ok:
-                chosen = cand
-                log["hatch_signature_matched_hint"] = True
-                break
     hw, hang, hcol = chosen
     log["hatch_selected"] = {"pen": hw, "angle": hang, "color": list(hcol)}
-    hat: list[Seg] = []
-    other: list[Seg] = []
     ang_tol = p.num("hatch_angle_tol_deg")
-    for s in segs:
-        ang = math.degrees(math.atan2(s[3] - s[1], s[2] - s[0])) % 180
-        if s[4] == hw and abs(ang - hang) < ang_tol and s[5] == hcol:
-            hat.append(s)
-        else:
-            other.append(s)
+
+    def split(source: list[Seg]) -> tuple[list[Seg], list[Seg]]:
+        strokes: list[Seg] = []
+        rest: list[Seg] = []
+        for s in source:
+            ang = math.degrees(math.atan2(s[3] - s[1], s[2] - s[0])) % 180
+            own = s[4] == hw and abs(ang - hang) < ang_tol and s[5] == hcol
+            (strokes if own else rest).append(s)
+        return strokes, rest
+
+    hat, other = split(segs)
+    # Фигура с заливкой и обводкой задаёт контур, но за штриховку не голосует.
+    other.extend(_lines_in_window(ctx, kind="fs"))
     if not hat or not other:
         log["warning"] = "hatch_or_outline_missing"
         return []
@@ -143,10 +274,16 @@ def run_hatch(ctx: Ctx) -> list[Comp]:
     main_pen = ends.most_common(1)[0][0]
     log["outline_main_pen"] = main_pen
     prec = p.num("hatch_snap_precision_pt")
+    if area:
+        segs = _lines_in_window(ctx, area)
+        hat, other = split(segs)
+        other.extend(_lines_in_window(ctx, area, kind="fs"))
+        other = _weld_ends([s for s in other if s[4] in pens])
+    inside = box(*ctx.win)
 
-    def level(
-        pen_set: set[float],
-    ) -> tuple[list[Polygon], dict[int, list[float]]]:
+    across = math.radians(hang)
+
+    def level(pen_set: set[float]) -> tuple[list[Polygon], dict[int, _Hits]]:
         net = unary_union(
             shapely.set_precision(
                 MultiLineString(
@@ -157,21 +294,23 @@ def run_hatch(ctx: Ctx) -> list[Comp]:
         )
         faces = list(polygonize(net))
         tr = STRtree(faces)
-        cnt: dict[int, list[float]] = collections.defaultdict(lambda: [0, 0.0])
+        hits: dict[int, _Hits] = collections.defaultdict(_Hits)
         for x0, y0, x1, y1, *_ in hat:
             m = Point((x0 + x1) / 2, (y0 + y1) / 2)
             for i in tr.query(m, predicate="within"):
-                cnt[int(i)][0] += 1
-                cnt[int(i)][1] += math.hypot(x1 - x0, y1 - y0)
-        return faces, cnt
+                hits[int(i)].lengths.append(math.hypot(x1 - x0, y1 - y0))
+                hits[int(i)].offsets.append(m.y * math.cos(across) - m.x * math.sin(across))
+        return faces, hits
 
-    # уровень 1: только основное перо контура; уровень 2: основное и прочие перья контура
+    # уровень 1: только основное перо контура; уровень 2: основное и прочие перья контура.
+    # Перо толще основного тоже обводит сечения: без него круглую колонну делит на доли ось.
     f1, c1 = level({main_pen})
     f2, c2 = level(set(pens))
     covs = [
-        length / f2[i].area
-        for i, (n, length) in c2.items()
-        if n >= p.count("hatch_face_min_strokes")
+        hit.total / f2[i].area
+        for i, hit in c2.items()
+        if len(hit.lengths) >= p.count("hatch_face_min_strokes")
+        and (area is None or f2[i].intersects(inside))
     ]
     if not covs:
         log["warning"] = "no_faces_with_hatch"
@@ -180,14 +319,66 @@ def run_hatch(ctx: Ctx) -> list[Comp]:
     log["hatch_cover_median"] = round(c0, 4)
     cover_min = p.num("hatch_cover_min_rel") * c0
     log["hatch_cover_min"] = round(cover_min, 4)
-    acc1 = [f1[i] for i, (_n, length) in c1.items() if length / f1[i].area >= cover_min]
-    acc2 = [f2[i] for i, (_n, length) in c2.items() if length / f2[i].area >= cover_min]
+    steps = [statistics.median(gaps) for hit in c2.values() if len(gaps := hit.gaps()) > 1]
+    step_max = math.inf
+    if steps and foreign is not None:
+        step_max = _FOREIGN_STEP * statistics.median(steps)
+    mixed = _mixed_step(steps)
+    if mixed is not None:
+        log["mixed_hatch_step"] = True
+        step_max = min(step_max, mixed)
+    check_step = foreign is not None or mixed is not None
+    sparse: list[Polygon] = foreign if foreign is not None else []
+    unsure: list[Polygon] = []
+
+    def concrete(faces: list[Polygon], hits: dict[int, _Hits]) -> list[Polygon]:
+        found = []
+        for i, hit in hits.items():
+            if hit.total / faces[i].area < cover_min:
+                continue
+            gaps = hit.gaps() if check_step else []
+            # В коротком сечении бетона один штрих бывает пропущен: просветы в один и в два шага.
+            ordinary = sum(gap <= step_max for gap in gaps)
+            if not gaps or 4 * ordinary >= len(gaps):
+                found.append(faces[i])
+            elif len(gaps) > 1:
+                sparse.append(faces[i])
+            else:
+                unsure.append(faces[i])
+        return found
+
+    acc1, acc2 = concrete(f1, c1), concrete(f2, c2)
     log["faces_level1"] = {"total": len(f1), "with_hatch": len(c1), "accepted": len(acc1)}
     log["faces_level2"] = {"total": len(f2), "with_hatch": len(c2), "accepted": len(acc2)}
     acc = acc1 + acc2
+    for pen in pens:
+        if pen > main_pen:
+            acc += concrete(*level({pen}))
+    if unsure:
+        # Рамка отметки внутри зоны: по двум штрихам шаг не доказан, но кругом только зона.
+        zone, solid = unary_union(sparse), unary_union(acc)
+        for face in unsure:
+            beside_zone = face.intersection(zone).length > 0 and not face.intersects(solid)
+            (sparse if beside_zone else acc).append(face)
+    if foreign is None and sparse:
+        rest = unary_union(sparse).difference(unary_union(acc))
+        ctx.doubtful.extend(("sparse_hatch", part) for part in polygons_of(rest))
     if not acc:
         return []
-    recovered = _recover_unhatched_walls(f1, acc, ctx)
+    recovered: list[Polygon] = []
+    marks = [s for s in segs if s[4] < main_pen]
+    solid = unary_union(acc)
+    plain = [f for f in f1 if not any(f is g for g in sparse)]
+    strokes_in = {id(f1[i]): len(hit.lengths) for i, hit in c1.items()}
+    for face in _recover_unhatched_walls(plain, acc, ctx, area):
+        reason = opening_reason(face, solid, marks)
+        if reason is None and strokes_in.get(id(face), 0) < p.count("hatch_face_min_strokes"):
+            # Двойной контур без штриховки на заштрихованном листе — балка или стена.
+            reason = "unhatched_strip"
+        if reason:
+            ctx.doubtful.append((reason, face))
+        else:
+            recovered.append(face)
     log["unhatched_walls_recovered"] = len(recovered)
     all_acc = acc + recovered
     comps = [Comp(c) for c in components(unary_union(all_acc), p.num("component_merge_tol_pt"))]
@@ -205,6 +396,7 @@ def _recover_unhatched_walls(
     faces_main_pen: list[Polygon],
     accepted: list[Polygon],
     ctx: Ctx,
+    area: Window | None = None,
 ) -> list[Polygon]:
     """Добор монолитных стен, нарисованных двойным контуром основного пера без косой штриховки.
 
@@ -213,17 +405,20 @@ def _recover_unhatched_walls(
     - внутри грани нет текстовых слов;
     - толщина полосы попадает в диапазон стен (140..450 мм при известном масштабе, иначе близка
       к медиане толщин принятых граней в pt), длина >= 600 мм и отношение сторон >= 2.5;
-    - грань либо примыкает к уже принятому монолиту, либо имеет толщину стен этого листа (±35 мм).
+    - грань либо примыкает к уже принятому монолиту, либо имеет толщину стен этого листа (±35 мм);
+      за окном плана толщины мало: рядом бывают таблицы и рамки.
     """
     if not faces_main_pen or not accepted:
         return []
     p, k = ctx.p, ctx.k
+    win = area or ctx.win
+    inside = box(*ctx.win)
     acc_union = unary_union(accepted)
     word_pts = [
         Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2)
         for w in page_cache.words(ctx.page)
-        if ctx.win[0] <= (w[0] + w[2]) / 2 <= ctx.win[2]
-        and ctx.win[1] <= (w[1] + w[3]) / 2 <= ctx.win[3]
+        if win[0] <= (w[0] + w[2]) / 2 <= win[2]
+        and win[1] <= (w[1] + w[3]) / 2 <= win[3]
     ]
     wtree = STRtree(word_pts) if word_pts else None
 
@@ -274,7 +469,9 @@ def _recover_unhatched_walls(
                 continue
             touches_acc = f.buffer(1.5).intersects(acc_union)
             matches_ref = (
-                med_thick_pt is not None and abs(thick_mm - med_thick_pt * k) <= 35.0
+                med_thick_pt is not None
+                and abs(thick_mm - med_thick_pt * k) <= 35.0
+                and (area is None or inside.contains(f))
             )
             if not (touches_acc or matches_ref):
                 continue
@@ -421,6 +618,24 @@ def post_legend(elements: list[El], ctx: Ctx) -> None:
     ctx.log["class_overridden_by_legend_piece"] = n_over
 
 
+def _drop_overview(els: list[El], ctx: Ctx) -> list[El]:
+    """Заштрихованный корпус на компоновочной схеме — не вертикаль этого плана, а на проверку."""
+    bounds = overview_box(ctx.page, ctx.drawings) if els else None
+    if bounds is None:
+        return els
+    area = box(*bounds)
+    result: list[El] = []
+    moved = 0
+    for el in els:
+        if el.cls != "review" and el.geom.intersection(area).area > 0.5 * el.geom.area:
+            moved += 1
+            el = El(f"k{moved}", "review", el.geom, {"reason": "key_plan"})
+        result.append(el)
+    if moved:
+        ctx.log["overview_dropped"] = moved
+    return result
+
+
 def extract_vertical(ctx: Ctx, mode: str) -> list[El]:
     """Элементы листа вертикалей в выбранном режиме."""
     if mode == "legend":
@@ -435,4 +650,8 @@ def extract_vertical(ctx: Ctx, mode: str) -> list[El]:
         els = build_elements(comps, ctx, "m")
     if ctx.k is not None:
         refine_vertical(els, ctx)
-    return els
+    els.extend(
+        El(f"r{i}", "review", face, {"reason": reason})
+        for i, (reason, face) in enumerate(ctx.doubtful, 1)
+    )
+    return _drop_overview(els, ctx)

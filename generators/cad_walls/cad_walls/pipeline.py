@@ -16,6 +16,8 @@ from shapely.geometry.base import BaseGeometry
 from shapely.geometry.polygon import orient
 
 from cad_walls import levels as levels_mod
+from cad_walls import roof as roof_mod
+from cad_walls import roof_lines
 from cad_walls.axes import read_axes
 from cad_walls.cat import min_rect_sides
 from cad_walls.constructions import (
@@ -550,9 +552,11 @@ def build(args: Args) -> Built:
     )
     axes = read_axes(args.pdf, args.page, params, args.view_zone)
     level_issues: list[Issue] = []
+    plan = _read_plan(args, params, heights, axes)
     levels = _levels(
-        args, params, heights, axes, slab, cons, _lintel_polygons(openings), level_issues
+        args, params, heights, plan, slab, cons, _lintel_polygons(openings), level_issues
     )
+    roof = _roof(args, params, plan, level_issues)
     issues: list[Issue] = [
         *fill.issues,
         *mesh_issues,
@@ -633,6 +637,7 @@ def build(args: Args) -> Built:
         "slab": _slab(slab),
         "slab_holes": _slab_holes(slab),
         "levels": levels,
+        "roof": roof,
         "totals": _totals(cons),
         "checks": {
             "area_union_mm2": _r(area_union),
@@ -689,11 +694,75 @@ def _plan_zone(
     )
 
 
+@dataclass(frozen=True)
+class _Plan:
+    """Прочитанное со страницы PDF для блоков `levels` и `roof`."""
+
+    marks: list[levels_mod.PlanMark]
+    zero: int | None
+    facets: list[BaseGeometry]
+    slopes: list[roof_mod.SlopeLabel]
+    roof_sheet: bool
+    # обводки и прямоугольник вида для участков кровли по линиям; читаются, когда есть что искать
+    strokes: roof_lines.Strokes | None
+    bounds: roof_lines.Bounds | None
+
+
+def _read_plan(
+    args: Args, params: Params, heights: dict[str, object], axes: dict[str, object]
+) -> _Plan | None:
+    """Знаки отметок, скаты и подписи уклона вида; без PDF — None."""
+    if args.pdf is None or args.page is None:
+        return None
+    try:
+        doc = pymupdf.open(str(args.pdf))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise WallsError("pdf_unreadable", f"PDF не открывается: {exc}") from exc
+    try:
+        if not 0 <= args.page < doc.page_count:
+            raise WallsError("bad_page", f"в PDF нет страницы с индексом {args.page}")
+        page = doc[args.page]
+        zone = _plan_zone(args.view_zone, axes)
+        marks, zero = levels_mod.read_marks(page, params, zone)
+        roof_sheet = _title_kind(heights) in ROOF_KINDS
+        facets = levels_mod.read_facets(page, zone, params) if roof_sheet else []
+        slopes = roof_mod.read_slopes(page, zone, params) if roof_sheet else []
+        strokes, bounds = None, None
+        if slopes and args.frame is not None:
+            strokes = roof_lines.read_strokes(page, zone, params)
+            bounds = roof_lines.view_bounds(page, zone)
+    finally:
+        doc.close()
+    return _Plan(marks, zero, facets, slopes, roof_sheet, strokes, bounds)
+
+
+def _roof(args: Args, params: Params, plan: _Plan | None, issues: list[Issue]) -> dict[str, object]:
+    """Блок `roof`; сбой геометрии GEOS — предупреждение `roof_failed`, лист не падает."""
+    if plan is None:
+        return roof_mod.empty(
+            roof_mod.STATUS_NOT_ROOF, "PDF плана не передан: лист кровли не определён"
+        )
+    if not plan.roof_sheet:
+        return roof_mod.empty(
+            roof_mod.STATUS_NOT_ROOF, "по заголовку лист не является планом кровли"
+        )
+    frame = None if args.frame is None else levels_mod.Frame(*args.frame)
+    try:
+        return roof_mod.build_roof(
+            plan.facets, plan.slopes, plan.marks, frame, params, plan.strokes, plan.bounds
+        )
+    except GEOSException as exc:
+        issues.append(Issue("roof_failed", f"участки кровли не построены (сбой геометрии: {exc})"))
+        out = roof_mod.empty(roof_mod.STATUS_MISSING, "сбой геометрии: участки кровли не построены")
+        out["slopes_total"] = out["slopes_unplaced"] = len(plan.slopes)
+        return out
+
+
 def _levels(
     args: Args,
     params: Params,
     heights: dict[str, object],
-    axes: dict[str, object],
+    plan: _Plan | None,
     slab: SlabData,
     cons: list[Construction],
     lintels: list[Polygon],
@@ -705,23 +774,8 @@ def _levels(
     Сбой геометрии GEOS при раскладке (и на сетке запасного пути) — предупреждение
     `levels_failed` в `issues` и уровень по заголовку: лист не падает из-за блока уровней.
     """
-    if args.pdf is None or args.page is None:
+    if plan is None:
         return levels_mod.missing("PDF плана не передан: уровни не определены")
-    try:
-        doc = pymupdf.open(str(args.pdf))
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise WallsError("pdf_unreadable", f"PDF не открывается: {exc}") from exc
-    try:
-        if not 0 <= args.page < doc.page_count:
-            raise WallsError("bad_page", f"в PDF нет страницы с индексом {args.page}")
-        page = doc[args.page]
-        zone = _plan_zone(args.view_zone, axes)
-        marks, zero = levels_mod.read_marks(page, params, zone)
-        facets = (
-            levels_mod.read_facets(page, zone, params) if _title_kind(heights) in ROOF_KINDS else []
-        )
-    finally:
-        doc.close()
     title = heights.get("floor_elevation_mm")
     finish = heights.get("floor_finish_mm")
     frame = None if args.frame is None else levels_mod.Frame(*args.frame)
@@ -731,9 +785,9 @@ def _levels(
             slab,
             cons,
             lintels,
-            marks,
-            facets,
-            zero,
+            plan.marks,
+            plan.facets,
+            plan.zero,
             frame,
             title_mm,
             finish if isinstance(finish, int) else 0,
@@ -760,7 +814,7 @@ def _levels(
         heights["elevation_status"] = "observed"
         heights["evidence"] = (
             f"отметка заголовка не найдена; уровень наибольшего участка плиты по знакам отметок "
-            f"плана ({len(marks)} знаков)"
+            f"плана ({len(plan.marks)} знаков)"
         )
     return out
 

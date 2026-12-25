@@ -1,13 +1,24 @@
-"""Проверка пересечения плиты с пустым углом рамки схемы захваток."""
+"""Схемы у края листа: угол рамки схемы захваток и компоновочная схема с мелкими осями."""
 
+import math
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Final
 
 import pymupdf
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import polygonize, unary_union
 
 from cad_monolith import page_cache
-from cad_monolith.axes import Window
+from cad_monolith.axes import MIN_ADAPTIVE_AXES, Window
+from cad_monolith.axis_markers import circles
+
+# Кружок оси плана крупнее кружка компоновочной схемы не меньше чем во столько раз.
+_OVERVIEW_RING_RATIO: Final = 1.5
+# Сетка плана шире схемы не меньше чем во столько раз по площади рамки марок.
+_OVERVIEW_AREA_RATIO: Final = 4.0
+_OVERVIEW_LABEL: Final = re.compile(r"([0-9]{1,2}|[А-ЯA-Z])['\"’″′]*")
 
 
 @dataclass(frozen=True)
@@ -91,3 +102,52 @@ def key_corner(page: pymupdf.Page, slab: Polygon, exclusion: Window) -> KeyCorne
     if set(labels) != {str(i + 1) for i in range(len(cells))}:
         return None
     return KeyCorner(exclusion, len(cells), (edge.coords[0], edge.coords[1]), cut.area)
+
+
+def overview_box(
+    page: pymupdf.Page, drawings: Iterable[Mapping[str, object]]
+) -> Window | None:
+    """Рамка марок компоновочной схемы: полная сетка из кружков мельче осей самого плана.
+
+    Без полной сетки крупных марок рядом, при марке плана внутри рамки и при двух похожих
+    схемах — отказ: лишний контур остаётся человеку, а план не теряется.
+    """
+    rings = circles(drawings)
+    marks: list[tuple[float, str, float, float]] = []
+    for x0, y0, x1, y1, text, *_ in page_cache.words(page):
+        label = _OVERVIEW_LABEL.fullmatch(text)
+        if label is None:
+            continue
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        near = {r for r in rings if math.hypot(r.x - x, r.y - y) <= 0.45 * r.radius}
+        if len(near) == 1:
+            ring = near.pop()
+            marks.append((ring.radius, label[1], ring.x, ring.y))
+
+    def bounds(group: list[tuple[float, str, float, float]]) -> Window:
+        xs, ys = [m[2] for m in group], [m[3] for m in group]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    found: list[Window] = []
+    rest = sorted(marks)
+    while rest:
+        # Кружки одного вида равны: группа — по радиусу первого, без цепочки приращений.
+        group = [m for m in rest if m[0] <= rest[0][0] * 1.03]
+        rest = rest[len(group):]
+        names = {m[1] for m in group}
+        digits = sum(n.isdigit() for n in names)
+        if digits < MIN_ADAPTIVE_AXES or len(names) - digits < MIN_ADAPTIVE_AXES:
+            continue
+        large = [m for m in marks if m[0] >= _OVERVIEW_RING_RATIO * group[-1][0]]
+        # Несколько крупных кружков — ещё не план: свою сетку он обязан дать сам.
+        titles = {m[1] for m in large}
+        numbers = sum(n.isdigit() for n in titles)
+        if numbers < MIN_ADAPTIVE_AXES or len(titles) - numbers < MIN_ADAPTIVE_AXES:
+            continue
+        own, plan = box(*bounds(group)), box(*bounds(large))
+        if own.area * _OVERVIEW_AREA_RATIO > plan.area or any(
+            own.contains(Point(m[2], m[3])) for m in large
+        ):
+            continue
+        found.append(bounds(group))
+    return found[0] if len(found) == 1 else None

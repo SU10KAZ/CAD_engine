@@ -11,16 +11,20 @@ from typing import Literal
 import numpy as np
 import pymupdf
 from shapely import intersects_xy
+from shapely.errors import ShapelyError
 from shapely.geometry import Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
 from cad_monolith import page_cache
 from cad_monolith.axes import Window
+from cad_monolith.capitals import Capital
+from cad_monolith.capitals import find as find_capitals
 from cad_monolith.context import Ctx
 from cad_monolith.geom import polygons_of
 from cad_monolith.geometry_source import Paint, probe
 from cad_monolith.key_plan import KeyCorner, key_corner
+from cad_monolith.legend_fill import LegendFill, vertical_fill
 from cad_monolith.legend_hatch import HatchMatch, match_hatch
 from cad_monolith.off_grid import AxisLines, OffGrid
 from cad_monolith.params import Params
@@ -127,6 +131,14 @@ class Layers:
     off_grid: list[Polygon] = field(default_factory=list)
     # Перечень спорных мест неполный. Не заметка: маска вида остаётся годной.
     review_truncated: bool = False
+    # Капители плиты и спорные кандидаты: отдельный перечень, в slab и review не входят.
+    capitals: list[Capital] = field(default_factory=list)
+    # Отказ поиска капителей. Маски вида от него не зависят.
+    capital_note: str | None = None
+    # Вертикали взяты из сплошной заливки по образцу условных обозначений.
+    legend_fill: LegendFill | None = None
+    # На виде две группы шагов штриховки: редкая отдана на проверку.
+    mixed_hatch: bool = False
 
 
 def _visible(
@@ -570,6 +582,8 @@ def extract(
         return result
     slabs: list[Polygon] = []
     uprights: list[Polygon] = []
+    doubtful: list[tuple[str, Polygon]] = []
+    solid: LegendFill | None = None
     want_slab = kind != "vertical"
     want_vertical = kind in {"vertical","combined"}
     if q.source != "vector":
@@ -585,18 +599,22 @@ def extract(
         if want_vertical:
             uprights = _vertical_tiles(doc,page,win,k,result.notes)
     if q.source in {"vector", "mixed"}:
-        if want_slab and q.source == "vector":
-            for paint in q.paints:
-                if profile.gray_min <= paint.gray <= profile.gray_max:
-                    slabs.extend(_parts(paint.shape))
         if want_vertical:
             ctx = Ctx(page,params,page_cache.drawings(page),win,k,None)
             candidates = run_hatch(ctx)
             if ctx.log.get("hatch_cover_median",0) < profile.hatch_density:
-                if not uprights:
+                # Штриховки нет: сплошная заливка годится только с образцом в легенде.
+                solid = vertical_fill(page, q.paints, allowed) if q.source == "vector" else None
+                if solid and solid.shapes:
+                    result.legend_fill = solid
+                    allowed = allowed.difference(solid.legend)
+                    uprights.extend(solid.shapes)
+                elif not uprights:
                     result.notes.append("weak_hatch")
             else:
                 vector = [part for c in candidates for part in _parts(c.poly)]
+                doubtful = ctx.doubtful
+                result.mixed_hatch = bool(ctx.log.get("mixed_hatch_step"))
                 if vector and q.source == "mixed":
                     if not uprights and "fallback_hatch" in result.notes:
                         result.notes.remove("fallback_hatch")
@@ -606,6 +624,17 @@ def extract(
                             result.review.append(Fragment("vertical", "mixed_overlay", part))
                     uprights = [p for p in uprights if not p.intersects(occupied)]
                 uprights.extend(vector)
+        if want_slab and q.source == "vector":
+            # Тон образца вертикалей плитой уже не бывает: одна заливка — одна конструкция.
+            upright = solid.tone if solid and solid.shapes else None
+            for paint in q.paints:
+                if profile.gray_min <= paint.gray <= profile.gray_max and paint.gray != upright:
+                    slabs.extend(_parts(paint.shape))
+    result.review.extend(
+        Fragment("vertical", reason, part)
+        for reason, face in doubtful
+        for part in _parts(face.intersection(allowed))
+    )
     raster = None if q.source == "vector" else (
         lambda: _assemble_clean_raster(doc, page, win, rate)
     )
@@ -629,6 +658,19 @@ def extract(
                 result.review.append(Fragment("slab", "missing_opening", frame))
             for key, shape in subjects:
                 result.evidence[key] = primitives.evidence(shape, min(1.25, 25 / k))
+    if want_slab and result.slab and kind != "foundation":
+        # На фундаментной плите рамка с «h=» — приямок или ступень, а не капитель.
+        skipped: list[str] = []
+        try:
+            result.capitals = find_capitals(
+                page, win, allowed, k, result.slab,
+                result.vertical if want_vertical else None, raster, skipped,
+            )
+        except (ArithmeticError, LookupError, ValueError, ShapelyError) as exc:
+            result.capital_note = str(exc)[:200]
+        else:
+            if skipped:
+                result.capital_note = "capital_geometry: " + ", ".join(skipped)[:180]
     if want_slab and not result.slab:
         result.notes.append("missing_slab")
     if want_vertical and not result.vertical:

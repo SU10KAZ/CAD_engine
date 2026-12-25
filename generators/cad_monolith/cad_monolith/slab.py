@@ -16,6 +16,7 @@ import math
 import re
 from typing import Any
 
+import pymupdf
 import shapely
 from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
@@ -26,7 +27,7 @@ from cad_monolith import page_cache
 from cad_monolith.beams import find_beams
 from cad_monolith.context import Ctx
 from cad_monolith.elements import SLAB, SLAB_HOLE, El
-from cad_monolith.geom import line_edges, parts_of, path_polygon
+from cad_monolith.geom import is_outline, line_edges, parts_of, path_polygon
 from cad_monolith.holes import classify_holes
 from cad_monolith.params import Params
 from cad_monolith.thickenings import local_thickenings
@@ -244,17 +245,22 @@ def run_slab(ctx: Ctx) -> tuple[list[El], list[El], list[dict[str, Any]]]:
     p, win, k, log = ctx.p, ctx.win, ctx.k, ctx.log
     primary = tuple(p.nums("slab_pens_primary"))
     secondary = tuple(p.nums("slab_pens_secondary"))
+
+    def in_window(a: pymupdf.Point, b: pymupdf.Point) -> bool:
+        return win[0] <= (a.x + b.x) / 2 <= win[2] and win[1] <= (a.y + b.y) / 2 <= win[3]
+
+    # Перо выбирают линии плана: рамка листа и штамп за окном к контуру плиты не относятся.
     len_by_pen: dict[float, float] = collections.defaultdict(float)
     for d in ctx.drawings:
-        if d["type"] == "s":
+        if is_outline(d):
             for it in d["items"]:
-                for a, b in line_edges(it):
+                for a, b in filter(lambda edge: in_window(*edge), line_edges(it)):
                     len_by_pen[round(float(d["width"]), 2)] += math.hypot(a.x - b.x, a.y - b.y)
     pens = primary if len_by_pen[primary[-1]] > p.num("slab_pen_probe_len_pt") else secondary
     log["outline_pens"] = list(pens)
     by: dict[float, list[LineString]] = collections.defaultdict(list)
     for d in ctx.drawings:
-        if d["type"] != "s":
+        if not is_outline(d):
             continue
         w = round(d["width"], 2)
         if w not in pens:
@@ -262,7 +268,7 @@ def run_slab(ctx: Ctx) -> tuple[list[El], list[El], list[dict[str, Any]]]:
         for it in d["items"]:
             # скруглённый угол контура: хорда замыкает контур
             for a, b in [(it[1], it[4])] if it[0] == "c" else line_edges(it):
-                if win[0] <= (a.x + b.x) / 2 <= win[2] and win[1] <= (a.y + b.y) / 2 <= win[3]:
+                if in_window(a, b):
                     by[w].append(LineString([(a.x, a.y), (b.x, b.y)]))
     segs = [s for w in pens for s in by[w]]
     if not segs:

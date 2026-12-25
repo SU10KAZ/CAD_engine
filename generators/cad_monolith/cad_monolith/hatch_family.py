@@ -2,13 +2,10 @@
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from math import atan2, degrees, isfinite
+from math import isfinite
 
 from cad_monolith.context import Ctx
-from cad_monolith.vertical import Seg, _hatch_signature, _lines_in_window
-
-# Стыков на штрих: у засечек 0,36–0,47, у штриховки бетона до 0,08 (18 листов шести томов).
-_TICK_JOINTS = 0.25
+from cad_monolith.vertical import Signature, _hatch_signature, _lines_in_window
 
 
 @dataclass(frozen=True)
@@ -23,26 +20,18 @@ class HatchStyle:
         if not self.color or not all(0 <= c <= 1 for c in self.color):
             raise ValueError("invalid_color")
 
+    @property
+    def signature(self) -> Signature:
+        return self.pen, self.angle, self.color
+
     def hints(self) -> dict[str, float]:
         return {"hatch_target_pen_pt": self.pen, "hatch_target_angle_deg": float(self.angle)}
-
-
-def _is_tick(segs: list[Seg], pen: float, angle: int, color: tuple[float, ...]) -> bool:
-    """Засечка размера — две половины встык на размерной линии. Штрихи бетона не стыкуются."""
-    # Один и тот же штрих бывает прочерчен дважды, туда и обратно: повтор — не стык.
-    strokes = {
-        frozenset({(round(x0, 1), round(y0, 1)), (round(x1, 1), round(y1, 1))})
-        for x0, y0, x1, y1, width, col in segs
-        if width == pen and col == color and round(degrees(atan2(y1 - y0, x1 - x0)) % 180) == angle
-    }
-    ends = Counter(end for stroke in strokes for end in stroke)
-    return sum(n > 1 for n in ends.values()) >= _TICK_JOINTS * len(strokes)
 
 
 def leading_style(ctx: Ctx) -> HatchStyle | None:
     """Голос одного плана. Одинаковая частота не разрешается порядком путей PDF."""
     segs = _lines_in_window(ctx)
-    ranked = [vote for vote in _hatch_signature(segs, ctx) if not _is_tick(segs, *vote[0])]
+    ranked = _hatch_signature(segs, ctx)
     if not ranked or (len(ranked) > 1 and ranked[0][1] == ranked[1][1]):
         return None
     (pen, angle, color), count = ranked[0]

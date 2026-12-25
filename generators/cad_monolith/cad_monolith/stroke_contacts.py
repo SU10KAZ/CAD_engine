@@ -2,9 +2,23 @@
 from collections.abc import Sequence
 from math import isfinite
 
-from shapely import STRtree
-from shapely.geometry import LineString
-from shapely.ops import nearest_points
+import numpy as np
+from numpy.typing import NDArray
+from shapely import (
+    STRtree,
+    dwithin,
+    get_coordinates,
+    get_rings,
+    intersects,
+    points,
+    prepare,
+    union_all,
+)
+from shapely.geometry import LineString, Polygon
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import nearest_points, polygonize
+
+from cad_monolith.geom import parts_of, polygons_of
 
 
 def round_contacts(
@@ -53,3 +67,48 @@ def round_contacts(
             start, end = sorted((p.coords[0], q.coords[0]))
             links[start, end] = LineString([start, end])
     return [links[key] for key in sorted(links)]
+
+
+def peel_outline(lines: Sequence[LineString], ink: BaseGeometry, step: float) -> BaseGeometry:
+    """Внешний контур граней толстых и средних линий без пристроек среднего пера.
+
+    ink — полоса толстых линий. Снаружи снимается грань, у которой наружу смотрят в основном
+    средние линии, а под ней лежит толстый край (размерная цепочка, рамка листа, плита ниже).
+    """
+    faces = list(polygonize(union_all(list(lines), grid_size=step)))
+    # Рёбра граней после узлования однородны: толщину и положение решает середина ребра.
+    ends, owner = get_coordinates(get_rings(faces), return_index=True)
+    if not len(ends):
+        return Polygon()
+    ring_face = get_rings(faces, return_index=True)[1]
+    same = owner[1:] == owner[:-1]
+    face = ring_face[owner[1:][same]]
+    a, b = ends[:-1][same], ends[1:][same]
+    size = np.hypot(*(b - a).T)
+    mid = points((a + b) / 2)
+    prepare(ink)
+    thick = intersects(ink, mid)
+    kept = np.ones(len(faces), dtype=bool)
+
+    def total(edges: NDArray[np.bool_]) -> NDArray[np.float64]:
+        return np.bincount(face[edges], size[edges], len(faces))
+
+    while kept.any():
+        cover = union_all(
+            [Polygon(g.exterior) for g in polygons_of(union_all(np.asarray(faces)[kept]))]
+        )
+        rim = cover.boundary
+        prepare(rim)
+        outside = dwithin(rim, mid, 0.05)
+        out, inner = total(outside), total(~outside)
+        drop = (kept & (out >= 0.2) & (total(outside & thick) < 0.5 * out)
+                & (total(~outside & thick) >= 0.5 * inner))
+        if not drop.any():
+            return cover
+        kept &= ~drop
+    return Polygon()
+
+
+def longest_gap(outline: Polygon, ink: BaseGeometry) -> float:
+    """Самый длинный участок контура без толстой линии."""
+    return max((g.length for g in parts_of(outline.exterior.difference(ink))), default=0.0)

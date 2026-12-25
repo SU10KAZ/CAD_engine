@@ -7,11 +7,12 @@ from itertools import pairwise
 
 import pymupdf
 from shapely import STRtree
-from shapely.geometry import LineString, Point, Polygon, box
+from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from cad_monolith import page_cache
 from cad_monolith.axes import Window
+from cad_monolith.geom import line_edges
 
 _VOID = re.compile(r"^(?:отв(?:\.|ерстие)?|шахта|про[её]м|лестница|opening|shaft)$", re.I)
 
@@ -55,16 +56,12 @@ class PrimitiveReview:
             if bounds.y1 < region.y0 or bounds.y0 > region.y1:
                 continue
             for i, item in enumerate(path["items"]):
-                if item[0] == "l":
-                    points = [tuple(item[1]), tuple(item[2])]
-                elif item[0] == "re":
-                    frame = box(*item[1])
-                    points = list(frame.exterior.coords)
-                    if self.labels and frame.area and allowed.contains_properly(frame):
+                sides = line_edges(item)
+                if len(sides) == 4 and self.labels:
+                    frame = Polygon([a for a, _ in sides])
+                    if frame.is_valid and frame.area and allowed.contains_properly(frame):
                         self.frames.append(frame)
-                else:
-                    continue
-                for j, (a, b) in enumerate(pairwise(points)):
+                for j, (a, b) in enumerate(sides):
                     edge = LineString([a, b])
                     if edge.length > 0 and allowed.intersects(edge):
                         self.edges.append(edge)

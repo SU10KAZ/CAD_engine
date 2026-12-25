@@ -21,6 +21,7 @@ import pymupdf
 from cad_monolith import page_cache
 from cad_monolith.axes import GOST_AXIS_LETTERS, PlanNotFoundError, locate_plan
 from cad_monolith.errors import MonolithError
+from cad_monolith.geom import line_edges
 from cad_monolith.params import Params, load_params
 from cad_monolith.pipeline import sha256_file, sheet_kind
 from cad_monolith.profile import (
@@ -151,8 +152,7 @@ def _probe_page(page: pymupdf.Page, number: int, p: Params) -> dict[str, Any]:
             w = round(float(d.get("width") or 0.0), 2)
             col = tuple(round(float(c), 2) for c in (d.get("color") or (0.0, 0.0, 0.0)))
             for it in d["items"]:
-                if it[0] == "l":
-                    a, b = it[1], it[2]
+                for a, b in line_edges(it):
                     mx, my = (a.x + b.x) / 2, (a.y + b.y) / 2
                     if not (win[0] <= mx <= win[2] and win[1] <= my <= win[3]):
                         continue
@@ -168,17 +168,6 @@ def _probe_page(page: pymupdf.Page, number: int, p: Params) -> dict[str, Any]:
                         p.num("hatch_pen_max"), 0.5
                     ):
                         hatch_sig[(w, ang, col)] += 1
-                elif it[0] == "re":
-                    r = it[1]
-                    cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
-                    if not (win[0] <= cx <= win[2] and win[1] <= cy <= win[3]):
-                        continue
-                    perim = 2.0 * (abs(r.width) + abs(r.height))
-                    if perim < 0.4:
-                        continue
-                    pen_total[w] += perim
-                    pen_ortho[w] += perim
-                    pen_count[w] += 4
         elif dtype in ("f", "fs") and d.get("fill") is not None:
             rect = d.get("rect")
             if rect is None:

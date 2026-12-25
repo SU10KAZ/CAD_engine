@@ -20,7 +20,7 @@ from shapely.strtree import STRtree
 from cad_monolith import page_cache
 from cad_monolith.context import Ctx
 from cad_monolith.elements import FOUNDATION, El
-from cad_monolith.geom import parts_of, path_polygon
+from cad_monolith.geom import line_edges, parts_of, path_polygon
 
 _MULTILINE_SLAB_T_RE: Final = re.compile(
     r"(?:толщ\.|тщ\.)\s*плиты\s*(\d{2,4})(?:\s*мм)?", re.IGNORECASE
@@ -103,28 +103,18 @@ def _recover_unfilled_zones(
             continue
         w = round(float(d.get("width") or 0.0), 2)
         for it in d["items"]:
-            if it[0] == "l":
-                a, b = it[1], it[2]
-            elif it[0] == "re":
-                r = it[1]
-                pts = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
-                cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
-                if (
-                    win[0] - slack <= cx <= win[2] + slack
-                    and win[1] - slack <= cy <= win[3] + slack
-                ):
-                    for idx in range(4):
-                        by_pen[w].append(LineString([pts[idx], pts[(idx + 1) % 4]]))
+            sides = [LineString([(a.x, a.y), (b.x, b.y)]) for a, b in line_edges(it)]
+            if not sides:
                 continue
-            else:
-                continue
-            mx, my = (a.x + b.x) / 2, (a.y + b.y) / 2
+            # Прямоугольник берётся целиком: место и размер — по фигуре, а не по стороне.
+            x0, y0, x1, y1 = MultiLineString(sides).bounds
+            mx, my = (x0 + x1) / 2, (y0 + y1) / 2
             if (
                 win[0] - slack <= mx <= win[2] + slack
                 and win[1] - slack <= my <= win[3] + slack
-                and math.hypot(b.x - a.x, b.y - a.y) >= 2.0
+                and max(side.length for side in sides) >= 2.0
             ):
-                by_pen[w].append(LineString([(a.x, a.y), (b.x, b.y)]))
+                by_pen[w].extend(sides)
 
     if not by_pen:
         return []
