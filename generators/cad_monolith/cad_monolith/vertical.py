@@ -40,6 +40,7 @@ from cad_monolith.geom import (
     path_polygon,
     polygons_of,
 )
+from cad_monolith.hatch_voids import OPENING, crossed_only, without_voids
 from cad_monolith.key_plan import overview_box
 from cad_monolith.refine import refine_vertical, split_posts_by_marks
 from cad_monolith.thickness import thickness_ridge
@@ -63,6 +64,8 @@ _STEP_GROUP_MIN = 3
 _STEP_SPREAD = 1.1
 # Параллели ближе этого — один штрих, прочерченный дважды или кусками.
 _SAME_ROW_PT = 0.3
+# Меньший остаток места после вычитания уже известного — кромка, а не само место.
+_LEFT = 0.05
 
 
 # ---------- режим hatch ----------
@@ -274,10 +277,12 @@ def run_hatch(
     main_pen = ends.most_common(1)[0][0]
     log["outline_main_pen"] = main_pen
     prec = p.num("hatch_snap_precision_pt")
+    drawn = other
     if area:
         segs = _lines_in_window(ctx, area)
         hat, other = split(segs)
         other.extend(_lines_in_window(ctx, area, kind="fs"))
+        drawn = other
         other = _weld_ends([s for s in other if s[4] in pens])
     inside = box(*ctx.win)
 
@@ -354,6 +359,7 @@ def run_hatch(
     for pen in pens:
         if pen > main_pen:
             acc += concrete(*level({pen}))
+    acc, dropped = _drop_voids(ctx, acc, hat, drawn, main_pen, steps, cover_min)
     if unsure:
         # Рамка отметки внутри зоны: по двум штрихам шаг не доказан, но кругом только зона.
         zone, solid = unary_union(sparse), unary_union(acc)
@@ -364,6 +370,7 @@ def run_hatch(
         rest = unary_union(sparse).difference(unary_union(acc))
         ctx.doubtful.extend(("sparse_hatch", part) for part in polygons_of(rest))
     if not acc:
+        _show(ctx, dropped)
         return []
     recovered: list[Polygon] = []
     marks = [s for s in segs if s[4] < main_pen]
@@ -381,6 +388,7 @@ def run_hatch(
             recovered.append(face)
     log["unhatched_walls_recovered"] = len(recovered)
     all_acc = acc + recovered
+    _show(ctx, dropped, all_acc)
     comps = [Comp(c) for c in components(unary_union(all_acc), p.num("component_merge_tol_pt"))]
     ctree = STRtree([c.poly for c in comps])
     for f in (
@@ -390,6 +398,67 @@ def run_hatch(
             comps[int(i)].faces.append(f)
             break
     return comps
+
+
+def _drop_voids(
+    ctx: Ctx,
+    faces: list[Polygon],
+    hat: Sequence[Seg],
+    drawn: Sequence[Seg],
+    main_pen: float,
+    steps: Sequence[float],
+    cover_min: float,
+) -> tuple[list[Polygon], list[tuple[str, Polygon]]]:
+    """Принятые грани без ложного бетона и вынутое с причиной; пустоты — ещё и в ctx.voids."""
+    if not steps:
+        return faces, []
+    strokes = [LineString([s[:2], s[2:4]]) for s in hat]
+    lines = [LineString([s[:2], s[2:4]]) for s in drawn if s[:2] != s[2:4]]
+    near, net = STRtree(strokes), STRtree(lines)
+    step = statistics.median(steps)
+    crossed = crossed_only(faces, strokes, step)
+    if crossed:
+        ctx.log["crossed_faces"] = len(crossed)
+    texts = [
+        Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2)
+        for w in page_cache.words(ctx.page)
+        if str(w[4]).strip()
+    ]
+    result: list[Polygon] = []
+    dropped: list[tuple[str, Polygon]] = []
+    for i, face in enumerate(faces):
+        if i in crossed:
+            dropped.append(("crossed_by_leader", face))
+            continue
+        clean = without_voids(
+            face,
+            [strokes[int(i)] for i in near.query(face, predicate="intersects")],
+            [lines[int(i)] for i in net.query(face, predicate="intersects")],
+            [s for s in drawn if s[4] < main_pen],
+            texts,
+            step=step,
+            cover_min=cover_min,
+            precision=ctx.p.num("hatch_snap_precision_pt"),
+        )
+        result.extend(clean.solid)
+        # Одна и та же грань бывает принята на обоих уровнях.
+        ctx.voids.extend(g for g in clean.empty if not any(g.equals(h) for h in ctx.voids))
+        dropped.extend(clean.doubtful)
+        _show(ctx, [(OPENING, g) for g in clean.covered])
+    if ctx.voids:
+        ctx.log["hatch_voids"] = len(ctx.voids)
+    return result, dropped
+
+
+def _show(
+    ctx: Ctx, places: Sequence[tuple[str, Polygon]], concrete: Sequence[Polygon] = ()
+) -> None:
+    """Места из граней — в спорные: без повторов и без того, что принято по другой грани."""
+    known = unary_union([*concrete, *(g for _, g in ctx.doubtful)])
+    for reason, face in places:
+        left = [g for g in polygons_of(face.difference(known)) if g.area >= _LEFT * face.area]
+        ctx.doubtful.extend((reason, g) for g in left)
+        known = unary_union([known, *left])
 
 
 def _recover_unhatched_walls(

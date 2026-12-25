@@ -1,6 +1,7 @@
 """Независимая диагностика сетки «корпус/ось» для планов без готовых ROI."""
 
 import math
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
@@ -14,6 +15,8 @@ from cad_monolith.axis_markers import Bubble, Marks, recover, region_marks
 from cad_monolith.params import Params
 
 type Point = tuple[float, float]
+# Буква оси, место поперёк и вдоль ряда, радиус марки.
+type Letter = tuple[str, float, float, float]
 
 
 def closed_ring(center: Bubble, segments: Iterable[tuple[Point, Point]]) -> bool:
@@ -79,6 +82,7 @@ def _square(items: list[tuple[object, ...]], rect: pymupdf.Rect) -> bool:
 def polygon_marks(drawings: Iterable[Mapping[str, object]], ws: list[Word], clip: Window) -> Marks:
     """Фон подписи задаёт окно поиска, но сам по себе не подтверждает марку."""
     boxes: list[Bubble] = []
+    whole: list[Bubble] = []
     cells: dict[tuple[int, int], list[tuple[Point, Point]]] = defaultdict(list)
     for path in drawings:
         items, rect = path.get("items"), path.get("rect")
@@ -87,13 +91,23 @@ def polygon_marks(drawings: Iterable[Mapping[str, object]], ws: list[Word], clip
         if path.get("type") == "f" and items and _square(items, rect):
             boxes.append(Bubble((rect.x0+rect.x1)/2, (rect.y0+rect.y1)/2, rect.width/2))
         if path.get("type") in ("s", "fs"):
-            for item in items:
-                if item[0] == "l":
-                    a, b = item[1:]
-                    cells[math.floor(a.x/32), math.floor(a.y/32)].append(((a.x, a.y), (b.x, b.y)))
+            chords = [((i[1].x, i[1].y), (i[2].x, i[2].y)) for i in items if i[0] == "l"]
+            for a, b in chords:
+                cells[math.floor(a[0]/32), math.floor(a[1]/32)].append((a, b))
+            ring = Bubble((rect.x0+rect.x1)/2, (rect.y0+rect.y1)/2, rect.width/2)
+            if (path["type"] == "fs" and len(chords) == len(items) >= 12
+                    and abs(rect.height-rect.width) < .02*rect.width
+                    and closed_ring(ring, chords)):
+                whole.append(ring)
+    # Окружность одним залитым путём заменяет квадратный фон, если его нет.
+    alone = [r for r in whole
+             if not any(math.dist((r.x, r.y), (b.x, b.y)) < r.radius for b in boxes)]
     result: Marks = {}
-    for label, rings in region_marks(ws, boxes, clip).items():
+    for label, rings in region_marks(ws, boxes+alone, clip).items():
         for ring in rings:
+            if ring in alone:
+                result.setdefault(label, []).append(ring)
+                continue
             d = ring.radius*1.04
             segments = (s for i in range(math.floor((ring.x-d)/32), math.floor((ring.x+d)/32)+1)
                         for j in range(math.floor((ring.y-d)/32), math.floor((ring.y+d)/32)+1)
@@ -179,12 +193,15 @@ def _monotone(values: list[float]) -> bool:
             or all(a > b for a, b in pairwise(values)))
 
 
-def plan_grids(marks: Marks, p: Params) -> list[tuple[Axes, Marks, Window]]:
+def plan_grids(
+    marks: Marks, p: Params, *, two_sides: bool = False,
+) -> list[tuple[Axes, Marks, Window]]:
     """Все возможные сетки листа, где марки разрезов стоят рядом с марками плана.
 
     Ряд цифр и ряд букв лежат на двух соседних сторонах плана, поэтому буквы берутся только по
     одну сторону от ряда цифр. Выбор между сетками здесь не делается: его решают линии осей.
     Вторым элементом идут все марки внутри окна сетки, в том числе посторонние и повторные.
+    С `two_sides` ряд букв может быть поделён между двумя сторонами плана.
     """
     result: list[tuple[Axes, Marks, Window]] = []
     seen: set[tuple[object, ...]] = set()
@@ -193,7 +210,7 @@ def plan_grids(marks: Marks, p: Params) -> list[tuple[Axes, Marks, Window]]:
             continue
         for rot in (0, 90):
             digits: list[tuple[int, float, float, float]] = []
-            letters: list[tuple[str, float, float, float]] = []
+            letters: list[Letter] = []
             for label, rings in marks.items():
                 head, _, axis = label.partition("/")
                 if head != building:
@@ -214,25 +231,91 @@ def plan_grids(marks: Marks, p: Params) -> list[tuple[Axes, Marks, Window]]:
                         or any(b-a != 1 for a, b in pairwise(order))
                         or not _monotone([xs[n] for n in order])):
                     continue
-                for sign, half in ((s, h) for s in (-1, 1) for h in (-1, 1)):
-                    outer = max(sign*x for x in xs.values())
-                    side = [c for c in letters if sign*c[1] > outer and half*(c[2]-edge) > 0
-                            and _same(c[3], radius)]
-                    first = min((sign*c[1] for c in side), default=0.)
-                    column = [c for c in side if sign*c[1]-first < 2*radius]
-                    ys = {ch: y for ch, _, y, _ in column}
-                    names = sorted(ys, key=_ALPHABET.index)
-                    if (len(ys) < 4 or len(ys) != len(column) or not _contiguous(names)
-                            or not _monotone([ys[ch] for ch in names])):
-                        continue
-                    grid = Axes(xs, ys, [edge], sorted({c[1] for c in column}),
-                                adaptive_fallback=True, rotation_deg=rot, building_suffix=building,
-                                x_labels={n: f"{building}/{n}" for n in xs},
-                                y_labels={ch: f"{building}/{ch}" for ch in ys})
-                    key = (building, rot, tuple(sorted(xs.items())), tuple(sorted(ys.items())))
-                    if key not in seen:
-                        seen.add(key)
-                        result.append((grid, *_inside(grid, marks)))
+                for half in (-1, 1):
+                    sides = [_column(letters, xs.values(), edge, radius, sign, half)
+                             for sign in (-1, 1)]
+                    columns = [c for c in sides if _series(c)]
+                    if two_sides:
+                        # Цифры стоят на листе по разу: план один, и общая ось не нужна.
+                        alone = all(len(marks[f"{building}/{n}"]) == 1 for n in xs)
+                        both = _both_sides(*sides, alone=alone)
+                        if both and _series(both) and all(len(c) < len(both) for c in columns):
+                            columns = [both]
+                    for column in columns:
+                        ys = {ch: y for ch, _, y, _ in column}
+                        grid = Axes(xs, ys, [edge], sorted({c[1] for c in column}),
+                                    adaptive_fallback=True, rotation_deg=rot,
+                                    building_suffix=building,
+                                    x_labels={n: f"{building}/{n}" for n in xs},
+                                    y_labels={ch: f"{building}/{ch}" for ch in ys})
+                        key = (building, rot, tuple(sorted(xs.items())), tuple(sorted(ys.items())))
+                        if key not in seen:
+                            seen.add(key)
+                            local, window = _inside(grid, marks)
+                            result.append((grid, _single(local, grid), window))
+    return result
+
+
+def _column(letters: Iterable[Letter], xs: Iterable[float], edge: float, radius: float,
+            sign: int, half: int) -> list[Letter]:
+    """Ближний к плану ряд букв с одной стороны ряда цифр."""
+    outer = max(sign*x for x in xs)
+    side = [c for c in letters if sign*c[1] > outer and half*(c[2]-edge) > 0
+            and _same(c[3], radius)]
+    first = min((sign*c[1] for c in side), default=0.)
+    return [c for c in side if sign*c[1]-first < 2*radius]
+
+
+def _series(column: list[Letter]) -> bool:
+    ys = {ch: y for ch, _, y, _ in column}
+    names = sorted(ys, key=_ALPHABET.index)
+    return (len(ys) >= 4 and len(ys) == len(column) and _contiguous(names)
+            and _monotone([ys[ch] for ch in names]))
+
+
+def _both_sides(
+    left: list[Letter], right: list[Letter], *, alone: bool,
+) -> list[Letter] | None:
+    """Ряд букв, поделённый между двумя сторонами плана.
+
+    Стороны связывает общая ось: её марки стоят на одной высоте. Без общей оси половины могут
+    принадлежать разным планам, поэтому ряд собирается, только если план на листе один.
+    """
+    known = {c[0]: c for c in left}
+    shared = [c for c in right if c[0] in known]
+    if (not left or not right or not (shared or alone) or len(known) != len(left)
+            or any(abs(c[2]-known[c[0]][2]) > .1*c[3] for c in shared)):
+        return None
+    return [*left, *(c for c in right if c[0] not in known)]
+
+
+def _single(local: Marks, grid: Axes) -> Marks:
+    """Две марки одной оси на противоположных сторонах плана — одна ось."""
+    across = grid.y_by_let
+    result = dict(local)
+    for ch, y in across.items():
+        label = f"{grid.building_suffix}/{ch}"
+        rings = local.get(label, [])
+        if len(rings) == 2 and len(grid.col_xs) >= 2 and all(
+            abs((b.x if grid.rotation_deg == 90 else b.y)-y) <= .1*b.radius for b in rings
+        ):
+            result[label] = [b for b in rings
+                             if (b.x if grid.rotation_deg == 90 else b.y) == y][:1]
+    return result
+
+
+def joined(ws: list[Word]) -> list[Word]:
+    """Марка «9/ Д», разбитая пробелом на два слова: вторая часть стоит вплотную справа."""
+    result: list[Word] = []
+    for word in ws:
+        x0, y0, x1, y1, text = word
+        if result and len(text) <= 2:
+            a0, b0, a1, b1, head = result[-1]
+            if (re.fullmatch(r"\d+/", head) and abs(b0-y0) < .2*(b1-b0)
+                    and 0 <= x0-a1+.05*(b1-b0) < .5*(b1-b0)):
+                result[-1] = (a0, min(b0, y0), x1, max(b1, y1), head+text)
+                continue
+        result.append(word)
     return result
 
 

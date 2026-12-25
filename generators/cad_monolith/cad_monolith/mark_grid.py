@@ -44,6 +44,9 @@ _HALO_CHORDS: Final = 12
 # Ось между двумя одноимёнными марками: доля промежутка под длинными штрихами. У штрихпунктира
 # замерено 0,68–0,83 (СТ 13, 19, 20, 23, 29: 85 осей), у случайной пары — 0,02.
 _PAIR_COVER: Final = .6
+# Одиночная марка: длина линии от кольца и наибольший разрыв штрихпунктира, pt.
+_SOLO_PT = 210.
+_SOLO_GAP_PT = 20.
 # Промежуток между парой марок не короче стольких радиусов: иначе это соседние марки ряда.
 _PAIR_MIN_GAP: Final = 6.
 # Марки одной сетки одного размера: допуск радиуса кольца.
@@ -181,8 +184,11 @@ def _line_totals(tracks: DashTracks) -> dict[tuple[bool, float], float]:
 
 def locate(
     found: Mapping[str, Sequence[Ring]], drawings: list[dict[str, object]], clip: Window, p: Params,
+    *, solo: bool = False,
 ) -> MarkGrid | Refusal:
     """Сетка из марок со своей линией. Спорная марка — отказ, а не выбор.
+
+    solo — принять и короткую ось, которая начинается прямо от кольца одиночной марки.
 
     Линия оси — те же длинные тонкие отрезки, что в snap_axes, с тем же порогом суммы штрихов.
     Она обязана пройти через центр кольца с точностью шага округления.
@@ -202,6 +208,13 @@ def locate(
                 for horizontal in (False, True):
                     if _joined(first, second, horizontal, tracks, resolution):
                         lines[horizontal].append(first.y if horizontal else first.x)
+    # Второй марки может не быть: ось маленького плана начинается прямо от кольца.
+    for label, group in found.items():
+        if solo and is_local(label):
+            for ring in group:
+                for horizontal in (False, True):
+                    if _starts(ring, horizontal, tracks, resolution):
+                        lines[horizontal].append(ring.y if horizontal else ring.x)
     # Размер марок сетки задают местные марки со своей линией; чужой размер — другая схема.
     sizes = sorted(ring.radius for label, group in found.items() if is_local(label)
                    for ring in group if _on_line(ring, lines, resolution))
@@ -265,6 +278,30 @@ def _joined(
             covered += b-max(a, reach)
             reach = b
     return covered >= _PAIR_COVER*(end-start)
+
+
+def _starts(ring: Ring, horizontal: bool, tracks: DashTracks, resolution: float) -> bool:
+    """От края кольца в одну сторону идёт линия длиной не меньше `_SOLO_PT` без больших разрывов."""
+    center, along = (ring.y, ring.x) if horizontal else (ring.x, ring.y)
+    spans = [
+        (a, a+length)
+        for (flat, pos, _), segments in tracks.items()
+        if flat == horizontal and abs(pos-center) <= resolution
+        for a, length in segments
+    ]
+    for side in (1, -1):
+        out = sorted(tuple(sorted(((a-along)*side, (b-along)*side))) for a, b in spans)
+        reach, ink = ring.radius, 0.
+        for near, far in out:
+            if far <= reach:
+                continue
+            if near-reach > (ring.radius if ink == 0 else _SOLO_GAP_PT):
+                break
+            ink += far-max(near, reach)
+            reach = far
+        if reach-ring.radius >= _SOLO_PT and ink >= _PAIR_COVER*(reach-ring.radius):
+            return True
+    return False
 
 
 def _on_line(ring: Ring, lines: Mapping[bool, Sequence[float]], resolution: float) -> list[bool]:

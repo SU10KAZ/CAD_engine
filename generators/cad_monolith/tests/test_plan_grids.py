@@ -59,6 +59,19 @@ def test_background_split_into_lines_is_still_a_square() -> None:
     assert not _marker([CORNERS[0], CORNERS[1], CORNERS[2], (0, 0)])
 
 
+def test_filled_ring_needs_no_background_square() -> None:
+    x, y = 2191.0, 2123.0
+    ring = [a for a, _ in _chords(x, y)]
+    word: Word = (x-7, y-8, x+7, y+8, "7/5")
+    window = (0., 0., 3000., 3000.)
+    whole = _drawing("fs", [*ring, ring[0]])
+    # Чужая хорда почти того же радиуса ломала сборку окружности из отрезков.
+    foreign = _drawing("s", [(x-2, y+R*1.01), (x+2, y+R*1.01)])
+    assert polygon_marks([whole, foreign], [word], window).keys() == {"7/5"}
+    assert not polygon_marks([_drawing("fs", ring)], [word], window)
+    assert not polygon_marks([_drawing("s", [*ring, ring[0]])], [word], window)
+
+
 def test_ring_vertices_may_differ_only_by_rounding() -> None:
     center = Bubble(0, 0, R)
     assert closed_ring(center, _chords(0, 0, .03))
@@ -181,6 +194,32 @@ def test_foreign_mark_inside_second_plan_does_not_hide_it(foreign: str) -> None:
         page = pdf.new_page(width=1000, height=1700)
         places = [*_grid(page, 60, 40, 150), *_grid(page, 60, 860, 150), (foreign, 500., 1200.)]
         assert _locate(page, _page(page, places)) is None
+
+
+def _views(page: pymupdf.Page, words: list[Word]) -> list[line_plans.Plan]:
+    text = "Схема расположения несущих конструкций 5 этажа"
+    with patch.object(line_plans, "words", return_value=words), patch.object(
+        line_plans.page_cache, "text", return_value=text
+    ):
+        return line_plans.locate_views(page, load_params())
+
+
+def test_every_plan_of_the_sheet_is_read_or_none() -> None:
+    def views(second: list[Place] | None, rows: int = 4) -> list[line_plans.Plan]:
+        with pymupdf.open() as pdf:
+            page = pdf.new_page(width=1000, height=1700)
+            places = _grid(page, 60, 40, 150)
+            if second is not None:
+                places += _grid(page, 60, 860, 150, rows=rows) + second
+            return _views(page, _page(page, places))
+
+    both = views([])
+    assert [round(p.axes.y_by_let["А"]) for p in both] == [640, 1460]
+    assert both[0].net[3] < both[1].net[1]
+    # Один план читает `locate`; второй план с чужой маркой или без линий не теряется молча.
+    assert not views(None)
+    assert not views([("5/9", 500., 1200.)])
+    assert not views([], rows=2)
 
 
 def test_small_plan_is_confirmed_by_dashes_through_the_whole_grid() -> None:

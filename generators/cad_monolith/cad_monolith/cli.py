@@ -55,6 +55,10 @@ def _parser() -> argparse.ArgumentParser:
         "--axes-only", action="store_true", help="только оси, окно и масштаб, без разбора элементов"
     )
     p.add_argument(
+        "--partial-views", action="store_true",
+        help="показывать прочитанные планы листа, если соседний не прочитан (с --plan-regions)",
+    )
+    p.add_argument(
         "--pages",
         type=int,
         nargs="+",
@@ -140,6 +144,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return EXIT_INPUT
 
+    if ns.partial_views and ns.plan_regions is None:
+        _fail("bad_arguments", "--partial-views требует --plan-regions")
+        return EXIT_INPUT
+
     if ns.axes_only and any(
         v is not None for v in (ns.calibrate, ns.emit_windows, ns.render_overlay, ns.hints)
     ):
@@ -206,6 +214,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             render_overlay_dir=ns.render_overlay,
             axes_only=ns.axes_only,
             plan_regions_path=ns.plan_regions,
+            partial_views=ns.partial_views,
         )
         write_pages(out, data)
         if ns.emit_windows is not None:

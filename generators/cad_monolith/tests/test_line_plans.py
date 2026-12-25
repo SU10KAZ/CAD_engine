@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pymupdf
+import pytest
 from shapely.geometry import LineString, Polygon, box
 
 from cad_monolith.line_plans import Ctx, closed_by_underlay, stable_outline, strokes_of
@@ -54,6 +55,91 @@ def test_fragment_title_not_in_drawing_directory() -> None:
         page.insert_text((20, 90), "Плита перекрытия в осях 1-4", fontname="cyr")
         page.insert_text((20, 110), "Фрагмент плиты покрытия в осях А-Б", fontname="cyr")
         assert sheet_kind(page, params) == (None, None)
+
+
+SCHEME = "Схема расположения несущих конструкций на отм. +3,000"
+COMBINED = "План плиты и вертикальных элементов на отм. +3,000"
+FLOOR = "План плиты перекрытия на отм. +3,300"
+
+
+def _kind(*lines: tuple[str, float]) -> tuple[str | None, str | None]:
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=1190, height=842)
+        page.insert_font(fontname="cyr", fontbuffer=pymupdf.Font("cjk").buffer)
+        for i, (text, size) in enumerate(lines):
+            page.insert_text((40, 60 + 30 * i), text, fontsize=size, fontname="cyr")
+        return sheet_kind(page, load_params())
+
+
+@pytest.mark.parametrize("name", [SCHEME, COMBINED])
+@pytest.mark.parametrize(
+    "reference",
+    ["1. Армирование стен см. «{}» лист 5", "см. {}", "Лист 5. {}", "Корпус 1 см. {}", "«{}»"],
+)
+def test_reference_to_a_scheme_is_not_a_plan(name: str, reference: str) -> None:
+    note = reference.format(name), 8.0
+    assert _kind((FLOOR, 14), note) == ("horizontal", FLOOR)
+    assert _kind(("Разрез 1-1", 14), note) == (None, None)
+    # Кегль ссылку названием не делает.
+    assert _kind(("Узел 5", 14), (note[0], 20)) == (None, None)
+
+
+@pytest.mark.parametrize("name", [SCHEME, COMBINED])
+@pytest.mark.parametrize(
+    "part",
+    ["", "Корпус 4. ", "Пристрой 7. ", "Подземная автостоянка - ", "Корпус 1, секции 2 и 3 "],
+)
+def test_name_after_a_building_part_is_a_plan(name: str, part: str) -> None:
+    assert _kind((part + name, 14), ("Разрез 1-1", 14)) == ("combined", part + name)
+
+
+def test_scheme_smaller_than_the_found_title_is_not_a_plan() -> None:
+    assert _kind((FLOOR, 14), (SCHEME, 8)) == ("horizontal", FLOOR)
+    # Кегль одного уровня на листе разнится, штамп мельче названия.
+    assert _kind((FLOOR, 14.2), (SCHEME, 13.8)) == ("combined", SCHEME)
+    assert _kind((SCHEME, 20), (SCHEME, 10)) == ("combined", SCHEME)
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "Содержание",
+        "СОДЕРЖАНИЕ ТОМА",
+        "Содержание тома 4.1",
+        "Содержание тома (продолжение)",
+        "Содержание раздела",
+        "Содержание раздела КР (окончание)",
+        "Общие данные",
+        "Общие данные (продолжение)",
+        "Ведомость рабочих чертежей",
+        "Ведомость рабочих чертежей основного комплекта (начало)",
+        "Ведомость основных комплектов рабочих чертежей",
+        "Состав проектной документации",
+    ],
+)
+@pytest.mark.parametrize("rows", [1, 3])
+def test_list_of_schemes_is_not_a_plan(heading: str, rows: int) -> None:
+    assert _kind((heading, 14), *[(SCHEME, 10)] * rows) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("beside", "size"),
+    [
+        ("Общие данные", 14),  # план и общие данные на одном листе
+        ("Содержание", 8),  # графа таблицы изменений
+        ("Содержание выпуска / изменений", 20),
+        ("Ведомость отметок 3-9 этажей", 20),
+        ("Ведомость рабочих чертежей см. лист 1", 20),
+    ],
+)
+def test_real_plan_beside_a_table_is_kept(beside: str, size: float) -> None:
+    assert _kind((beside, size), (SCHEME, 20)) == ("combined", SCHEME)
+
+
+def test_plan_as_large_as_the_list_heading_is_told_by_its_stamp() -> None:
+    heading = "Общие данные", 14.0
+    assert _kind(heading, (SCHEME, 14), (SCHEME, 10)) == ("combined", SCHEME)
+    assert _kind(heading, (SCHEME, 14), (SCHEME, 14)) == (None, None)
 
 
 def test_outline_requires_closed_linework_and_vertical_support() -> None:

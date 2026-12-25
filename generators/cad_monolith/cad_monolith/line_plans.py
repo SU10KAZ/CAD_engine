@@ -4,13 +4,13 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from itertools import pairwise
+from itertools import combinations, pairwise
 from pathlib import Path
 
 import pymupdf
 from shapely import union_all
 from shapely.errors import ShapelyError
-from shapely.geometry import LineString, Polygon, box
+from shapely.geometry import LineString, MultiPoint, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize
 
@@ -27,8 +27,10 @@ from cad_monolith.axis_markers import (
 )
 from cad_monolith.context import Ctx
 from cad_monolith.elements import SLAB, SLAB_HOLE, El
-from cad_monolith.geom import parts_of, polygons_of
+from cad_monolith.geom import polygons_of
 from cad_monolith.hatch_family import HatchStyle, family_style, leading_style
+from cad_monolith.hatch_voids import OPENING
+from cad_monolith.labelled_plates import drawn_edge, plates, roof
 from cad_monolith.opening_marks import (
     Stroke,
     is_pit,
@@ -43,11 +45,13 @@ from cad_monolith.prefix_grid import (
     closed_ring,
     cyrillic_axis,
     isolate_prefix,
+    joined,
     plan_grids,
     polygon_marks,
     prefix_grid,
 )
 from cad_monolith.scale import load_scale
+from cad_monolith.second_grid import PRIMES, nodes, segments
 from cad_monolith.stroke_contacts import longest_gap, peel_outline, round_contacts
 from cad_monolith.vertical import run_hatch
 
@@ -119,6 +123,7 @@ class Plan:
     window: Window
     style: HatchStyle | None = None
     peers: tuple[int, ...] = ()
+    tilt: float | None = None
 
 
 type Snapped = tuple[dict[int, float], dict[str, float]]
@@ -178,6 +183,160 @@ def _one_plan(
     return found[0] if len(found) == 1 else None
 
 
+# Ось, начерченная только от марки до здания: длина цепочки и наибольший разрыв штрихов, pt.
+_STUB_PT = 100.0
+_STUB_GAP_PT = 20.0
+# Начало линии от обода марки, pt.
+_STUB_START_PT = 2.0
+
+
+def _stub(
+    ring: Bubble, horizontal: bool, inward: int, tracks: DashTracks, resolution: float,
+) -> bool:
+    """Своя линия марки: начинается на её ободе, идёт через центр внутрь плана."""
+    center, along = (ring.y, ring.x) if horizontal else (ring.x, ring.y)
+    for (h, pos, _), dashes in tracks.items():
+        if h != horizontal or abs(pos-center) > resolution:
+            continue
+        steps = sorted(
+            (a-along, a+n-along) if inward > 0 else (along-a-n, along-a) for a, n in dashes
+        )
+        steps = [q for q in steps if q[0] > 0]
+        if not steps or abs(steps[0][0]-ring.radius) > _STUB_START_PT:
+            continue
+        end = steps[0][1]
+        for a, b in steps[1:]:
+            if a-end > _STUB_GAP_PT:
+                break
+            end = max(end, b)
+        if end-steps[0][0] >= _STUB_PT:
+            return True
+    return False
+
+
+def _short_lines_plan(
+    marks: Marks, paths: list[page_cache.Record], p: Params,
+) -> tuple[Axes, Window, Snapped] | None:
+    """Единственная сетка, где у каждой марки есть своя линия, хотя бы короткая.
+
+    Запасной путь: обычные правила листа уже отказали. Линия на ободе марки доказывает ось,
+    но не доказывает, что план на листе один, поэтому вторая такая сетка — отказ. Отказ и тогда,
+    когда у другой сетки свои линии есть в обоих направлениях: это непрочитанный план.
+    """
+    resolution = 1/p.num("axis_snap_round_div")
+    found: list[tuple[Axes, Window, Snapped]] = []
+    rest: list[tuple[Axes, set[str]]] = []
+    for grid, local, clip in plan_grids(marks, p, two_sides=True):
+        matched: set[str] = set()
+        tracks: DashTracks = {}
+        x, y = snap_axes(grid, paths, p, clip_pt=clip, matched=matched, tracks=tracks)
+        refine(grid, Evidence(local), x, y, p, matched, tracks)
+        middle_x = sum(grid.x_by_num.values())/len(grid.x_by_num)
+        middle_y = sum(grid.y_by_let.values())/len(grid.y_by_let)
+        axes = [(grid.digit_label(n), v, True, middle_y) for n, v in grid.x_by_num.items()]
+        axes += [(grid.letter_label(ch), v, False, middle_x) for ch, v in grid.y_by_let.items()]
+        for label, center, digit, middle in axes:
+            horizontal = digit == (grid.rotation_deg == 90)
+            for ring in local.get(label, []):
+                place, along = (ring.y, ring.x) if horizontal else (ring.x, ring.y)
+                if (label not in matched and place == center
+                        and _stub(ring, horizontal, 1 if middle > along else -1, tracks,
+                                  resolution)):
+                    matched.add(label)
+        # Вспомогательная ось «9/1″» своего ряда не образует: второй план она не выдаёт.
+        main = {label: rings for label, rings in local.items() if label[-1] not in PRIMES}
+        if _confirmed(grid, main, matched):
+            found.append((grid, clip, (x, y)))
+        elif (matched.intersection(grid.x_labels.values())
+                and matched.intersection(grid.y_labels.values())):
+            rest.append((grid, matched))
+    if len(found) != 1:
+        return None
+    own = _places(found[0][0], None)
+    return None if any(not _places(grid, seen) <= own for grid, seen in rest) else found[0]
+
+
+def _several(
+    marks: Marks, paths: list[page_cache.Record], p: Params, *, unread: list[Axes] | None = None,
+) -> list[tuple[Axes, Window, Snapped]]:
+    """Сетки нескольких планов листа, у каждой своя линия под каждой маркой.
+
+    Перебор складывает и ряды разных планов. Такая сетка отброшена, только если все её
+    подтверждённые марки уже принадлежат принятым планам; иначе на листе есть план, который
+    не прочитан, и молча терять его нельзя. С `unread` прочитанные планы возвращаются и тогда,
+    а сетки непрочитанных складываются в этот список.
+    """
+    found: list[tuple[Axes, Window, Snapped]] = []
+    rest: list[tuple[Axes, set[str]]] = []
+    for grid, local, clip in plan_grids(marks, p):
+        snapped, matched = _snap(grid, local, clip, paths, p)
+        if _confirmed(grid, local, matched):
+            found.append((grid, clip, snapped))
+        elif (matched.intersection(grid.x_labels.values())
+                and matched.intersection(grid.y_labels.values())):
+            rest.append((grid, matched))
+    nets = [_net(grid, snapped) for grid, _, snapped in found]
+    if any(box(*a).intersects(box(*b)) for a, b in combinations(nets, 2)):
+        return []
+    own = {place for grid, _, _ in found for place in _places(grid, None)}
+    lost = [grid for grid, matched in rest if not _places(grid, matched) <= own]
+    if unread is not None:
+        unread.extend(lost)
+    elif lost:
+        return []
+    return sorted(found, key=lambda item: item[1])
+
+
+def _places(grid: Axes, labels: set[str] | None) -> set[tuple[str, float]]:
+    """Марки сетки с их местом вдоль ряда."""
+    pairs = [(grid.digit_label(n), v) for n, v in grid.x_by_num.items()]
+    pairs += [(grid.letter_label(ch), v) for ch, v in grid.y_by_let.items()]
+    return {(name, v) for name, v in pairs if labels is None or name in labels}
+
+
+def _net(grid: Axes, snapped: Snapped) -> Window:
+    xs, ys = list(snapped[0].values()), list(snapped[1].values())
+    if grid.rotation_deg == 90:
+        xs, ys = ys, xs
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def locate_views(
+    page: pymupdf.Page, p: Params, *, unread: list[Axes] | None = None,
+) -> list[Plan]:
+    """Планы листа, на котором их несколько; у листа с одним планом список пуст.
+
+    Непрочитанный план отменяет все; со списком `unread` он попадает туда, а прочитанные остаются.
+    """
+    if not _SCHEME.search(page_cache.text(page)):
+        return []
+    paths = page_cache.drawings(page, extended=True)
+    rect = page.rect * page.derotation_matrix
+    ws = [(*w[:4], cyrillic_axis(w[4])) for w in joined(words(page))]
+    marks = polygon_marks(paths, ws, (rect.x0, rect.y0, rect.x1, rect.y1))
+    found = _several(marks, paths, p, unread=unread)
+    return [_plan(rect, *item) for item in found] if len(found) > 1 or unread else []
+
+
+def _plan(
+    rect: pymupdf.Rect, grid: Axes, clip: Window, snapped: Snapped,
+    second: tuple[list[tuple[float, float]], float] | None = None,
+) -> Plan:
+    net = _net(grid, snapped)
+    if second:
+        # Здание продолжается второй сеткой: область осей накрывает и её узлы.
+        net = MultiPoint([net[:2], net[2:], *second[0]]).bounds
+    # Окно для поиска штриховки. Периметр плиты им не обрезается.
+    win = (
+        max(rect.x0, net[0] - 28),
+        max(rect.y0, net[1] - 28),
+        min(rect.x1, net[2] + 28),
+        min(rect.y1, net[3] + 28),
+    )
+    return Plan(replace(grid, x_by_num=snapped[0], y_by_let=snapped[1]), clip, net, win,
+                tilt=second[1] if second else None)
+
+
 def locate(page: pymupdf.Page, p: Params) -> Plan | None:
     paths = page_cache.drawings(page, extended=True)
     rect = page.rect * page.derotation_matrix
@@ -186,11 +345,12 @@ def locate(page: pymupdf.Page, p: Params) -> Plan | None:
     if dotted:
         marks = _dot_marks(paths, dotted, clip)
     else:
-        ws = [(*w[:4], cyrillic_axis(w[4])) for w in words(page)]
+        ws = [(*w[:4], cyrillic_axis(w[4])) for w in joined(words(page))]
         marks = polygon_marks(paths, ws, clip)
     whole = prefix_grid(marks, p)
     single = (whole, marks, clip) if whole else None if dotted else isolate_prefix(marks, p)
     result: tuple[Axes, Window, Snapped] | None = None
+    second: tuple[list[tuple[float, float]], float] | None = None
     if single:
         grid, local, area = single
         # На марках вида 7.1 подтверждение коротких осей не измерялось.
@@ -199,6 +359,11 @@ def locate(page: pymupdf.Page, p: Params) -> Plan | None:
             result = grid, area, snapped
     if not result and not dotted:
         result = _one_plan(marks, paths, p)
+        if not result and not _several(marks, paths, p):
+            result = _short_lines_plan(marks, paths, p)
+            if result:
+                building = next(iter(result[0].x_labels.values())).rpartition("/")[0]
+                second = nodes(marks, f"{building}/", segments(paths))
     if not result:
         return None
     grid, clip, (x, y) = result
@@ -206,18 +371,7 @@ def locate(page: pymupdf.Page, p: Params) -> Plan | None:
         grid = replace(grid,
                        x_labels={n: s.replace("/", ".") for n, s in grid.x_labels.items()},
                        y_labels={n: s.replace("/", ".") for n, s in grid.y_labels.items()})
-    xs, ys = list(x.values()), list(y.values())
-    if grid.rotation_deg == 90:
-        xs, ys = ys, xs
-    net = (min(xs), min(ys), max(xs), max(ys))
-    # Окно для поиска штриховки. Периметр плиты им не обрезается.
-    win = (
-        max(rect.x0, net[0] - 28),
-        max(rect.y0, net[1] - 28),
-        min(rect.x1, net[2] + 28),
-        min(rect.y1, net[3] + 28),
-    )
-    return Plan(replace(grid, x_by_num=x, y_by_let=y), clip, net, win)
+    return _plan(rect, grid, clip, (x, y), second)
 
 
 def prepare(
@@ -242,7 +396,7 @@ def prepare(
                 ctx = Ctx(
                     page, params, page_cache.drawings(page), plan.window, scale.mm_per_pt, None
                 )
-                votes[key][n] = leading_style(ctx)
+                votes[key][n] = leading_style(ctx, plan.tilt)
         except (ArithmeticError, LookupError, RuntimeError, ValueError, ShapelyError):
             plans[n] = None
     for family in votes.values():
@@ -374,8 +528,8 @@ def unconfirmed_outline(
     medium: Sequence[tuple[LineString, float]],
     window: Polygon,
     walls: BaseGeometry,
-) -> tuple[Polygon, list[Polygon]] | None:
-    """Край плиты, замкнутый лишь средней линией, и его участки без толстой. Только для показа.
+) -> Polygon | None:
+    """Край плиты, замкнутый лишь средней линией. Только для показа.
 
     Требования к контуру те же, что у плиты: контур, отрезавший часть вертикалей (граница уровней
     вместо края), не показывается — его просветы на пропущенное крыло не укажут.
@@ -386,12 +540,7 @@ def unconfirmed_outline(
     net = [g for g, _ in mixed] + round_contacts(mixed, 0.5)
     ink = union_all([g for g, _ in strokes]).buffer(1)
     peeled = [_slab_shape(peel_outline(net, ink, step), window) for step in _STEPS]
-    outer = _agreed(peeled, walls)
-    if outer is None:
-        return None
-    # Стык толстых линий короче пера просветом не считается.
-    gaps = [g for g in parts_of(outer.exterior.difference(ink)) if g.length > 1]
-    return outer, polygons_of(union_all(gaps).buffer(3)) if gaps else []
+    return _agreed(peeled, walls)
 
 
 def closed_by_underlay(
@@ -459,7 +608,7 @@ def _sheet(page: pymupdf.Page) -> Window:
 _REVIEW_FIELD_MM = 3700.0
 
 
-def _settle(layers: Layers, outer: Polygon | None, net: Polygon, k: float) -> int:
+def _settle(layers: Layers, outer: BaseGeometry | None, net: Polygon, k: float) -> int:
     """Контуры, не связанные с сеткой осей: в плите — вертикаль, рядом — на проверку.
 
     Пересекающий край плиты контур остаётся на проверке при любом удалении от осей.
@@ -515,6 +664,117 @@ def _openings(
     return holes, pits, left
 
 
+# Заголовок плана покрытия: стен на нём нет, плита ограничена парапетом.
+_ROOF = re.compile(r"\bнесущих\s+конструкций\s+покрытия\b", re.I)
+# Рамка листа и таблицы чертятся теми же перьями: за этим полем линий плана нет.
+_EDGE_FIELD_PT = 80.0
+
+
+def _thickness_labels(ctx: Ctx) -> list[Point]:
+    pattern = re.compile(ctx.p.text("label_t_regex"))
+    return [g.centroid for g in level_labels(words(ctx.page), pattern)]
+
+
+def _near(
+    pens: Sequence[tuple[LineString, float]], window: Polygon
+) -> list[tuple[LineString, float]]:
+    field = box(*window.buffer(_EDGE_FIELD_PT).bounds)
+    return [(g, w) for g, w in pens if field.covers(g)]
+
+
+def _shown_edge(shape: Polygon, ink: BaseGeometry) -> list[El]:
+    """Плиты в результате нет: полосы вдоль края видны в спорных и в объём не идут."""
+    return [
+        El("e0", "review", shape.exterior.buffer(1), {"reason": "slab_unconfirmed"}),
+        *(
+            El(f"e{i}", "review", g, {"reason": "slab_edge_gap"})
+            for i, g in enumerate(drawn_edge(shape, ink), 1)
+        ),
+    ]
+
+
+def _pens(ctx: Ctx, pen: float, low: float) -> list[tuple[LineString, float]]:
+    own = strokes_of(ctx, underlay=False)
+    return [(LineString([a, b]), w) for a, b, w in own if low <= w / pen <= 6]
+
+
+def _plate(ctx: Ctx, outer: Polygon, walls: BaseGeometry, k: float, n: int) -> list[El]:
+    """Плита с отверстиями по знакам; при противоречии вырезов — только сами вырезы."""
+    voids = [Polygon(ring) for ring in outer.interiors]
+    marked, pits, unsure = _openings(ctx, strokes_of(ctx), walls, Polygon(outer.exterior), k)
+    holes = polygons_of(union_all(marked))
+    cut = union_all(holes)
+    # Замкнутая область без подписи и знака плитой не считается, но её надо показать.
+    unsure += [g for g in voids if cut.intersection(g).area < 0.5 * g.area]
+    slab = outer.difference(cut)
+    result = [
+        El(f"p{n}.{i}", "review", g, {"reason": "pit_or_opening"}) for i, g in enumerate(pits, 1)
+    ]
+    if isinstance(slab, Polygon) and slab.is_valid:
+        result.append(El(f"s{n}", SLAB, slab, {"perimeter": "line_candidate"}))
+        result += [El(f"h{n}.{i}", SLAB_HOLE, g) for i, g in enumerate(holes, 1)]
+    else:
+        ctx.log["line_warning"] = "slab_holes_conflict"
+        unsure = [*holes, *unsure]
+    return result + [
+        El(f"u{n}.{i}", "review", g, {"reason": OPENING})
+        for i, g in enumerate(unsure, 1)
+    ]
+
+
+def _roof_plate(ctx: Ctx, plan: Plan, k: float) -> list[El]:
+    """План покрытия без заштрихованных стен: только плита по краю с подписью толщины."""
+    # У вида листа с несколькими планами — свой заголовок: соседний его не описывает.
+    if plan.style is None or not _ROOF.search(ctx.title or page_cache.text(ctx.page)):
+        return []
+    window = box(*plan.window)
+    pens = _near(_pens(ctx, plan.style.pen, 1.9), window)
+    ink = union_all([g for g, w in pens if w / plan.style.pen >= 3]).buffer(1)
+    outer = roof(pens, ink, _thickness_labels(ctx), window, steps=_STEPS, share=_MAX_WINDOW_SHARE)
+    if outer is None:
+        return []
+    if longest_gap(outer, ink) * k > _MAX_GAP_MM:
+        ctx.log["line_warning"] = "unstable_perimeter"
+        return _shown_edge(outer, ink)
+    ctx.log["line_warning"] = "labelled_plates"
+    return _plate(ctx, outer, Polygon(), k, 1)
+
+
+# Вынутая из стены пустота граничит с ней: допуск на округление узлов сетки.
+_TOUCH_PT = 0.5
+# Место проёма, найденное ещё при разборе штриховки.
+_BY_HATCH = frozenset({"opening_mark", OPENING})
+
+
+def _once(result: list[El], added: list[El]) -> list[El]:
+    """Место проёма видно один раз: вырез важнее спорного, место из штриховки — знака на плите."""
+
+    def covered(el: El, by: BaseGeometry) -> bool:
+        return bool(by.intersection(el.geom).area >= 0.9 * el.geom.area)
+
+    cut = union_all([el.geom for el in added if el.cls == SLAB_HOLE])
+    result = [
+        el for el in result if el.details.get("reason") not in _BY_HATCH or not covered(el, cut)
+    ]
+    seen = union_all([el.geom for el in result if el.details.get("reason") in _BY_HATCH])
+    return result + [
+        el for el in added if el.details.get("reason") != OPENING or not covered(el, seen)
+    ]
+
+
+def _next_door(shape: Polygon, gray: Sequence[LineString], own: Sequence[LineString]) -> bool:
+    """Вся обводка полосы — подложка соседнего корпуса, своих линий на ней нет."""
+    rim = shape.boundary
+    field = box(*rim.bounds).buffer(2)
+    theirs, ours = (
+        union_all([g for g in lines if g.intersects(field)]).buffer(1) for lines in (gray, own)
+    )
+    return (
+        rim.intersection(theirs).length >= 0.9 * rim.length
+        and rim.intersection(ours).length <= 0.1 * rim.length
+    )
+
+
 def extract(ctx: Ctx, plan: Plan, k: float) -> list[El]:
     style = plan.style
     if not style:
@@ -532,7 +792,7 @@ def extract(ctx: Ctx, plan: Plan, k: float) -> list[El]:
         != {"pen": style.pen, "angle": style.angle, "color": list(style.color)}
     ):
         ctx.log["line_warning"] = "weak_hatch"
-        return []
+        return _roof_plate(ctx, plan, k)
     layers = Layers("hatch")
     window, net, sheet = box(*plan.window), box(*plan.net), box(*_sheet(ctx.page))
     separate(
@@ -570,23 +830,52 @@ def extract(ctx: Ctx, plan: Plan, k: float) -> list[El]:
     )
     medium = [(LineString([a, b]), w) for a, b, w in own if 1.9 <= w / style.pen < 3]
     # Полоса без штриховки — не бетон, но начерчена: контур плиты обязан накрыть и её.
-    edge = union_all([walls, *(g for reason, g in ctx.doubtful if reason == "unhatched_strip")])
-    outer, rescued = stable_outline(
-        lines, window, edge, round_pens=round_pens, medium=medium, max_gap=_MAX_GAP_MM / k
-    )
-    borrowed: list[Polygon] = []
-    if outer is None:
-        gray = [
-            (LineString([a, b]), w)
-            for a, b, w in strokes_of(ctx, underlay=True)
-            if 3 <= w / style.pen <= 6
-        ]
-        closed = closed_by_underlay(
-            lines, gray, window, edge, round_pens=round_pens, max_run=_UNDERLAY_MAX_MM / k
+    # Полоса, целиком обведённая серой подложкой, — стена соседнего корпуса: её не касается.
+    gray = [
+        (LineString([a, b]), w)
+        for a, b, w in strokes_of(ctx, underlay=True)
+        if 3 <= w / style.pen <= 6
+    ]
+    strips = [g for reason, g in ctx.doubtful if reason == "unhatched_strip"]
+    if strips:
+        ink = [g for g, _ in gray], [LineString([a, b]) for a, b, _ in own]
+        strips = [g for g in strips if not _next_door(g, *ink)]
+    edge = union_all([walls, *strips])
+
+    def outlined(support: BaseGeometry) -> tuple[Polygon | None, bool, list[Polygon]]:
+        best, contact = stable_outline(
+            lines, window, support, round_pens=round_pens, medium=medium, max_gap=_MAX_GAP_MM / k
         )
-        if closed is not None:
-            outer, borrowed = closed
-    ctx.log["hatch_far_contours"] = _settle(layers, outer, net, k)
+        if best is None:
+            closed = closed_by_underlay(
+                lines, gray, window, support, round_pens=round_pens, max_run=_UNDERLAY_MAX_MM / k
+            )
+            if closed is not None:
+                return closed[0], False, closed[1]
+        return best, contact, []
+
+    outer, rescued, borrowed = outlined(edge)
+    labels = _thickness_labels(ctx) if outer is None and round_pens else []
+
+    def labelled_by(pens: Sequence[tuple[LineString, float]]) -> list[Polygon]:
+        return plates(pens, labels, walls, window, k, steps=_STEPS, share=_MAX_WINDOW_SHARE)
+
+    # Контур всего этажа, замкнутый средней линией, важнее отдельной зоны с подписью.
+    shown = (
+        unconfirmed_outline(lines, _near(medium, window), window, edge)
+        if outer is None and round_pens
+        else None
+    )
+    # Шахта и лестница, вынутые из стен плана, — место того же здания. Контур, который накрывает
+    # нужную долю только вместе с ними, плиты не доказывает: его место показать.
+    voids = [g for g in ctx.voids if window.covers(g) and g.distance(walls) <= _TOUCH_PT]
+    if outer is None and shown is None and voids:
+        shown = outlined(union_all([edge, *voids]))[0]
+    labelled = labelled_by(lines)
+    if shown is not None and union_all(labelled).area < 0.9 * shown.area:
+        labelled = []
+    known = outer if outer is not None else union_all(labelled) if labelled else None
+    ctx.log["hatch_far_contours"] = _settle(layers, known, net, k)
     result = [El(f"v{i}", "vertical", shape) for i, shape in enumerate(layers.vertical, 1)]
     result.extend(
         El(f"r{i}", "review", f.shape, {"reason": f.reason}) for i, f in enumerate(layers.review, 1)
@@ -599,18 +888,24 @@ def extract(ctx: Ctx, plan: Plan, k: float) -> list[El]:
     if ctx.log.get("mixed_hatch_step"):
         ctx.log["line_warning"] = "mixed_hatch_step"
     if outer is None:
-        ctx.log["line_warning"] = "unstable_perimeter"
-        shown = unconfirmed_outline(lines, medium, window, edge) if round_pens else None
-        if shown is not None:
-            # Плиты в результате нет: полосы вдоль края видны в спорных и в объём не идут.
-            rim, gaps = shown
-            result.append(
-                El("e0", "review", rim.exterior.buffer(1), {"reason": "slab_unconfirmed"})
-            )
-            result.extend(
-                El(f"e{i}", "review", g, {"reason": "slab_edge_gap"}) for i, g in enumerate(gaps, 1)
-            )
-        return result
+        ctx.log["line_warning"] = "labelled_plates" if labelled else "unstable_perimeter"
+        if labelled:
+            cover = union_all(labelled)
+            for el in result:
+                if el.cls == "vertical" and el.geom.difference(cover).area > 0.05 * el.geom.area:
+                    el.details["outside"] = True
+            for i, plate in enumerate(labelled, 1):
+                result = _once(result, _plate(ctx, plate, walls, k, i))
+            return result
+        if shown is None and not round_pens:
+            return result
+        ink = union_all([g for g, _ in lines]).buffer(1)
+        if shown is None:
+            # У соседнего здания край начерчен средним пером: область обязана вместить стены.
+            drawn = labelled_by(_near([*lines, *medium], window))
+            shown = next((g for g in drawn if g.intersection(edge).area >= 0.95 * edge.area), None)
+            ink = ink.union(walls.buffer(1))
+        return [*result, *_shown_edge(shown, ink)] if shown is not None else result
     if rescued:
         ctx.log["line_warning"] = "contact_perimeter"
     if borrowed:
@@ -622,32 +917,21 @@ def extract(ctx: Ctx, plan: Plan, k: float) -> list[El]:
         if el.cls == "vertical" and el.geom.difference(outer).area > 0.05 * el.geom.area:
             el.details["outside"] = True
     marked, pits, unsure = _openings(ctx, strokes, walls, outer, k)
-    result.extend(
+    added = [
         El(f"p{i}", "review", shape, {"reason": "pit_or_opening"})
         for i, shape in enumerate(pits, 1)
-    )
+    ]
     # Два знака на одной шахте дают один вырез, иначе число колец не сойдётся и плита пропадёт.
     holes = polygons_of(union_all(marked))
     slab = outer.difference(union_all(holes))
     if isinstance(slab, Polygon) and slab.is_valid and len(slab.interiors) == len(holes):
-        # Ниша со знаком у стены стала отверстием плиты: второй раз, спорной, она не нужна.
-        cut = union_all(holes)
-        result = [
-            el
-            for el in result
-            if el.details.get("reason") != "opening_mark"
-            or el.geom.intersection(cut).area < 0.9 * el.geom.area
-        ]
-        result.append(El("s1", SLAB, slab, {"perimeter": "line_candidate"}))
-        result.extend(El(f"h{i}", SLAB_HOLE, h) for i, h in enumerate(holes, 1))
+        added.append(El("s1", SLAB, slab, {"perimeter": "line_candidate"}))
+        added.extend(El(f"h{i}", SLAB_HOLE, h) for i, h in enumerate(holes, 1))
     else:
         # Плиты нет из-за вырезов: это важнее сведений о периметре. Сами вырезы не теряем.
         ctx.log["line_warning"] = "slab_holes_conflict"
         unsure = [*holes, *unsure]
-    niches = union_all([el.geom for el in result if el.details.get("reason") == "opening_mark"])
-    unsure = [g for g in unsure if niches.intersection(g).area < 0.9 * g.area]
-    result.extend(
-        El(f"u{i}", "review", shape, {"reason": "opening_unconfirmed"})
-        for i, shape in enumerate(unsure, 1)
+    added.extend(
+        El(f"u{i}", "review", shape, {"reason": OPENING}) for i, shape in enumerate(unsure, 1)
     )
-    return result
+    return _once(result, added)

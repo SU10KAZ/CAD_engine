@@ -127,6 +127,9 @@ class Capital:
     vertical_m2: float | None = None
     slab_mm: int | None = None
     extra_m3: float | None = None
+    # Капитель по марке: сечение взято из ведомости элементов на этой странице тома.
+    mark: str | None = None
+    schedule_page: int | None = None
 
     @property
     def accepted(self) -> bool:
@@ -148,6 +151,8 @@ class Capital:
             "vertical_m2": None if self.vertical_m2 is None else round(self.vertical_m2, 4),
             "slab_mm": self.slab_mm,
             "extra_m3": None if self.extra_m3 is None else round(self.extra_m3, 4),
+            **({} if self.mark is None else {"mark": self.mark,
+                                             "schedule_page": self.schedule_page}),
         }
 
 

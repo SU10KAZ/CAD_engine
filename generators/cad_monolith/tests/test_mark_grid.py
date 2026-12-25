@@ -64,8 +64,9 @@ def _plan(
     return paths, words
 
 
-def _grid(paths: list[Path], words: list[Word]) -> MarkGrid | Refusal:
-    return mark_grid.locate(mark_grid.marks(words, mark_grid.rings(paths), CLIP), paths, CLIP, P)
+def _grid(paths: list[Path], words: list[Word], *, solo: bool = False) -> MarkGrid | Refusal:
+    found = mark_grid.marks(words, mark_grid.rings(paths), CLIP)
+    return mark_grid.locate(found, paths, CLIP, P, solo=solo)
 
 
 def test_local_marks_with_foreign_neighbours_make_one_grid() -> None:
@@ -231,3 +232,21 @@ def test_candidate_is_replaced_only_when_regular_grid_is_unconfirmed() -> None:
     assert got["axes"] == {"x_pt": XS, "y_pt": YS, "rotation_deg": 0}
     assert got["mark_grid"] == {"replaced": "нет ряда", "loose_marks": []}
     assert mark_grid.confirmed(got)
+
+
+def test_short_axis_starting_at_a_lone_mark_is_enough_when_long() -> None:
+    short = {"1п": 300.0, "2п": 480.0, "3п": 560.0}
+    paths, words = _plan(short, length=260.0)
+    assert isinstance(_grid(paths, words), Refusal)
+    grid = _grid(paths, words, solo=True)
+    assert isinstance(grid, MarkGrid) and grid.x == short and grid.y == YS
+
+
+def test_line_that_does_not_reach_the_lone_mark_proves_nothing() -> None:
+    paths: list[Path] = []
+    words: list[Word] = []
+    for label, x in {"1п": 300.0, "2п": 480.0, "3п": 560.0}.items():
+        paths += [*_ring(x, TOP), _line((x, TOP+4*R), (x, TOP+4*R+300.0))]
+        words.append(_word(x, TOP, label))
+    refusal = _grid(paths, words, solo=True)
+    assert isinstance(refusal, Refusal) and refusal.reason == "no_local_marks"
