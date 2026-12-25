@@ -24,11 +24,13 @@ from cad_eom.checks import wall_crossings
 from cad_eom.model import Poly, Result
 from cad_eom.panels import door_groups, mark_offsets, panel_quota
 from cad_eom.params import DEFAULT_PARAMS_PATH, load_params
+from cad_eom.pipeline import Args, _validate
 from cad_eom.riser_room import near_groups, riser_marks, riser_walls, use_wall
 from cad_eom.site import RoomWords, Site, living_rooms
 from cad_eom.ss import riser_row
 from cad_eom.walls import Spot, clash
 from cad_mep import levels, rooms, route
+from cad_mep.errors import MepError
 from cad_mep.plan import build_plan_model, open_plan
 from tests import synth
 
@@ -214,6 +216,64 @@ def test_groups_differ_by_one_at_most_and_cover_everyone() -> None:
         assert sorted(a for g in groups for a in g) == sorted(doors)
     assert door_groups({(1, 1): 0.0}, [1], 2) in ([[1], []], [[], [1]]), "щитов больше квартир"
     assert door_groups({}, [], 2) == [[], []]
+
+
+def test_given_sizes_keep_neighbours_together_and_put_the_big_group_where_it_is_tighter() -> None:
+    # восемь дверей: пять тесно слева, три редко справа — пятёрка слева; зеркально — справа
+    xs = [0.0, 1000.0, 2000.0, 3000.0, 4000.0, 9000.0, 12000.0, 15000.0]
+    left = {i: (x, "юг") for i, x in enumerate(xs, 1)}
+    right = {i: (15000.0 - x, "юг") for i, x in enumerate(xs, 1)}
+    for doors in (left, right):
+        for sizes in ([5, 3], [3, 5]):
+            groups = door_groups(_far(doors), list(doors), 2, sizes)
+            assert sorted(sorted(g) for g in groups) == [[1, 2, 3, 4, 5], [6, 7, 8]]
+    even = door_groups(_far(left), list(left), 2)
+    assert sorted(sorted(g) for g in even) == [[1, 2, 3, 4], [5, 6, 7, 8]], "без sizes — поровну"
+
+
+def test_the_split_of_the_operator_reaches_the_panels(tmp_path: Path) -> None:
+    """В нише 4 квартиры: 3+1 сходится."""
+    b = _build(tmp_path, _write(tmp_path), "--floor-panels", "2", "--floor-panel-apts", "3,1")
+    assert sorted(p["apartments_count"] for p in b.panels) == [1, 3]
+    assert "panel_split_not_applied" not in b.codes()
+    assert b.cand["provenance"]["floor_panel_apts"] == [3, 1]
+
+
+@pytest.mark.parametrize("split", ["5,3", "2,1,1,1"])
+def test_a_split_that_does_not_fit_leaves_the_even_one_with_a_remark(
+    tmp_path: Path, split: str
+) -> None:
+    """Сумма не та: в нише 4 квартиры, задано 8 или 5."""
+    count = str(len(split.split(",")))
+    files = _write(tmp_path)
+    b = _build(tmp_path, files, "--floor-panels", count, "--floor-panel-apts", split)
+    counts = [p["apartments_count"] for p in b.panels]
+    assert sum(counts) == 4 and max(counts) - min(counts) <= 1
+    assert "panel_split_not_applied" in b.codes()
+
+
+@pytest.mark.parametrize(
+    ("panels", "split"), [(None, (5, 3)), (3, (5, 3)), (2, (8, 0)), (2, (13, 1))]
+)
+def test_a_wrong_split_is_an_input_error(
+    tmp_path: Path, panels: int | None, split: tuple[int, ...]
+) -> None:
+    nowhere = tmp_path / "нет"
+    args = Args(
+        nowhere,
+        0,
+        nowhere,
+        nowhere,
+        nowhere,
+        None,
+        nowhere,
+        FOLDER,
+        floor_panels=panels,
+        floor_panel_apts=split,
+    )
+    with pytest.raises(MepError) as err:
+        _validate(args)
+    assert err.value.code == "floor_panels_invalid"
 
 
 # ---------- где стоят

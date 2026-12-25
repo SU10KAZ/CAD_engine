@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations, pairwise
 
@@ -148,26 +148,46 @@ def panel_quota(loads: Sequence[int], count: int | None, cap: int) -> list[int]:
     return out
 
 
+def _orders(sizes: Sequence[int]) -> Iterator[tuple[int, ...]]:
+    """Разные расстановки размеров, от больших к меньшим; повторы не перебираются."""
+    if not sizes:
+        yield ()
+    for first in sorted(set(sizes), reverse=True):
+        rest = list(sizes)
+        rest.remove(first)
+        for tail in _orders(rest):
+            yield (first, *tail)
+
+
 def door_groups(
-    far: Mapping[tuple[int, int], float], doors: Sequence[int], k: int
+    far: Mapping[tuple[int, int], float],
+    doors: Sequence[int],
+    k: int,
+    sizes: Sequence[int] | None = None,
 ) -> list[list[int]]:
     """Квартиры ниши — на k групп поровну (разница не больше одной), соседние двери вместе.
 
     far — расстояние по коридору между дверями. Двери выстраиваются вдоль коридора — по разности
     расстояний до двух самых далёких друг от друга, — группы берутся подряд; кому достаётся лишняя
     квартира, решает сумма расстояний внутри групп.
+    sizes — размеры групп, заданные человеком (k чисел, в сумме все двери): тогда не поровну, а
+    какой группе какой размер, решает та же сумма.
     """
     order = sorted(doors)
     if len(order) > 1:
         a, b = max(combinations(order, 2), key=lambda q: far[q])
         order.sort(key=lambda d: (far[d, a] - far[d, b], d))
     small, extra = divmod(len(order), k)
+    variants: Iterable[tuple[int, ...]] = (
+        (tuple(small + (g in big) for g in range(k)) for big in combinations(range(k), extra))
+        if sizes is None
+        else _orders(sizes)
+    )
     best: tuple[float, list[list[int]]] | None = None
-    for big in combinations(range(k), extra):
+    for variant in variants:
         groups: list[list[int]] = []
         i = 0
-        for g in range(k):
-            size = small + (g in big)
+        for size in variant:
             groups.append(order[i : i + size])
             i += size
         cost = sum(far[q] for g in groups for q in combinations(g, 2))
@@ -201,9 +221,12 @@ def floor_panels(
     res: Result,
     count: int | None = None,
     width_mm: int | None = None,
+    apts: Sequence[int] | None = None,
 ) -> list[Niche]:
     """Ниши шахт ЭО и щиты в них. count — щитов на этаже (столько, сколько квартирных стояков
-    приходит на этаж по схеме ВРУ), width_mm — ширина корпуса; оба задаёт человек."""
+    приходит на этаж по схеме ВРУ), width_mm — ширина корпуса, apts — квартир на каждом щите по
+    нагрузке стояков; всё задаёт человек. apts действует, когда ниша с квартирами одна и числа
+    сходятся с её щитами и квартирами, иначе деление поровну с замечанием."""
     p = s.p
     niches = _niches(s, res)
     _nearest(s, ents, niches)
@@ -238,9 +261,25 @@ def floor_panels(
     cap = p.count("panel_floor_max_apts")
     quota = panel_quota([len(nc.apts) for nc in niches], count, cap)
     name = p.text("panel_floor_name")
+    sizes = None
+    if apts is not None:
+        loaded = [(nc, n) for nc, n in zip(niches, quota, strict=True) if nc.apts]
+        if len(loaded) == 1 and (len(apts), sum(apts)) == (loaded[0][1], len(loaded[0][0].apts)):
+            sizes = apts
+        else:
+            fact = (
+                f"в нише {len(loaded[0][0].apts)} квартир и {loaded[0][1]} щитов"
+                if len(loaded) == 1
+                else f"ниш с квартирами {len(loaded)}, а нужна одна"
+            )
+            res.issue(
+                "panel_split_not_applied",
+                f"деление квартир не применено: задано {'+'.join(map(str, apts))}, {fact}; "
+                "квартиры поделены поровну",
+            )
     rows: list[_Row] = []
     for nc, n in zip(niches, quota, strict=True):
-        groups = door_groups(_door_far(s, ents, nc.apts), nc.apts, n) if n > 1 else [nc.apts]
+        groups = door_groups(_door_far(s, ents, nc.apts), nc.apts, n, sizes) if n > 1 else [nc.apts]
         rows.append(_row(s, nc, groups, width_mm))
     k = 0
     for row, place in zip(rows, _settle(s, rows, res), strict=True):

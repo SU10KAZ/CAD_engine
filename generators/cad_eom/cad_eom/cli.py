@@ -28,6 +28,10 @@ def fail(code: str, message: str) -> None:
     sys.stderr.write(json.dumps({"code": code, "message": message}, ensure_ascii=False) + "\n")
 
 
+def _int_list(text: str) -> tuple[int, ...]:
+    return tuple(int(v) for v in text.split(","))
+
+
 def _parser() -> argparse.ArgumentParser:
     p = JsonArgumentParser(prog="run_eom.py", description="ЭОМ и СС «без отделки» по плану этажа")
     p.add_argument("--pdf", type=Path, required=True)
@@ -49,6 +53,12 @@ def _parser() -> argparse.ArgumentParser:
         help="щитов на этаже: по одному на квартирный стояк, по схеме ВРУ",
     )
     p.add_argument("--floor-panel-width-mm", type=int, default=None, help="ширина корпуса щита")
+    p.add_argument(
+        "--floor-panel-apts",
+        type=_int_list,
+        default=None,
+        help="квартир на каждом щите через запятую (5,3), по нагрузке стояков схемы ВРУ",
+    )
     p.add_argument("--approval-id", default=None)
     p.add_argument(
         "--mep-routes3d",
@@ -78,6 +88,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mep_routes3d=ns.mep_routes3d,
         floor_panels=ns.floor_panels,
         floor_panel_width_mm=ns.floor_panel_width_mm,
+        floor_panel_apts=ns.floor_panel_apts,
     )
     started = time.monotonic()
     try:

@@ -29,6 +29,7 @@ from cad_mep.plan import PlanInput, build_plan_model, open_plan
 HEIGHT_MIN_MM = 2000
 HEIGHT_MAX_MM = 6000
 FLOOR_PANELS_MIN, FLOOR_PANELS_MAX = 1, 12
+APTS_PER_PANEL_MIN, APTS_PER_PANEL_MAX = 1, 12
 PANEL_WIDTH_MIN_MM, PANEL_WIDTH_MAX_MM = 300, 1500
 MEP_ROUTES3D_SCHEMA = "cad_mep_routes3d.v1"
 
@@ -56,6 +57,8 @@ class Args:
     # минимум по пределу квартир на щит с замечанием и ширина из таблицы параметров
     floor_panels: int | None = None
     floor_panel_width_mm: int | None = None
+    # квартир на каждом щите по нагрузке стояков схемы ВРУ; None — поровну
+    floor_panel_apts: tuple[int, ...] | None = None
 
 
 def sha256_file(path: Path) -> str:
@@ -78,6 +81,18 @@ def _validate(args: Args) -> None:
     ):
         if value is not None and not (lo <= value <= hi):
             raise MepError("floor_panels_invalid", f"{what} {value} вне {lo}…{hi}", EXIT_INPUT)
+    split = args.floor_panel_apts
+    if split is not None and (
+        args.floor_panels is None
+        or len(split) != args.floor_panels
+        or not all(APTS_PER_PANEL_MIN <= n <= APTS_PER_PANEL_MAX for n in split)
+    ):
+        raise MepError(
+            "floor_panels_invalid",
+            f"квартир на щитах {','.join(map(str, split))}: нужно по числу на каждый щит "
+            f"(--floor-panels), каждое {APTS_PER_PANEL_MIN}…{APTS_PER_PANEL_MAX}",
+            EXIT_INPUT,
+        )
     levels.validate_slab(args.slab_thickness_mm)
     levels.validate_clear(args.clear_height_mm, args.slab_thickness_mm)
     elevation = args.floor_elevation_mm
@@ -143,7 +158,9 @@ def generate(args: Args) -> JsonObj:
     res = Result()
     shift: Pt = (plan.fx0, plan.fy0)
     ents = entries(s, res)
-    niches = floor_panels(s, ents, res, args.floor_panels, args.floor_panel_width_mm)
+    niches = floor_panels(
+        s, ents, res, args.floor_panels, args.floor_panel_width_mm, args.floor_panel_apts
+    )
     place_cabinets(s, niches, res)
     eo = Eo(s, ents, niches, res)
     eo.floor_panel_devices()
@@ -224,6 +241,9 @@ def generate(args: Args) -> JsonObj:
         "approval_id": args.approval_id,
         "floor_panels": args.floor_panels,
         "floor_panel_width_mm": args.floor_panel_width_mm,
+        "floor_panel_apts": (
+            list(args.floor_panel_apts) if args.floor_panel_apts is not None else None
+        ),
         "mep_routes3d_sha256": sha256_file(args.mep_routes3d) if args.mep_routes3d else None,
         "eom_routes_dxf_sha256": dxf_sha,
         "params": p.dump(),
@@ -366,7 +386,7 @@ DECISIONS: list[dict[str, object]] = [
         "name": "decision.panel_floor",
         "value": "по одному ЩЭ на квартирный стояк",
         "unit": "",
-        "note": "число щитов задаёт человек по схеме ВРУ, не задано — минимум по panel_floor_max_apts с замечанием; шахты ЭО в МОП ближе panel_shaft_cluster_mm — одна ниша; несколько щитов ниши — у меток стояков ЭО с шагом не меньше ширины щита, иначе вплотную посередине ниши; квартиры — по ближайшей по пути через МОП нише и поровну между её щитами, соседние двери вместе",
+        "note": "число щитов задаёт человек по схеме ВРУ, не задано — минимум по panel_floor_max_apts с замечанием; шахты ЭО в МОП ближе panel_shaft_cluster_mm — одна ниша; несколько щитов ниши — у меток стояков ЭО с шагом не меньше ширины щита, иначе вплотную посередине ниши; квартиры — по ближайшей по пути через МОП нише и поровну между её щитами (деление может задать человек по нагрузке стояков схемы ВРУ), соседние двери вместе",
     },
     {
         "name": "decision.panel_shell",
