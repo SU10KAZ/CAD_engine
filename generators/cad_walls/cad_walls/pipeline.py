@@ -83,6 +83,8 @@ class Args:
     frame: tuple[float, float, float] | None = None
     # замечания проверяющего к виду (quantor.cad_walls_hints.v1, v1.26); None — результат прежний
     hints: Path | None = None
+    # вид на листе единственный: кровля читается по всей странице, а не по виду (v1.33)
+    sole_view: bool = False
 
 
 def _r(x: float) -> float:
@@ -701,8 +703,13 @@ class _Plan:
     marks: list[levels_mod.PlanMark]
     zero: int | None
     facets: list[BaseGeometry]
-    slopes: list[roof_mod.SlopeLabel]
     roof_sheet: bool
+    # для кровли: при единственном виде — со всей страницы, иначе те же, что у `levels`
+    roof_marks: list[levels_mod.PlanMark]
+    roof_facets: list[BaseGeometry]
+    slopes: list[roof_mod.SlopeLabel]
+    # подписи уклона страницы вне вида: при нескольких видах участок мог остаться непрочитанным
+    slopes_outside: int
     # обводки и прямоугольник вида для участков кровли по линиям; читаются, когда есть что искать
     strokes: roof_lines.Strokes | None
     bounds: roof_lines.Bounds | None
@@ -711,7 +718,12 @@ class _Plan:
 def _read_plan(
     args: Args, params: Params, heights: dict[str, object], axes: dict[str, object]
 ) -> _Plan | None:
-    """Знаки отметок, скаты и подписи уклона вида; без PDF — None."""
+    """Знаки отметок, скаты и подписи уклона вида; без PDF — None.
+
+    Рамка вида строится по содержимому DXF, а сетка осей её расширяет только прямыми осями:
+    повёрнутое крыло кровли остаётся за зоной. Поэтому при `args.sole_view` блок `roof` читает всю
+    страницу; `levels` остаётся на зоне вида.
+    """
     if args.pdf is None or args.page is None:
         return None
     try:
@@ -726,14 +738,31 @@ def _read_plan(
         marks, zero = levels_mod.read_marks(page, params, zone)
         roof_sheet = _title_kind(heights) in ROOF_KINDS
         facets = levels_mod.read_facets(page, zone, params) if roof_sheet else []
-        slopes = roof_mod.read_slopes(page, zone, params) if roof_sheet else []
+        roof_zone = None if args.sole_view else zone
+        roof_marks, roof_facets = marks, facets
+        if roof_sheet and roof_zone != zone:
+            roof_marks, _ = levels_mod.read_marks(page, params, roof_zone)
+            roof_facets = levels_mod.read_facets(page, roof_zone, params)
+        slopes = roof_mod.read_slopes(page, roof_zone, params) if roof_sheet else []
+        outside = roof_mod.slopes_outside(page, roof_zone, params) if roof_sheet else 0
         strokes, bounds = None, None
         if slopes and args.frame is not None:
-            strokes = roof_lines.read_strokes(page, zone, params)
-            bounds = roof_lines.view_bounds(page, zone)
+            strokes = roof_lines.read_strokes(page, roof_zone, params)
+            bounds = roof_lines.view_bounds(page, roof_zone)
     finally:
         doc.close()
-    return _Plan(marks, zero, facets, slopes, roof_sheet, strokes, bounds)
+    return _Plan(
+        marks,
+        zero,
+        facets,
+        roof_sheet,
+        roof_marks,
+        roof_facets,
+        slopes,
+        outside,
+        strokes,
+        bounds,
+    )
 
 
 def _roof(args: Args, params: Params, plan: _Plan | None, issues: list[Issue]) -> dict[str, object]:
@@ -748,14 +777,26 @@ def _roof(args: Args, params: Params, plan: _Plan | None, issues: list[Issue]) -
         )
     frame = None if args.frame is None else levels_mod.Frame(*args.frame)
     try:
-        return roof_mod.build_roof(
-            plan.facets, plan.slopes, plan.marks, frame, params, plan.strokes, plan.bounds
+        out = roof_mod.build_roof(
+            plan.roof_facets,
+            plan.slopes,
+            plan.roof_marks,
+            frame,
+            params,
+            plan.strokes,
+            plan.bounds,
         )
     except GEOSException as exc:
         issues.append(Issue("roof_failed", f"участки кровли не построены (сбой геометрии: {exc})"))
         out = roof_mod.empty(roof_mod.STATUS_MISSING, "сбой геометрии: участки кровли не построены")
         out["slopes_total"] = out["slopes_unplaced"] = len(plan.slopes)
-        return out
+    if plan.slopes_outside:
+        out["slopes_outside_view"] = plan.slopes_outside
+        out["message"] = (
+            f"{out['message']}; подписей уклона вне рамки вида: {plan.slopes_outside} — "
+            "проверьте, что они относятся к другому виду"
+        )
+    return out
 
 
 def _levels(

@@ -80,6 +80,14 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--sole-view",
+        action="store_true",
+        help=(
+            "вид на листе единственный: на листе кровли блок roof читается по всей странице, а не "
+            "по --view-zone; блок levels и остальные ключи не меняются"
+        ),
+    )
+    p.add_argument(
         "--frame",
         default=None,
         metavar="OX,OY,K",
@@ -124,6 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 control=ns.control,
                 frame=frame,
                 hints=ns.hints,
+                sole_view=ns.sole_view,
             )
         )
     except WallsError as exc:

@@ -179,6 +179,15 @@ def read_slopes(
     return out[:MAX_MARKS]
 
 
+def slopes_outside(
+    page: pymupdf.Page, view_zone: tuple[float, float, float, float] | None, p: Params
+) -> int:
+    """Сколько подписей уклона страницы лежит вне вида (v1.33); вид — вся страница — 0."""
+    if view_zone is None:
+        return 0
+    return sum(not _in_zone(s.x_pt, s.y_pt, view_zone) for s in read_slopes(page, None, p))
+
+
 Edge = tuple[float, float, float, float]
 
 
@@ -347,6 +356,7 @@ def empty(status: str, message: str) -> dict[str, object]:
         "rejected": [],
         "slopes_total": 0,
         "slopes_unplaced": 0,
+        "slopes_outside_view": 0,
         "area_mm2": 0,
     }
 
@@ -460,5 +470,6 @@ def build_roof(
         "rejected": rejected,
         "slopes_total": len(slopes),
         "slopes_unplaced": len(unplaced),
+        "slopes_outside_view": 0,
         "area_mm2": total,
     }
