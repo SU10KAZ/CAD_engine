@@ -24,9 +24,12 @@ from cad_monolith import (
     axis_markers,
     geometry_source,
     line_plans,
+    line_views,
     mark_grid,
     page_cache,
     plan_masks,
+    ray_grid,
+    zone_beams,
 )
 from cad_monolith.axes import (
     Axes,
@@ -66,6 +69,20 @@ STATUS_ERROR = "error"
 _COMBINED_TITLE_RE: Final = re.compile(
     r"План\s+пл[иа]ты\s+и\s+(?:схема\s+)?вертикальных\s+элементов", re.IGNORECASE
 )
+_SCHEME_TITLE_RE: Final = re.compile(
+    r"Схема\s+расположения\s+несущих\s+конструкций\b(?!\s+(?:покрыт|перекрыт))", re.IGNORECASE
+)
+# Перед названием допустима только часть здания: «Корпус 4. », «Подземная автостоянка - ».
+# «см.», номер примечания, «Лист 5.» или кавычка означают ссылку на другой лист.
+_BUILDING_PART: Final = re.compile(
+    r"(?:(?:(?:жил|подземн|надземн)\w+\s+)?"
+    r"(?:корпус|секци|пристро|блок|здани|дом|строени|стилобат|автостоянк|парковк|паркинг)\w{0,3}"
+    r"(?:(?:\s+и\s+|\s*№\s*|\s*,\s*|\s+)(?:\d[\w/-]{0,5}|[А-ЯA-Z]\b)){0,4}"
+    r"\s*[.,:–—-]?\s*){0,2}",
+    re.IGNORECASE,
+)
+_SAME_SIZE: Final = 0.9  # разброс кегля заголовков одного уровня на листе
+_LARGER: Final = 1.1  # следующий уровень: название против строки перечня или штампа
 _FALLBACK_TITLES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (re.compile(r"План\s+фундамент?ной\s+плиты", re.IGNORECASE), "foundation"),
     (re.compile(r"План\s+фундаметной\s+плиты", re.IGNORECASE), "foundation"),
@@ -110,6 +127,29 @@ _FRAGMENT_TITLES = (
 )
 _INDEX_TITLE = re.compile(r"^Ведомость\s+(?:графической\s+части|рабочих\s+чертежей)\b", re.I)
 
+# Лист содержания перечисляет названия схем всего тома: такое название плана не доказывает.
+_CONTINUED = r"(?:\s*\((?:начало|продолжение|окончание)\))"
+_CONTENTS_TITLE = re.compile(
+    r"^Содержание(?:\s+(?:тома|раздела|подраздела|части|книги|альбома|комплекта)"
+    rf"(?:\s+№?\s*[\w.-]{{1,12}}){{0,2}}{_CONTINUED}?|{_CONTINUED})$",
+    re.I,
+)
+# Те же перечни бывают на листе с чертежом, а «Содержание» — графой таблицы изменений.
+_LISTING_TITLE = re.compile(
+    r"^(?:Содержание|Общие\s+данные|Состав\s+(?:проектной|рабочей)\s+документации"
+    r"|Ведомость\s+(?:графической\s+части|рабочих\s+чертежей|основных\s+комплектов)"
+    rf"(?:\s+(?:основного|рабочих)\s+[\w\s.-]{{1,40}})?){_CONTINUED}?$",
+    re.I,
+)
+
+
+def _listed(sizes: Sequence[float], heading: float) -> bool:
+    """Названия схем — строки перечня: мельче его заголовка либо вровень с ним и между собой."""
+    largest = max(sizes)
+    if largest > _LARGER * heading:
+        return False
+    return largest < _SAME_SIZE * heading or largest <= _LARGER * min(sizes)
+
 
 def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
     """Тип листа по названию: vertical / horizontal / foundation / combined / None."""
@@ -120,6 +160,9 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
     fallback_cands: list[tuple[float, str, str]] = []
     fragments: list[tuple[float, str, str]] = []
     index = False
+    listing = 0.0
+    references = 0
+    contents = any(_CONTENTS_TITLE.match(t.strip()) for t in page_cache.text(page).splitlines())
 
     flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
     for b in page_cache.blocks(page, flags=flags):
@@ -131,12 +174,20 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
             size = max(s["size"] for s in spans)
             if _INDEX_TITLE.match(t):
                 index = True
+            if _LISTING_TITLE.match(t):
+                listing = max(listing, size)
             for pattern, kind in _FRAGMENT_TITLES:
                 if pattern.match(t):
                     fragments.append((size, t, kind))
                     break
-            if _COMBINED_TITLE_RE.search(t):
-                combined_cands.append((size, t))
+            named = _COMBINED_TITLE_RE.search(t)
+            if named is None and not contents:
+                named = _SCHEME_TITLE_RE.search(t)
+            if named is not None:
+                if _BUILDING_PART.fullmatch(t, 0, named.start()):
+                    combined_cands.append((size, t))
+                else:
+                    references += 1
                 continue
             m = rx.search(t)
             if m:
@@ -147,8 +198,13 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
                     fallback_cands.append((size, t, fkind))
                     break
 
-    if index and len(combined_cands) + len(cands) + len(fallback_cands) + len(fragments) >= 3:
+    others = [size for size, *_ in (*cands, *fallback_cands, *fragments)]
+    if index and len(combined_cands) + references + len(others) >= 3:
         return None, None
+    if combined_cands and listing and _listed([size for size, _ in combined_cands], listing):
+        combined_cands = []
+    least = _SAME_SIZE * max(others, default=0.0)
+    combined_cands = [found for found in combined_cands if found[0] >= least]
     if combined_cands:
         _, title = max(combined_cands)
         return "combined", title
@@ -409,6 +465,8 @@ def process_page(
                 rec["sheet"]["mode"] = "vector_hatch"
                 line_ctx = Ctx(page, p, page_cache.drawings(page), plan.window, k, None)
                 items = line_plans.extract(line_ctx, plan, k)
+                if plan.style and items and not conflict:
+                    items = [*items, *zone_beams.extract(line_ctx, items, plan.style.pen, k)]
                 page_diag.update(line_ctx.log)
             if conflict:
                 # Полоса по краю кровли может оказаться парапетом. Сохраняем
@@ -629,7 +687,7 @@ def process_page(
 
 def _region_page(
     page: pymupdf.Page, number: int, p: Params, regions: Sequence[Region],
-) -> dict[str, object]:
+) -> dict[str, Any]:
     drawings = page_cache.drawings(page, extended=True)
     rings = axis_markers.circles(drawings)
 
@@ -694,7 +752,14 @@ def _region_page(
         candidates.append(candidate)
 
     mark_rings: list[mark_grid.Ring] | None = None
-    for i, bounds in enumerate(regions):
+    regular = True
+    for i, solo in [(i, solo) for solo in (False, True) for i in range(len(regions))]:
+        bounds = regions[i]
+        if solo and i == 0:
+            regular = any(c["axes"] is not None for c in candidates)
+        # Короткие оси маленьких планов — только на листе, где сетки нет ни у одного вида.
+        if solo and regular:
+            break
         # Запасной путь только после отказа штатного чтения: марки местных осей со своей линией.
         if mark_grid.confirmed(candidates[i]):
             continue
@@ -706,11 +771,31 @@ def _region_page(
         clip = visual * page.derotation_matrix
         area = (clip.x0, clip.y0, clip.x1, clip.y1)
         local = mark_grid.locate(
-            mark_grid.marks(plan_words(page, bounds), mark_rings, area), drawings, area, p)
+            mark_grid.marks(plan_words(page, bounds), mark_rings, area), drawings, area, p,
+            solo=solo)
         if isinstance(local, mark_grid.MarkGrid):
             candidates[i] = mark_grid.replace_candidate(candidates[i], local)
         elif local.reason not in ("no_local_marks", "few_marks"):
             candidates[i]["mark_grid_refusal"] = {"reason": local.reason, "details": local.details}
+    for i, bounds in enumerate(regions):
+        # Последний путь: у каждой марки своя линия, но она короткая или наклонная.
+        partial = candidates[i].get("mark_grid") or {}
+        if mark_rings is not None and (candidates[i]["axes"] is None or partial.get("loose_marks")):
+            clip = pymupdf.Rect(
+                bounds[0] * page.rect.width, bounds[1] * page.rect.height,
+                bounds[2] * page.rect.width, bounds[3] * page.rect.height,
+            ) * page.derotation_matrix
+            rays = ray_grid.locate(
+                mark_grid.marks(plan_words(page, bounds), mark_rings,
+                                (clip.x0, clip.y0, clip.x1, clip.y1)), drawings)
+            if isinstance(rays, ray_grid.RayGrid):
+                # Неполную сетку заменяет только та, что содержит все её оси.
+                if not set(candidates[i].get("line_confirmed_marks", [])) <= rays.labels:
+                    continue
+                candidates[i] = ray_grid.replace_candidate(candidates[i], rays)
+            elif rays.reason != "few_rays":
+                candidates[i]["ray_grid_refusal"] = {
+                    "reason": rays.reason, "details": rays.details}
 
     kind, title = sheet_kind(page, p)
     found = any(c["axes"] is not None for c in candidates)
@@ -745,11 +830,19 @@ def _safe_page(
     axes_only: bool = False,
     regions: Sequence[Region] | None = None,
     line_plans_by_page: Mapping[int, line_plans.Plan | None] | None = None,
+    partial_views: bool = False,
 ) -> dict[str, Any]:
     """Ошибка разбора листа — статус страницы `error`, остальные страницы разбираются."""
     try:
         if regions is not None:
-            return _region_page(doc[number - 1], number, p, regions)
+            rec = _region_page(doc[number - 1], number, p, regions)
+            views = line_views.region_views(doc[number - 1], p, regions, partial=partial_views)
+            if views is not None:
+                # Лист с несколькими линейными планами: сетку рамки даёт её план.
+                rec["diagnostics"] = {**rec["diagnostics"], **views}
+                if "region_candidates" in views:
+                    rec.update(status=STATUS_SCALE_UNCONFIRMED, axes=None)
+            return rec
         return process_page(
             doc,
             number,
@@ -787,6 +880,7 @@ def extract_pages(
     *,
     axes_only: bool = False,
     plan_regions_path: Path | None = None,
+    partial_views: bool = False,
 ) -> dict[str, Any]:
     regions = None
     if plan_regions_path is not None:
@@ -839,9 +933,15 @@ def extract_pages(
                 axes_only=axes_only,
                 regions=regions[n] if regions is not None else None,
                 line_plans_by_page=linear,
+                partial_views=partial_views,
             )
             for n in wanted
         ]
+        if known := line_views.families(doc, linear):
+            # Лист без единственного плана: штриховку его видов сверяют с листами тома.
+            for rec in out_pages:
+                if rec["page"] in linear and linear[rec["page"]] is None:
+                    rec["diagnostics"]["line_hatch"] = [f.out() for f in known]
         if render_overlay_dir is not None:
             for rec in out_pages:
                 render_sheet_overlay(doc, rec, render_overlay_dir)

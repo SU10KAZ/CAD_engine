@@ -254,7 +254,7 @@ def test_unconfirmed_edge_that_leaves_walls_outside_is_not_shown() -> None:
     window = box(-20, -20, 320, 320)
     inside, wing = box(100, 50, 200, 100), box(100, 250, 140, 270)
     shown = unconfirmed_outline(thick, medium, window, inside)
-    assert shown is not None and len(shown[1]) == 1
+    assert shown is not None and shown.area > 0.99 * 300 * 200
     assert unconfirmed_outline(thick, medium, window, union_all([inside, wing])) is None
 
 
@@ -281,3 +281,17 @@ def test_unhatched_strips_still_support_the_slab_outline(edge: Draw) -> None:
     found = sheet.of("review", "unhatched_strip")
     assert len(found) == 3
     assert union_all(found).intersection(union_all(sheet.of("vertical"))).area < 1
+
+
+@pytest.mark.parametrize(("color", "found"), [(GRAY, 1), ((0, 0, 0), 0)])
+def test_strip_drawn_by_the_underlay_does_not_bind_the_outline(
+    color: tuple[float, ...], found: int
+) -> None:
+    """Стена соседнего корпуса у края плиты — подложка; такая же своя полоса края требует."""
+    def strip(page: pymupdf.Page) -> None:
+        # Стена того же листа 210 мм задаёт толщину: полоса такой же толщины считается стеной.
+        _concrete(page, box(300, 200, 420, 206))
+        page.draw_rect(pymupdf.Rect(621.3, 182, 627.3, 618), color=color, width=1.08)
+    sheet = _sheet(strip)
+    assert len(sheet.of("review", "unhatched_strip")) == 1
+    assert len(sheet.of("slab")) == found

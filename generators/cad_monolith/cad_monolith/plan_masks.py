@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pymupdf
@@ -16,11 +16,14 @@ from shapely.geometry import Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
-from cad_monolith import page_cache
+from cad_monolith import page_cache, view_parts
 from cad_monolith.axes import Window
 from cad_monolith.capitals import Capital
 from cad_monolith.capitals import find as find_capitals
 from cad_monolith.context import Ctx
+from cad_monolith.contour_plates import contour_plates, foundation_fill
+from cad_monolith.edge_bridges import Twin, complete
+from cad_monolith.elements import El
 from cad_monolith.geom import polygons_of
 from cad_monolith.geometry_source import Paint, probe
 from cad_monolith.key_plan import KeyCorner, key_corner
@@ -44,6 +47,7 @@ from cad_monolith.raster_tiles import (
 )
 from cad_monolith.scale import ScaleInfo
 from cad_monolith.slab_pixels import Palette, mend_seams
+from cad_monolith.titled_views import marked_fill, named_uprights, only_plates
 from cad_monolith.vertical import run_hatch
 
 # Растр v0.14: в его пикселях заданы close_px/open_px и прежний отсев крапин.
@@ -135,6 +139,9 @@ class Layers:
     capitals: list[Capital] = field(default_factory=list)
     # Отказ поиска капителей. Маски вида от него не зависят.
     capital_note: str | None = None
+    # Участки толщины и балки: добавка к маскам вида, в плиту и спорные места не входят.
+    parts: list[El] = field(default_factory=list)
+    parts_log: dict[str, Any] = field(default_factory=dict)
     # Вертикали взяты из сплошной заливки по образцу условных обозначений.
     legend_fill: LegendFill | None = None
     # На виде две группы шагов штриховки: редкая отдана на проверку.
@@ -552,9 +559,14 @@ def separate(
 def extract(
     doc: pymupdf.Document, page: pymupdf.Page, win: Window, exclusions: Sequence[Window],
     grids: Sequence[Window], scales: Sequence[ScaleInfo], kind: str, params: Params,
-    profile: MaskProfile, *, axis_lines: AxisLines = (),
+    profile: MaskProfile, *, axis_lines: AxisLines = (), titled: bool = False,
+    twin: Twin | None = None,
 ) -> Layers:
-    """axis_lines — по каждой сетке позиции вертикальных (x) и горизонтальных (y) осей в pt."""
+    """axis_lines — по каждой сетке позиции вертикальных (x) и горизонтальных (y) осей в pt.
+
+    titled — тип вида прочитан с его собственного заголовка, легенды у вида нет.
+    twin — план вертикалей того же листа: он повторяет край плиты этого вида.
+    """
     if kind not in {"foundation","horizontal","vertical","combined"}:
         raise ValueError("unknown_kind")
     if not grids or len(grids) != len(scales):
@@ -576,8 +588,10 @@ def extract(
         raise ValueError("grid_outside_region")
     grid = unary_union([box(*w) for w in grids])
     q = probe(page,win)
-    result = Layers(q.source)
-    if q.source not in {"tiles", "single_raster", "mixed", "vector"} or q.unsupported:
+    # Линейный план плиты: заливок у вида нет вовсе, край начерчен.
+    source = "vector" if titled and q.source == "unknown" and not q.tile_count else q.source
+    result = Layers(source)
+    if source not in {"tiles", "single_raster", "mixed", "vector"} or q.unsupported:
         result.notes.append("unsupported_graphics")
         return result
     slabs: list[Polygon] = []
@@ -586,7 +600,7 @@ def extract(
     solid: LegendFill | None = None
     want_slab = kind != "vertical"
     want_vertical = kind in {"vertical","combined"}
-    if q.source != "vector":
+    if source != "vector":
         rate = _native_tile_px_per_pt(page, win)
         if (win[2]-win[0])*(win[3]-win[1])*rate**2 > 100_000_000:
             result.notes.append("raster_budget")
@@ -598,13 +612,18 @@ def extract(
             )
         if want_vertical:
             uprights = _vertical_tiles(doc,page,win,k,result.notes)
-    if q.source in {"vector", "mixed"}:
-        if want_vertical:
+    if source in {"vector", "mixed"}:
+        marked = (marked_fill(page, q.paints, allowed, k)
+                  if titled and want_vertical and source == "vector" else ([], []))
+        if marked[0]:
+            uprights.extend(marked[0])
+            doubtful.extend(("upright_unmarked", g) for g in marked[1])
+        elif want_vertical:
             ctx = Ctx(page,params,page_cache.drawings(page),win,k,None)
             candidates = run_hatch(ctx)
             if ctx.log.get("hatch_cover_median",0) < profile.hatch_density:
                 # Штриховки нет: сплошная заливка годится только с образцом в легенде.
-                solid = vertical_fill(page, q.paints, allowed) if q.source == "vector" else None
+                solid = vertical_fill(page, q.paints, allowed) if source == "vector" else None
                 if solid and solid.shapes:
                     result.legend_fill = solid
                     allowed = allowed.difference(solid.legend)
@@ -614,8 +633,11 @@ def extract(
             else:
                 vector = [part for c in candidates for part in _parts(c.poly)]
                 doubtful = ctx.doubtful
+                if titled:
+                    vector, loose = named_uprights(page, vector, allowed)
+                    doubtful = [*doubtful, *(("upright_unmarked", g) for g in loose)]
                 result.mixed_hatch = bool(ctx.log.get("mixed_hatch_step"))
-                if vector and q.source == "mixed":
+                if vector and source == "mixed":
                     if not uprights and "fallback_hatch" in result.notes:
                         result.notes.remove("fallback_hatch")
                     occupied = unary_union(vector)
@@ -624,22 +646,52 @@ def extract(
                             result.review.append(Fragment("vertical", "mixed_overlay", part))
                     uprights = [p for p in uprights if not p.intersects(occupied)]
                 uprights.extend(vector)
-        if want_slab and q.source == "vector":
+        if want_slab and source == "vector":
             # Тон образца вертикалей плитой уже не бывает: одна заливка — одна конструкция.
             upright = solid.tone if solid and solid.shapes else None
-            for paint in q.paints:
+            for paint in [] if titled else q.paints:
                 if profile.gray_min <= paint.gray <= profile.gray_max and paint.gray != upright:
                     slabs.extend(_parts(paint.shape))
+            if kind == "foundation" and not slabs:
+                slabs = foundation_fill(page, q.paints, win, allowed, k)
+            # Мелкие серые заливки плитой не станут: край ищется по образцу контура.
+            outlined = (contour_plates(page, win, allowed, k, titled=titled)
+                        if (titled or kind == "horizontal")
+                        and sum(g.area for g in slabs) < .1*grid.area
+                        else None)
+            if titled:
+                outlined = complete(page, win, allowed, k, q.paints, outlined, twin)
+            if outlined and (outlined.slabs or titled):
+                slabs = outlined.slabs
+                result.review.extend(
+                    Fragment("slab", reason, part)
+                    for reason, shapes in (("slab_unconfirmed", outlined.unsure),
+                                           ("sheet_cut", outlined.cuts))
+                    for part in shapes
+                )
     result.review.extend(
         Fragment("vertical", reason, part)
         for reason, face in doubtful
         for part in _parts(face.intersection(allowed))
     )
-    raster = None if q.source == "vector" else (
+    raster = None if source == "vector" else (
         lambda: _assemble_clean_raster(doc, page, win, rate)
     )
-    separate(result,slabs,uprights,allowed,grid,k,profile,
+    # Сетка по местным маркам неполна; конструкции вида с заголовком доказаны марками и
+    # подписями толщины, поэтому граница — рамка вида.
+    separate(result,slabs,uprights,allowed,allowed if titled else grid,k,profile,
              OffGrid(page, profile.gray_min, profile.gray_max, axis_lines, raster))
+    if titled and result.openings:
+        # Просвет между двумя плитами — не проём: проём обведён внутри одной плиты.
+        own = unary_union([Polygon(r) for g in slabs for r in g.interiors])
+        gaps = [g for g in result.openings if g.intersection(own).area < .5*g.area]
+        # Проём с незамкнутым краем уже показан среди спорных.
+        doubt = unary_union([f.shape for f in result.review if f.reason == "slab_unconfirmed"])
+        result.openings = [
+            g for g in result.openings
+            if all(g is not h for h in gaps) and g.intersection(doubt).area < .5*g.area
+        ]
+        result.review.extend(Fragment("slab", "slab_unconfirmed", g) for g in gaps)
     if result.off_grid:
         result.raster_stats.update(
             off_grid_vertical_count=len(result.off_grid),
@@ -671,10 +723,31 @@ def extract(
         else:
             if skipped:
                 result.capital_note = "capital_geometry: " + ", ".join(skipped)[:180]
-    if want_slab and not result.slab:
+    if want_slab and result.slab:
+        try:
+            added = view_parts.extract(
+                doc, page, allowed, result.slab, result.vertical if want_vertical else (),
+                params, k,
+            )
+        except (ArithmeticError, LookupError, ValueError, ShapelyError) as exc:
+            result.parts_log = {"failed": type(exc).__name__}
+        else:
+            result.parts, result.parts_log = added.items, added.log
+            result.capitals.extend(added.capitals)
+    unproven = titled and any(f.reason == "slab_unconfirmed" for f in result.review)
+    if want_slab and not result.slab and not unproven:
         result.notes.append("missing_slab")
     if want_vertical and not result.vertical:
-        result.notes.append("missing_vertical")
+        if titled and kind == "combined" and result.slab and only_plates(page, allowed):
+            # Ни одной марки вертикали: на плане только плита, а полосы парапета не доказаны.
+            result.notes = [note for note in result.notes if note != "weak_hatch"]
+            result.review.extend(
+                Fragment("vertical", "upright_unmarked", part)
+                for paint in q.paints for part in _parts(paint.shape.intersection(allowed))
+                if part.area*k*k >= profile.min_vertical_m2*1e6
+            )
+        else:
+            result.notes.append("missing_vertical")
     return result
 
 

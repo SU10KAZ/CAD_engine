@@ -22,5 +22,7 @@ class Ctx:
     frame: Frame | None
     log: dict[str, Any] = field(default_factory=dict)
     title: str | None = None
-    # Грани, которые похожи на стену, но приняты быть не могут: (причина, контур) — в спорные.
+    # Грани, похожие на стену, и вынутое из принятых граней: (причина, контур) — в спорные.
     doubtful: list[tuple[str, Polygon]] = field(default_factory=list)
+    # Пустоты, вынутые из грани стены: шахта, лестница. Не бетон, но место внутри здания.
+    voids: list[Polygon] = field(default_factory=list)
