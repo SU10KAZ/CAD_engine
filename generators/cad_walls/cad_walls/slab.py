@@ -189,7 +189,9 @@ def build_slab(
     buffer = p.num("slab_zone_buffer_mm")
     grown = [z.buffer(buffer, join_style=MITRE) for z in zones if not z.is_empty]
     contour_src = _union([union, *grown]) if grown else union
+    contour_src, dense = _closed_dense(contour_src, p)
     shell, radius, issues = _contour(contour_src, radius, p)
+    issues.extend(dense)
     if shell is None:
         return SlabData(None, [], radius, [Issue("slab_missing", "контур плиты не построен")])
     # многочастность — только после выбора радиуса: части берутся при выбранном радиусе (v1.27)
@@ -211,6 +213,33 @@ def build_slab(
         else []
     )
     return SlabData(shell, holes, radius, issues, basis, lintel_holes, parts)
+
+
+def thinned(geom: BaseGeometry, p: Params) -> BaseGeometry:
+    """Контур плотнее `slab_dense_points` — упрощённый, остальные — как есть."""
+    if shapely.get_num_coordinates(geom) <= p.count("slab_dense_points"):
+        return geom
+    return geom.simplify(p.num("slab_dense_simplify_mm"), preserve_topology=True)
+
+
+def _closed_dense(src: BaseGeometry, p: Params) -> tuple[BaseGeometry, list[Issue]]:
+    """Очень плотный контур стен (автостоянка на листе А0) перед замыканием упрощается (v1.34).
+
+    Расширение на метры с острыми углами перебирает пересечения соседних отрезков: на сотне тысяч
+    мелких вершин оно не укладывается в память. Дальше по радиусам идёт контур, уже замкнутый
+    наименьшим из них: больший радиус закрывает и то, что закрыл меньший. Стены, проёмы и отверстия
+    берутся с прежнего контура.
+    """
+    thin = thinned(src, p)
+    if thin is src:
+        return src, []
+    points, tol = shapely.get_num_coordinates(src), p.num("slab_dense_simplify_mm")
+    issue = Issue(
+        "slab_dense_outline",
+        f"в контуре стен {points} вершин: контур плиты построен по линиям, "
+        f"упрощённым на {tol:g} мм",
+    )
+    return _closed(thin, p.num("slab_close_radius_mm")), [issue]
 
 
 def _compactness(shell: Polygon | None, hull_area: float) -> float:

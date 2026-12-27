@@ -42,13 +42,15 @@ def sheet_wall_pens(strokes,claimed,scale,rules=None):
     sheet_pen_min_share of that boundary ink; a sheet with less than sheet_pen_min_boundary_m of it keeps the template range."""
     R=rules or RULES
     if claimed is None or claimed.is_empty:return []
-    zone=claimed.boundary.buffer(R['sheet_pen_boundary_mm']/scale);zone_prepared=prep(zone);by_pen=collections.Counter()
+    # The zone is a set of separate rings, one or more per wall: a stroke is measured on the rings it meets, not on the outline of the whole sheet.
+    parts=[q for q in get_parts(claimed.boundary.buffer(R['sheet_pen_boundary_mm']/scale))if not q.is_empty]
+    tree=STRtree(parts);by_pen=collections.Counter()
     for row in strokes:
         if row.get('dashes')not in SOLID or not _is_black(row.get('color'),R):continue
         pen=round(row.get('width_pdf_pt')or 0,2)
         if not R['sheet_pen_floor_pt']<=pen<=R['sheet_pen_ceiling_pt']or len(row['points'])<2:continue
         line=LineString(row['points'])
-        if zone_prepared.intersects(line):by_pen[pen]+=line.intersection(zone).length*scale
+        for index in tree.query(line,predicate='intersects'):by_pen[pen]+=line.intersection(parts[int(index)]).length*scale
     total=sum(by_pen.values())
     if total<R['sheet_pen_min_boundary_m']*1000:return []
     return sorted(pen for pen,length in by_pen.items()if length>=R['sheet_pen_min_share']*total)

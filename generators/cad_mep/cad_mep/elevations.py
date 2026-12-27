@@ -139,9 +139,18 @@ def parse_marks(tail: str, params: Params) -> tuple[int, ...]:
     return tuple(dict.fromkeys(marks))
 
 
+_UNDERGROUND = {"перв": 1, "втор": 2, "трет": 3, "четв": 4}
+
+
+def _underground_floor(ordinal: str) -> int:
+    """«Первого подземного» -> -1; число в заголовке читается так же."""
+    return -(int(ordinal) if ordinal.isdigit() else _UNDERGROUND[ordinal.lower()[:4]])
+
+
 def parse_titles(lines: list[TextLine], params: Params) -> list[Title]:
     plan_re = re.compile(params.text("plan_title_regex"), re.IGNORECASE)
     level_re = re.compile(params.text("plan_level_title_regex"), re.IGNORECASE)
+    under_re = re.compile(params.text("plan_underground_title_regex"), re.IGNORECASE)
     corps_re = re.compile(params.text("title_corps_regex"), re.IGNORECASE)
     section_re = re.compile(params.text("title_section_regex"), re.IGNORECASE)
     raw: list[Title] = []
@@ -150,6 +159,8 @@ def parse_titles(lines: list[TextLine], params: Params) -> list[Title]:
         floors: tuple[int, ...] = ()
         if m:
             floors = parse_floors(m.group("f1") or m.group("f2"))
+        elif m := under_re.search(ln.text):
+            floors = (_underground_floor(m.group("n")),)
         else:
             m = level_re.search(ln.text)
         if m is None:

@@ -6,12 +6,13 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import numpy as np
 import pipeline as p
 from report_layout import artifact_path
 from shapely.geometry import Polygon,LineString,Point,box,mapping,shape
 from shapely.ops import unary_union,polygonize
 from shapely.strtree import STRtree
-from shapely import get_parts
+from shapely import covers,get_num_coordinates,get_parts,intersects,prepare
 from shapely.errors import GEOSException
 from shapely.prepared import prep
 from facade_cladding import match_panels,TEMPLATE
@@ -61,14 +62,16 @@ def winding_fill_faces(paths,even_odd=False):
         if ring[0]!=ring[-1]:ring.append(ring[0])
         closed.append(ring)
     segments=[LineString([a,b])for ring in closed for a,b in zip(ring,ring[1:])if a!=b]
+    if not segments:return unary_union([])
+    # Same crossing rule and float64 arithmetic for every source segment at once: a clip of thousands of faces is minutes in a Python loop.
+    ax,ay,bx,by=np.array([(*a,*b)for ring in closed for a,b in zip(ring,ring[1:])],dtype=float).T
+    up=ay<by;down=by<ay;low=np.where(up,ay,by);high=np.where(up,by,ay)
     result=[]
     for face in polygonize(unary_union(segments)):
-        pnt=face.representative_point();x,y=pnt.x,pnt.y;winding=0
-        for ring in closed:
-            for (ax,ay),(bx,by)in zip(ring,ring[1:]):
-                cross=(bx-ax)*(y-ay)-(x-ax)*(by-ay)
-                if ay<=y<by and cross>0:winding+=1
-                elif by<=y<ay and cross<0:winding-=1
+        pnt=face.representative_point();x,y=pnt.x,pnt.y
+        row=np.nonzero((low<=y)&(y<high))[0]
+        cross=(bx[row]-ax[row])*(y-ay[row])-(x-ax[row])*(by[row]-ay[row])
+        winding=int(np.count_nonzero(up[row]&(cross>0)))-int(np.count_nonzero(down[row]&(cross<0)))
         if (winding%2!=0)if even_odd else(winding!=0):result.append(face)
     return unary_union(result)
 
@@ -77,12 +80,17 @@ class StrokeIndex:
     def __init__(self,items):
         self.items=items
         self.shapes=[LineString(item['points'])for item in items]
-        self.tree=STRtree(self.shapes)
+        self.array=np.array(self.shapes,dtype=object);self.tree=STRtree(self.shapes)
 
     def clips(self,region,minimum_length=1e-8):
-        output=[]
-        for index in self.tree.query(region):
-            index=int(index);item=self.items[index];cut=self.shapes[index].intersection(region)
+        output=[];found=self.tree.query(region)
+        # Prepared predicates first: a stroke that misses the region gives nothing, a straight stroke inside it stays as drawn.
+        # The overlay itself, whose cost grows with the outline of the region, is left for strokes that cross the outline.
+        prepare(region);near=self.array[found];touching=intersects(region,near);inside=covers(region,near)
+        for index,touches,whole in zip(found,touching,inside):
+            if not touches:continue
+            index=int(index);item=self.items[index];line=self.shapes[index]
+            cut=line if whole and len(item['points'])==2 else line.intersection(region)
             pieces=[cut]if cut.geom_type=='LineString'else[g for g in getattr(cut,'geoms',[])if g.geom_type=='LineString']
             for piece in pieces:
                 if piece.length>=minimum_length:output.append({**item,'points':list(piece.coords)})
@@ -387,6 +395,17 @@ def thin_face_candidate(area_mm2,effective_width,density,reference,lines,scale,a
            and fraction is not None and fraction>=rule['min_diagonal_fraction'])
 
 
+SHEET_BACKGROUND_MIN_POINTS=200_000    # точек в контуре: подложка под всем листом с вырезом под каждую линию
+SHEET_BACKGROUND_MIN_WIDTH_MM=1000     # и средняя ширина больше любой стены
+
+
+def sheet_background(region,scale):
+    """True for the white underlay of the whole sheet: a hole for every drawn line, far wider than any wall.
+
+    Such a fill is paper, not a wall or an insulation layer, and every overlay with its outline costs as much as a sheet."""
+    return bool(get_num_coordinates(region)>=SHEET_BACKGROUND_MIN_POINTS and 2*region.area/max(region.length,1e-9)*scale>=SHEET_BACKGROUND_MIN_WIDTH_MM)
+
+
 def select_insulation(white_fills,opaque_candidates,hatch_index,scale):
     panels=[]
     for item in opaque_candidates:
@@ -400,14 +419,16 @@ def select_insulation(white_fills,opaque_candidates,hatch_index,scale):
     for item in white_fills:
         poly=shape(item['geometry'])
         near=False
-        for index in panel_tree.query(poly.buffer(35/scale)):
+        for index in panel_tree.query(poly.buffer(35/scale))if panels else():
             panel=panels[int(index)]
             if poly.distance(panel)*scale>35:continue
             bounds=panel.bounds;axis=0 if bounds[2]-bounds[0]>=bounds[3]-bounds[1]else 1
             a,b=bounds[axis],bounds[axis+2];c,d=poly.bounds[axis],poly.bounds[axis+2]
             if min(b,d)-max(a,c)>=(b-a)*.5 and d-c<=(b-a)*1.2:near=True;break
-        lines=hatch_index.clips(poly,3/scale)
         effective_width=2*poly.area/max(poly.length,1e-9)*scale
+        # The strokes decide nothing for an underlay of another width away from panels: a sheet-wide one is not worth clipping.
+        if not near and not 35<=effective_width<=300:continue
+        lines=hatch_index.clips(poly,3/scale)
         balanced=35<=effective_width<=300 and balanced_cross_hatch(lines,scale)
         # Beside a panel the weak cross_hatch test is enough only while the diagonals are not of one direction:
         # a one-direction hatch with triangle marks is block masonry (shaft walls), not insulation.
@@ -432,6 +453,8 @@ HATCH_SIGNATURE_MIN_SHARE=.5            # линии подписи — не м�
 HATCH_SIGNATURE_BOUNDARY_PT=.1          # чёрный отрезок вдоль границы региона — граница, а не штрих
 CONCRETE_SIGNATURE_GEOMETRY_SOURCE='source_white_fill_with_concrete_hatch_signature'
 HINT_MASONRY_GEOMETRY_SOURCE='source_white_fill_with_hint_masonry_hatch_signature'
+PROFILE_MASONRY_GEOMETRY_SOURCE='source_white_fill_with_profile_masonry_hatch_signature'
+PROFILE_MASONRY_MIN_SHARE=.7            # кладка по подписи профиля — штрихи одного направления; у утеплителя крест-накрест доля 0,5
 CLASS_INSULATION_TEMPLATE_ID='operator-hint-insulation-v1'
 
 
@@ -643,11 +666,12 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     fills=[];errors=[];hatches=[];concrete_hatches=[];wall_strokes=[];thin_wall_strokes=[];halftone_strokes=[];black_strokes=[];ink_strokes=[];alternate_boundary_strokes=[];winding_resolved=[];fill_clip_corrections=[];degenerate_geometry=[]
     geometry={}
     # Подписи бетонной штриховки профиля; без них ничего не собираем и результат прежний.
-    signatures=profile.get('concrete_hatch_signatures')or[]
+    signatures=profile.get('concrete_hatch_signatures')or[];masonry_signatures=profile.get('masonry_hatch_signatures')or[]
+    stipple=profile.get('stipple_partitions')
     # Подписи подсказок проверяющего (hatch_classes) стоят в индексе перед подписями профиля: решает первая сработавшая.
     hint_classes=((context.get('convert_hints')or{}).get('hatch_classes')or[])if context.get('convert_hints_state')is not None else[]
-    all_signatures=[{'color':row['color'],'pen':row['pen_pt'],'angle_deg':row['angle_deg'],'pitch_pt':row['pitch_pt']}for row in hint_classes]+list(signatures)
-    signature_classes=[row['class']for row in hint_classes]+['monolith']*len(signatures)
+    all_signatures=[{'color':row['color'],'pen':row['pen_pt'],'angle_deg':row['angle_deg'],'pitch_pt':row['pitch_pt']}for row in hint_classes]+list(signatures)+list(masonry_signatures)
+    signature_classes=[row['class']for row in hint_classes]+['monolith']*len(signatures)+['masonry']*len(masonry_signatures)
     derotate=None if not page.rotation else lambda point:tuple(p.fitz.Point(*point)*page.derotation_matrix)
     signature_index=HatchSignatureIndex(all_signatures,derotate)if all_signatures else None
     # Статистика оформления страницы собирается всегда и только читает: в data и summary не попадает.
@@ -710,12 +734,16 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             elif p.isgray(color,0):
                 black_strokes.append(item)
                 if .27<=width<=1 and d.get('dashes')in(None,'[] 0','[ ] 0'):wall_strokes.append(item)
-                elif thin_faces and thin_faces['min_face_width_pt']<=width<.27 and d.get('dashes')in(None,'[] 0','[ ] 0'):thin_wall_strokes.append(item)
+                elif(thin_faces and thin_faces['min_face_width_pt']<=width<.27 or stipple and stipple['min_face_width_pt']<=width<.27)and d.get('dashes')in(None,'[] 0','[ ] 0'):thin_wall_strokes.append(item)
     hatch_index=StrokeIndex(hatches);wall_index=StrokeIndex(wall_strokes)
     # Faces drawn with a thin pen support a wall boundary only under the extra conditions of thin_faces (see the masonry loop).
     thin_wall_index=StrokeIndex(wall_strokes+thin_wall_strokes)if thin_wall_strokes else None
     halftone_index=StrokeIndex(halftone_strokes)if halftone_strokes else None
-    white=[item for item in fills if p.isgray(item['fill'],1)]
+    white=[];backgrounds=[]
+    for item in fills:
+        if not p.isgray(item['fill'],1):continue
+        if not sheet_background(shape(item['geometry']),scale):white.append(item);continue
+        backgrounds.append(item['source_path'])
     concrete=[item for item in fills if gray_in(item['fill'],profile['monolith_fill_gray'])]
     shaft_items=[item for item in fills if gray_in(item['fill'],profile['shaft_fill_gray'])and not gray_in(item['fill'],profile['monolith_fill_gray'])]
     # Monolith and shaft fills are structure/service marks, never facade cladding or insulation candidates.
@@ -822,6 +850,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             evidence=signature_index.detect(region,scale,acceptance['min_hatch_lines'])
             if evidence is None:continue
             number=evidence['signature_index'];klass=signature_classes[number]
+            if klass=='masonry'and number>=len(hint_classes)and evidence['signature_share']<PROFILE_MASONRY_MIN_SHARE:continue
             if number<len(hint_classes):
                 row=class_rows[number];row['added']+=1;row['area_mm2']=round(row['area_mm2']+region.area*scale*scale,1)
             if klass=='monolith':
@@ -870,15 +899,17 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     # The density rules of the extras compare with the masonry hatch of this very sheet (its step on paper is constant).
     reference_density=reference_hatch_density([row[6]for row in measured if row[8]],extras.get('hatch_density_reference'))
     sparse_hatch,sparse_record=sparse_hatch_applies([(row[3],row[6],row[8])for row in measured],reference_density,sparse_hatch)
+    concrete_margin=None    # one outline for every underlay of the sheet
     for item,original,region,area_mm2,effective_width,lines,density,boundary_fraction,accepted in measured:
-        fragment=None;thin_support=None
+        fragment=None;thin_support=None;stippled=False
         # A large underlay with a hatch much sparser than the masonry hatch of the sheet is not a wall (an opening in a
         # monolith wall with a few hatch strokes left under it): it goes to review, never to masonry.
         sparse=sparse_underlay(area_mm2,density,reference_density,sparse_hatch)
         forced=forced_masonry.get(item['source_path']);class_only=False
         # Region taken only because of the class: the ordinary thresholds (and the sparse-hatch rule) would have refused it.
         # Its part outside the other masonry goes to its own DXF layer (architecture_transfer), so a consumer can judge it apart.
-        if forced is not None:class_only=not accepted or sparse;sparse=False;accepted=True
+        by_profile=forced is not None and forced['signature_index']>=len(hint_classes)
+        if forced is not None:class_only=not by_profile and(not accepted or sparse);sparse=False;accepted=True
         elif sparse:accepted=False
         elif not accepted and thin_wall_index is not None and thin_face_candidate(area_mm2,effective_width,density,reference_density,lines,scale,acceptance,thin_faces):
             # A wall outlined with a grey half-tone pen belongs to the reference image of another level: a thin black
@@ -887,9 +918,15 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             if halftone<thin_faces['max_halftone_boundary_fraction']:
                 thin_support=min(1,thin_wall_index.support(region.boundary,.004)/max(region.length,1e-9))
                 accepted=thin_support>=acceptance['min_boundary_fraction']
+        if not accepted and not sparse and stipple and thin_wall_index is not None and len(lines)>=stipple['min_strokes']\
+                and area_mm2>=acceptance['min_area_mm2']and stipple['min_effective_width_mm']<=effective_width<=stipple['max_effective_width_mm']:
+            # A thin partition filled with a stipple and outlined with the thin black pen (the convention of the profile).
+            support_thin=min(1,thin_wall_index.support(region.boundary,.004)/max(region.length,1e-9))
+            if support_thin>=stipple['min_boundary_fraction']:accepted=stippled=True;thin_support=support_thin
         if not accepted and not sparse:
             from wall_fragments import supported_remainder
-            external=region.boundary.difference(concrete_union.buffer(.2/scale))
+            if concrete_margin is None:concrete_margin=concrete_union.buffer(.2/scale)
+            external=region.boundary.difference(concrete_margin)
             external_fraction=min(1,wall_index.support(external,.004)/external.length)if external.length else 0
             fragment=supported_remainder(original,region,concrete_union,scale,area_mm2,effective_width,lines,density,boundary_fraction,external_fraction)
             accepted=fragment is not None
@@ -909,8 +946,11 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
                         'geometry_source':'source_white_fill_supported_by_wall_hatch_and_boundary',
                         'nominal_width_mm':nominal,'measured_short_side_mm':short,'boundary_support_fraction':boundary_fraction,
                         'material':'masonry_or_partition_candidate; project material not independently confirmed'})
-        if forced is not None:masonry[-1].update(geometry_source=HINT_MASONRY_GEOMETRY_SOURCE,hint_hatch_signature=forced,hint_class_only=class_only)
+        if by_profile:masonry[-1].update(geometry_source=PROFILE_MASONRY_GEOMETRY_SOURCE,profile_hatch_signature=forced)
+        elif forced is not None:masonry[-1].update(geometry_source=HINT_MASONRY_GEOMETRY_SOURCE,hint_hatch_signature=forced,hint_class_only=class_only)
         if fragment:masonry[-1].update(fragment)
+        elif stippled:masonry[-1].update(geometry_source='source_white_fill_with_stipple_and_thin_pen_boundary',
+            boundary_support_fraction_with_thin_faces=thin_support,template_id='stipple-partition-v1')
         elif thin_support is not None and boundary_fraction<acceptance['min_boundary_fraction']:
             masonry[-1].update(geometry_source='source_white_fill_supported_by_wall_hatch_and_thin_pen_boundary',
                 boundary_support_fraction_with_thin_faces=thin_support,template_id='thin-pen-wall-faces-v1')
@@ -1197,6 +1237,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     summary['native_pdf_clipping_applied']=True
     summary['source_fill_clip_corrections']=fill_clip_corrections
     summary['degenerate_source_geometry']=degenerate_geometry
+    if backgrounds:summary['sheet_background_fills']=backgrounds
     summary['single_line_door_leaves']=sum(q.get('leaf_geometry',{}).get('method')=='single_source_radial_line_and_two_host_contacts'for q in doors)
     summary['finish_processing_enabled']=include_finishes
     from stepped_source_glazing import detect as detect_stepped_glazing

@@ -13,12 +13,14 @@ import math
 import re
 import sys
 from pathlib import Path
+import numpy as np
 import pipeline as p
 from PIL import ImageDraw,ImageFont
 from shapely.geometry import Point,LineString,Polygon,box,shape,mapping
+from shapely import covers,intersects,prepare
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
-from plan_layers import pdf_fill_region,polygon_parts
+from plan_layers import pdf_fill_region,polygon_parts,sheet_background
 from architectural_geometry import source_strokes,mm_geometry
 from pdf_finish_engine import PDFContext
 from report_layout import artifact_path
@@ -88,13 +90,18 @@ def fill_coverage(data,fills,hatches):
     concrete={q['source_path']for q in data['monolith']}
     claimed={q['source_path']for key in ('monolith','masonry','insulation','cladding')for q in data[key]}
     claimed.update(q['source_fill']for q in data['compound_stacks'])
-    lines=[LineString(q['points'])for q in hatches];tree=STRtree(lines)
+    array=np.array([LineString(q['points'])for q in hatches],dtype=object);tree=STRtree(array)
     unknown=[];white=0
     for fill in fills:
         if not p.isgray(fill['fill'],1):continue
         white+=1
         if fill['source_path']in claimed:continue
-        poly=shape(fill['geometry']);hits=[lines[int(i)].intersection(poly)for i in tree.query(poly)]
+        poly=shape(fill['geometry'])
+        if sheet_background(poly,scale):continue    # the paper of the whole sheet: every hatch lies on it
+        # As in StrokeIndex.clips: a straight hatch inside the fill is taken as drawn, the overlay is left for hatches on its outline.
+        prepare(poly);near=array[tree.query(poly)]
+        hits=[line if whole and len(line.coords)==2 else line.intersection(poly)
+              for line,touches,whole in zip(near,intersects(poly,near),covers(poly,near))if touches]
         ink=unary_union(hits).length*scale if hits else 0
         if sum(not q.is_empty for q in hits)>=2 and ink>=20:
             unknown.append({**fill,'hatch_ink_length_mm':ink,'classification':'unassigned_hatched_underlay_requires_review',

@@ -121,7 +121,11 @@ def parse_plan(words: list[Word], params: Params) -> Labels:
 
 
 def parse_explication(words: list[Word], params: Params) -> dict[str, ExplRow]:
-    """Строки экспликации: «1-1/1 Спальня 18,54»; название и площадь — правее номера в строке."""
+    """Строки экспликации: «1-1/1 Спальня 18,54»; название и площадь — правее номера в строке.
+
+    Строка, не прочитанная по обычным допускам, читается ещё раз (`_wide_row`): таблица шире, название
+    в две строки. У лоджии с двумя площадями («1,4 / 2,8») берётся вторая — полная.
+    """
     room_re = re.compile(params.text("room_id_regex"))
     area_re = re.compile(params.text("area_regex"))
     y_tol = params.num("expl_row_y_tol_pt")
@@ -141,11 +145,66 @@ def parse_explication(words: list[Word], params: Params) -> dict[str, ExplRow]:
         ]
         line.sort(key=lambda w: w.pt[0])
         if len(line) < 2 or not area_re.match(line[-1].text):
+            wide = _wide_row(idw, words, params, room_re, area_re)
+            if wide is not None and idw.text not in rows:
+                rows[idw.text] = wide
             continue
+        name = line[:-1]
+        while len(name) > 1 and _SECOND_AREA.match(name[-1].text):
+            name.pop()  # «Лоджия 1,4 / 2,8»: первая площадь с коэффициентом, вторая — полная
         rows[idw.text] = ExplRow(
-            idw.text, " ".join(w.text for w in line[:-1]), float(line[-1].text.replace(",", "."))
+            idw.text, " ".join(w.text for w in name), float(line[-1].text.replace(",", "."))
         )
     return rows
+
+
+_SECOND_AREA = re.compile(r"^/?\s*(?:\d+,\d{1,2})?$")
+
+
+def _wide_row(
+    idw: Word,
+    words: list[Word],
+    params: Params,
+    room_re: re.Pattern[str],
+    area_re: re.Pattern[str],
+) -> ExplRow | None:
+    """Строка широкой таблицы: площадь — первое число правее номера до следующей марки строки."""
+    y_tol = params.num("expl_row_y_tol_pt")
+    limit = idw.pt[0] + params.num("expl_row_wide_dx_pt")
+    yc = (idw.pt[1] + idw.pt[3]) / 2
+    row = sorted(
+        (
+            w
+            for w in words
+            if w is not idw
+            and abs((w.pt[1] + w.pt[3]) / 2 - yc) < y_tol
+            and idw.pt[0] < w.pt[0] < limit
+        ),
+        key=lambda w: w.pt[0],
+    )
+    stop = next((k for k, w in enumerate(row) if room_re.match(w.text)), len(row))
+    row = row[:stop]
+    at = next((k for k, w in enumerate(row) if area_re.match(w.text)), None)
+    if at is None or any(not _SECOND_AREA.match(w.text) for w in row[at + 1 :]):
+        return None
+    name = row[:at]
+    if not name:  # название в две строки: номер и площадь стоят между ними
+        tall = params.num("expl_row_tall_y_pt")
+        name = sorted(
+            (
+                w
+                for w in words
+                if idw.pt[2] < w.pt[0] < row[at].pt[0] and abs((w.pt[1] + w.pt[3]) / 2 - yc) < tall
+            ),
+            key=lambda w: (round(w.pt[1]), w.pt[0]),
+        )
+        if not name or any(room_re.match(w.text) or area_re.match(w.text) for w in name):
+            return None
+    # «1,4 / 2,8»: первая площадь с коэффициентом лоджии, вторая — полная; помещение равно полной
+    areas = [
+        float(m.replace(",", ".")) for w in row[at:] for m in re.findall(r"\d+,\d{1,2}", w.text)
+    ]
+    return ExplRow(idw.text, " ".join(w.text for w in name), max(areas))
 
 
 def parse_elevations(words: list[WordPt], params: Params) -> list[int]:

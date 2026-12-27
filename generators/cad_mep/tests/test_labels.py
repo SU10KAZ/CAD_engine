@@ -6,13 +6,15 @@ from pathlib import Path
 
 import pytest
 from ezdxf.filemanagement import new as new_dxf
+from shapely.geometry import Polygon
 
-from cad_mep import dxfin, plan
+from cad_mep import dxfin, pdfsrc, plan
 from cad_mep.labels import (
     Word,
     fallback_room_labels,
     is_apartment_word_mark,
     parse_apartment_words,
+    parse_explication,
     parse_mop_explication,
     parse_plan,
     split_shaft_text,
@@ -516,3 +518,62 @@ def test_numbered_explication_tables_side_by_side() -> None:
     expl = fallback_explication(words, PARAMS, {"2.5"})
     assert sorted(expl) == ["1.10/1", "1.9/1"]
     assert (expl["1.9/1"].area_m2, expl["1.10/1"].area_m2) == (8.0, 5.8)
+
+
+# --- марки через точку «5.396.1» и «5.МОП.3» (АР стадии П)
+
+
+def _pt_words(*texts: str) -> list[pdfsrc.WordPt]:
+    return [pdfsrc.WordPt(t, 10.0 * i, 0.0, 10.0 * i + 8, 4.0) for i, t in enumerate(texts)]
+
+
+def _texts(words: list[pdfsrc.WordPt]) -> list[str]:
+    return [w.text for w in words]
+
+
+def test_dotted_marks_become_regular_only_with_mop_of_the_same_building() -> None:
+    words = _pt_words("5.396.1", "5.МОП.3", "30.09.25", "1.111.2", "5.А")
+    assert _texts(pdfsrc.dotted_room_marks(words)) == [
+        "5-396/1",
+        "5-0.3",
+        "30.09.25",
+        "1.111.2",
+        "5.А",
+    ]
+
+
+def test_dotted_marks_are_not_touched_without_mop_or_with_dashed_marks() -> None:
+    for texts in (("5.396.1", "30.09.25"), ("5.396.1", "5.МОП.3", "5-396/1")):
+        words = _pt_words(*texts)
+        assert pdfsrc.dotted_room_marks(words) == words
+
+
+def test_wide_explication_rows() -> None:
+    def w(text: str, x: float, y: float) -> Word:
+        return _w(text, x, y, x + 20, y + 6)
+
+    words = [
+        w("5-396/1", 0, 0), w("Жилая", 32, 0), w("11,2", 166, 0), w("5-402/1", 283, 0),
+        w("Кухня", 315, 0), w("8,9", 449, 0),
+        w("5-396/9", 0, 20), w("Лоджия", 32, 20), w("1,4", 120, 20), w("/", 142, 20), w("2,8", 148, 20),
+        w("5-396/8", 0, 90), w("Балкон", 32, 90), w("1,2", 156, 90), w("/2,4", 170, 90),
+        w("5-0.3", 0, 40), w("Коридор", 32, 35), w("общий", 32, 45), w("47,6", 120, 40),
+        w("5-0.4", 0, 70), w("Без", 32, 70), w("площади", 60, 70),
+    ]  # fmt: skip
+    rows = parse_explication(words, load_params(None))
+    assert {k: (r.name, r.area_m2) for k, r in rows.items()} == {
+        "5-396/1": ("Жилая", 11.2),
+        "5-402/1": ("Кухня", 8.9),
+        "5-396/9": ("Лоджия", 2.8),
+        "5-0.3": ("Коридор общий", 47.6),
+        "5-396/8": ("Балкон", 2.4),
+    }
+
+
+def test_uncovered_share_of_dxf_walls() -> None:
+    wall = Polygon([(0, 0), (10, 0), (10, 2), (0, 2)])
+    half = Polygon([(0, 0), (5, 0), (5, 2), (0, 2)])
+    assert plan.uncovered_share([wall], [wall]) == 0
+    assert plan.uncovered_share([wall], [half]) == 0.5
+    assert plan.uncovered_share([wall], []) == 1
+    assert plan.uncovered_share([], [half]) == 0

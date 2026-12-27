@@ -242,3 +242,19 @@ def test_plan_title_with_typo_plana_keeps_floors_and_corps() -> None:
         (2, (), "5"),
     ]
     assert titles[2].marks == (110700,)
+
+
+@pytest.mark.parametrize(
+    ("text", "floors"),
+    [
+        ("План первого подземного этажа", (-1,)),
+        ("План второго подземного этажа на отм. -9,450", (-2,)),
+        ("Корпус 2. План 1-го подземного этажа", (-1,)),
+        ("План подземного этажа", None),
+        ("План первого этажа", None),
+    ],
+)
+def test_underground_floor_named_in_words(text: str, floors: tuple[int, ...] | None) -> None:
+    line = elevations.TextLine(0, text, 100.0, 100.0)
+    titles = elevations.parse_titles([line], load_params(None))
+    assert [t.floors for t in titles] == ([] if floors is None else [floors])

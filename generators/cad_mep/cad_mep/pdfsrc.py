@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -159,9 +160,39 @@ def read_page(pdf: Path, page_index: int, params: Params) -> PageData:
                 continue
             seen.add(key)
             data.words.append(WordPt(str(text), x0, y0, x1, y1))
+        data.words = dotted_room_marks(data.words)
         return data
     finally:
         doc.close()
+
+
+_DASHED_MARK = re.compile(r"^\d+-\d+[/.]\d+$")
+_DOTTED_ROOM = re.compile(r"^(\d{1,2})\.(\d{1,4})\.(\d{1,2})$")
+_DOTTED_MOP = re.compile(r"^(\d{1,2})\.МОП\.(\d{1,2})$")
+DOTTED_MOP_INDEX = 0  # «5.МОП.3» -> «5-0.3»: квартиры с номером 0 не бывает
+
+
+def dotted_room_marks(words: list[WordPt]) -> list[WordPt]:
+    """Марки через точку «корпус.квартира.комната» и «корпус.МОП.помещение» -> «5-396/1» и «5-0.3».
+
+    Признак такого оформления — марки «N.МОП.M» на самом листе; лист с марками «5-396/1» не меняется.
+    Без признака «30.09.25» в штампе не отличить от марки, поэтому слова остаются как есть. Берутся
+    только марки корпусов, у которых на листе есть и МОП: дата в штампе под это не подходит.
+    """
+    if any(_DASHED_MARK.match(w.text) for w in words):
+        return words
+    corps = {m.group(1) for w in words if (m := _DOTTED_MOP.match(w.text))}
+    if not corps:
+        return words
+    out: list[WordPt] = []
+    for w in words:
+        text = w.text
+        if (m := _DOTTED_MOP.match(text)) is not None:
+            text = f"{m.group(1)}-{DOTTED_MOP_INDEX}.{m.group(2)}"
+        elif (m := _DOTTED_ROOM.match(text)) is not None and m.group(1) in corps:
+            text = f"{m.group(1)}-{m.group(2)}/{m.group(3)}"
+        out.append(replace(w, text=text))
+    return out
 
 
 @dataclass
@@ -391,6 +422,7 @@ def read_parking_page(pdf: Path, page_index: int) -> ParkingPage:
             if key not in seen:  # жирный шрифт рисуется дважды
                 seen.add(key)
                 out.words.append(WordPt(str(text), float(x0), float(y0), float(x1), float(y1)))
+        out.words = dotted_room_marks(out.words)
         return out
     finally:
         doc.close()

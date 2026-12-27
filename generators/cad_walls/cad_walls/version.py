@@ -1,4 +1,4 @@
 """Версия скрипта: входит в walls.json и в ключ идемпотентности задания."""
 
-GENERATOR_VERSION = "cad_walls.v1.33"
+GENERATOR_VERSION = "cad_walls.v1.34"
 SCHEMA = "quantor.cad_walls.v1"

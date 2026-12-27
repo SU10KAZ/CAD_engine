@@ -139,7 +139,8 @@ def verification(data,baseline):
     voids=[q for q in blocks if q['opening']['geometry'] is not None]
     host=unary_union([shape(q['geometry'])for key in ('monolith','masonry','compound_boards','compound_core')for q in data[key]])
     scale=data['summary']['mm_per_pdf_point']
-    intrusion=max((shape(q['opening']['geometry']).intersection(host.buffer(-.1/scale)).area*scale**2 for q in voids),default=0)
+    core=host.buffer(-.1/scale)
+    intrusion=max((shape(q['opening']['geometry']).intersection(core).area*scale**2 for q in voids),default=0)
     result={'processing_mode':'architecture','finish_processing_enabled':False,
         'base_architecture_preserved':preserved,'all_base_architecture_preserved':all(preserved.values()),
         'active_finish_objects':sum(len(data.get(key,[])) for key in FINISH_KEYS),

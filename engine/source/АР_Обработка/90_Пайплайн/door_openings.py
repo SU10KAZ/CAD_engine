@@ -11,6 +11,7 @@ from shapely import make_valid
 from shapely.geometry import Polygon,LineString,Point,shape,mapping
 from shapely.affinity import scale as scale_shape
 from shapely.ops import unary_union,nearest_points
+from shapely.prepared import prep
 from shapely.strtree import STRtree
 from source_frame_pair import frame_vertices,polygons as frame_polygons
 from recognition_progress import report
@@ -61,7 +62,8 @@ def source_frame_aperture(op,scale,host):
                     if frame.covers(Point(mid+inward*.1))or not frame.covers(Point(mid-inward*.1)):continue
                     x,y=project(line.coords,a,u,n)
                     options[end].append((float(np.mean(x)),float(min(y)),float(max(y)),line,jamb['source_parts']))
-    pairs=[];occupied=unary_union([host,*frames.values()])
+    if not options[0]or not options[1]:return None
+    pairs=[];inside=unary_union([host,*frames.values()]).buffer(-.1);inside_near=prep(inside)
     for left in options[0]:
         for right in options[1]:
             if max(abs(left[1]-right[1]),abs(left[2]-right[2]))>3:continue
@@ -69,7 +71,7 @@ def source_frame_aperture(op,scale,host):
             if not 300<=width<=4000 or not 4<=depth<=300:continue
             ends=[sorted(row[3].coords,key=lambda q:float((np.array(q)-a)@n))for row in(left,right)]
             void=Polygon([ends[0][0],ends[1][0],ends[1][-1],ends[0][-1]])
-            if not void.is_valid or void.intersection(occupied.buffer(-.1)).area>.5:continue
+            if not void.is_valid or inside_near.intersects(void)and void.intersection(inside).area>.5:continue
             pairs.append((-depth,width,left,right,void))
     if not pairs:return None
     _,width,left,right,void=min(pairs,key=lambda q:q[:2])
@@ -93,6 +95,7 @@ def opening_components(data,frames,scale,*,width_max_mm=4000):
             source_regions.append((key,row,region))
     source_tree=STRtree(material)
     host=unary_union(material);edges=[]
+    core=host.buffer(-.1);core_near=prep(core)    # the inside of all walls: one for every pair of jambs
     for poly in getattr(host,'geoms',[host]):
         if poly.geom_type!='Polygon':continue
         # Boolean/PDF export can split one straight jamb into a long and a
@@ -134,7 +137,7 @@ def opening_components(data,frames,scale,*,width_max_mm=4000):
                     ends=[]
                     for row in (left,right):ends.append(sorted(row[3].coords,key=lambda q:float((np.array(q)-a)@n)))
                     void=Polygon([ends[0][0],ends[1][0],ends[1][-1],ends[0][-1]])
-                    if void.intersection(host.buffer(-.1)).area>.5:continue
+                    if core_near.intersects(void)and void.intersection(core).area>.5:continue
                     # Keep material/junction breakpoints as alternatives: a
                     # long collinear T-junction is not the jamb's wall depth.
                     pairs.append((sum(q[0]for q in (left,right)),sum(q[1]for q in (left,right)),
@@ -167,7 +170,7 @@ def opening_components(data,frames,scale,*,width_max_mm=4000):
                 first_pts=sorted(np.array(shape(first['geometry']).coords)*scale,key=lambda q:float((q-a)@n))
                 last_pts=sorted(np.array(shape(last['geometry']).coords)*scale,key=lambda q:float((q-a)@n))
                 void=Polygon([first_pts[0],last_pts[0],last_pts[-1],first_pts[-1]])
-                if void.intersection(host.buffer(-.1)).area>.5:component['status']='opening_crosses_host_requires_review'
+                if core_near.intersects(void)and void.intersection(core).area>.5:component['status']='opening_crosses_host_requires_review'
                 else:
                     component.update(geometry=pdf(void,scale),status='two_pdf_jamb_faces',rough_width_mm=width,
                         wall_depth_mm=high-low,local_u_interval_mm=[first['position_u_mm'],last['position_u_mm']],

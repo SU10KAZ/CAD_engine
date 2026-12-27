@@ -110,6 +110,14 @@ def wall_polys(page: pdfsrc.PageData, frame: frame_mod.Frame, zone: Zone) -> lis
     return out
 
 
+def uncovered_share(dxf_walls: list[Polygon], walls: list[Polygon]) -> float:
+    """Доля площади стен DXF, не закрытая заливками стен PDF; стен в DXF нет — 0."""
+    dxf = shapely.union_all(dxf_walls) if dxf_walls else Polygon()
+    if dxf.area <= 0:
+        return 0.0
+    return float(dxf.difference(shapely.union_all(walls)).area / dxf.area) if walls else 1.0
+
+
 @dataclass
 class PlanInput:
     """Прочитанные входы и система координат растров (локальная: рамка плана с запасом)."""
@@ -229,13 +237,12 @@ def build_plan_model(
     """
     params = plan.params
     walls, lab = labels if labels is not None else read_plan_labels(plan)
-    if lab.fallback:  # перегородки в PDF не закрашены: добавляем штриховки стен из DXF вида
-        walls = [
-            *walls,
-            *dxfin.fallback_wall_polys(
-                plan.view_doc, params, (plan.fx0, plan.fy0), plan.bbox_local
-            ),
-        ]
+    dxf_walls = dxfin.fallback_wall_polys(
+        plan.view_doc, params, (plan.fx0, plan.fy0), plan.bbox_local
+    )
+    # перегородки в PDF не закрашены или монолит залит не цветом стен (АР с серым 0,5): стены DXF вида
+    if lab.fallback or uncovered_share(dxf_walls, walls) > params.num("dxf_walls_uncovered_share"):
+        walls = [*walls, *dxf_walls]
     doors = dxfin.load_doors(plan.view_doc, params, (plan.fx0, plan.fy0))
     dxf_shafts = dxfin.shaft_polys(plan.view_doc, params, (plan.fx0, plan.fy0))
     model = rooms.build(walls, lab, doors, plan.bbox_local, plan.extent, params, dxf_shafts)

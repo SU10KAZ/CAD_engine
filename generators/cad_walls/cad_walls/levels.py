@@ -50,7 +50,7 @@ from shapely.geometry.base import BaseGeometry
 
 from cad_walls.constructions import Construction
 from cad_walls.params import Params
-from cad_walls.slab import SlabData
+from cad_walls.slab import SlabData, thinned
 
 MITRE = "mitre"
 # Сетка запасного пути наложения (мм): операции GEOS над почти совпадающими границами плиты, стен и
@@ -538,7 +538,8 @@ def build_levels(
     covered: BaseGeometry = Polygon()
     tiles: list[_Zone] = []
     for z in order:
-        piece = _diff(_inter(z.geom.buffer(margin, join_style=MITRE), area), covered)
+        reach = thinned(z.geom, p).buffer(margin, join_style=MITRE)
+        piece = _diff(_inter(reach, area), covered)
         if piece.is_empty:
             continue
         covered = _union(covered, piece)

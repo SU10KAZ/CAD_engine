@@ -782,6 +782,10 @@ def run_view(page,drawings,record,region,view,run,root):
                 skipped=sum(q['action'].endswith('_no_area')for q in degenerate)
                 job['issues'].append(f'Вырожденная исходная геометрия (линии и точки нулевой площади после обрезки и вычитания): {len(degenerate)}, '
                     f'из них без площади и пропущено: {skipped}. Площади не достраивались; перечень — в checks.json.')
+            backgrounds=data['summary'].get('sheet_background_fills',[])
+            if backgrounds:
+                checks['sheet_background_fills']=backgrounds
+                job['issues'].append(f'Белая подложка под всем листом (бумага с вырезом под каждую линию) не разбиралась как стена: {len(backgrounds)}.')
             from room_schedule import diagnostics as room_schedule_diagnostics
             checks['rooms']=room_schedule_diagnostics(data,spans)
             if checks['rooms']['missing_plan_labels']:

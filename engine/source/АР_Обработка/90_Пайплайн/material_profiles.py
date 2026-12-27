@@ -32,13 +32,13 @@ def _is_number(value):
     return not isinstance(value,bool)and isinstance(value,(int,float))and math.isfinite(value)
 
 
-def check_hatch_signatures(profile,name):
-    """concrete_hatch_signatures: up to 8 objects {color:[r,g,b], pen, angle_deg, pitch_pt}; ValueError (Russian) names the profile."""
-    values=profile.get('concrete_hatch_signatures')
-    if not isinstance(values,list):raise ValueError(f'{name}: concrete_hatch_signatures — должен быть список')
-    if len(values)>HATCH_SIGNATURES_MAX:raise ValueError(f'{name}: concrete_hatch_signatures — не больше {HATCH_SIGNATURES_MAX} подписей')
+def check_hatch_signatures(profile,name,field='concrete_hatch_signatures'):
+    """Hatch signatures of a field: up to 8 objects {color:[r,g,b], pen, angle_deg, pitch_pt}; ValueError (Russian) names the profile."""
+    values=profile.get(field)
+    if not isinstance(values,list):raise ValueError(f'{name}: {field} — должен быть список')
+    if len(values)>HATCH_SIGNATURES_MAX:raise ValueError(f'{name}: {field} — не больше {HATCH_SIGNATURES_MAX} подписей')
     for number,item in enumerate(values):
-        where=f'{name}: concrete_hatch_signatures[{number}]'
+        where=f'{name}: {field}[{number}]'
         if not isinstance(item,dict):raise ValueError(f'{where} — должен быть объект')
         if set(item)!=HATCH_SIGNATURE_KEYS:
             raise ValueError(f'{where} — ровно поля color, pen, angle_deg, pitch_pt')
@@ -51,6 +51,20 @@ def check_hatch_signatures(profile,name):
         if not _is_number(item['pitch_pt'])or item['pitch_pt']<=0:raise ValueError(f'{where}: pitch_pt — положительное число')
 
 
+STIPPLE_FIELDS=('min_face_width_pt','min_strokes','min_effective_width_mm','max_effective_width_mm','min_boundary_fraction')
+
+
+def check_stipple_partitions(rule,name):
+    """stipple_partitions: thin partitions filled with a stipple (short strokes in all directions) and outlined with a thin
+    black pen. The stipple pen is one of masonry_hatch_gray."""
+    if not isinstance(rule,dict)or set(rule)!=set(STIPPLE_FIELDS):
+        raise ValueError(f'{name}: stipple_partitions — ровно поля {", ".join(STIPPLE_FIELDS)}')
+    for key in STIPPLE_FIELDS:
+        if not _is_number(rule[key])or rule[key]<=0:raise ValueError(f'{name}: stipple_partitions.{key} — положительное число')
+    if rule['min_boundary_fraction']>1:raise ValueError(f'{name}: stipple_partitions.min_boundary_fraction — не больше 1')
+    if rule['min_effective_width_mm']>=rule['max_effective_width_mm']:raise ValueError(f'{name}: stipple_partitions — пустой диапазон ширины')
+
+
 def check_profile_fields(profile,name):
     """Shared field checks for built-in and operator profiles; ValueError names the profile and the field."""
     for field in GRAY_FIELDS:
@@ -58,6 +72,10 @@ def check_profile_fields(profile,name):
         if not isinstance(values,list)or any(isinstance(v,bool)or not isinstance(v,(int,float))or not 0<=v<=1 for v in values):
             raise ValueError(f'{name}: {field} must be a list of grays in [0, 1]')
     check_hatch_signatures(profile,name)
+    if 'masonry_hatch_signatures'in profile:check_hatch_signatures(profile,name,'masonry_hatch_signatures')
+    if 'isolated_fill_gap_pt'in profile and(not _is_number(profile['isolated_fill_gap_pt'])or profile['isolated_fill_gap_pt']<=0):
+        raise ValueError(f'{name}: isolated_fill_gap_pt — положительное число')
+    if 'stipple_partitions'in profile:check_stipple_partitions(profile['stipple_partitions'],name)
     pen=profile.get('door_pen_max_width')
     if isinstance(pen,bool)or not isinstance(pen,(int,float))or pen<=0:raise ValueError(f'{name}: door_pen_max_width must be a positive number')
     for flag in('door_stitch_segments','door_grid_tolerance'):
@@ -89,6 +107,8 @@ def load_template(path=TEMPLATE):
 
 STYLE_SCHEMA='cad_engine.style_profile.v1'
 OPERATOR_FIELDS=GRAY_FIELDS+('concrete_hatch_signatures','door_pen_max_width','door_stitch_segments','door_grid_tolerance','masonry_acceptance','shaft_labels')
+# Optional fields: a profile without them is processed exactly as before.
+OPERATOR_OPTIONAL_FIELDS=('masonry_hatch_signatures','stipple_partitions','isolated_fill_gap_pt')
 _OPERATOR_ID=re.compile(r'[A-Za-z0-9._-]{1,64}')
 _operator_active=None
 
@@ -110,7 +130,7 @@ def validate_operator_profile(style):
     if isinstance(version,bool)or not isinstance(version,int)or version<1:raise ValueError('Профиль оформления: version — целое число от 1.')
     body=style['profile']
     if not isinstance(body,dict):raise ValueError('Профиль оформления: profile должен быть объектом.')
-    extra=set(body)-set(OPERATOR_FIELDS)-{'title'}
+    extra=set(body)-set(OPERATOR_FIELDS)-set(OPERATOR_OPTIONAL_FIELDS)-{'title'}
     if extra:raise ValueError(f'Профиль оформления: лишние поля профиля: {", ".join(sorted(extra))}.')
     missing=[field for field in OPERATOR_FIELDS if field not in body]
     if missing:raise ValueError(f'Профиль оформления: не заданы поля: {", ".join(missing)}.')

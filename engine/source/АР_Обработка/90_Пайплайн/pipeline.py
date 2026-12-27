@@ -443,8 +443,10 @@ def calibrate(page, drawings, crop, spans, scale_labels):
 
 
 def path_parts(page, drawing, scale, origin):
+    # One read per path: the property goes back to the PDF object on every access.
+    rotation = page.rotation_matrix
     def point(p):
-        q = p * page.rotation_matrix
+        q = p * rotation
         return ((q.x - origin[0]) * scale, (origin[1] - q.y) * scale, 0)
     result, current = [], None
     def connect(p):
