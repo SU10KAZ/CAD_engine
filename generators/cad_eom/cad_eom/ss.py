@@ -4,17 +4,25 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
+import numpy as np
 from shapely.geometry import Point, Polygon
 
 from cad_eom import geo
 from cad_eom.eo import chains_to_polys, vertical, wall_dev
 from cad_eom.model import Carrier, Count, Elem, Line, Niche, Poly, Pt, Pt3, Result
-from cad_eom.panels import Entry, ShellPanel, entry_wall_point, eo_riser_points
+from cad_eom.panels import (
+    Entry,
+    ShellPanel,
+    drawn_width,
+    entry_wall_point,
+    eo_riser_points,
+    over_door,
+)
 from cad_eom.site import Site
-from cad_mep.route import node_path
+from cad_mep.route import node_path, spt
 
 SYS_CAB = "СС: этажный отсек"
 SYS_TRAY = "СС: трассы"
@@ -256,9 +264,8 @@ class Ss:
                 f"{e.apt.number}: у откоса со стороны ручки стены нет — вывод домофона у ЩМк",
                 e.apt.number,
             )
-        f_b = entry_wall_point(s, e, 0.0, sizes["doorbell_leads"][0] / 2)
-        if f_b is not None:
-            out["doorbell"] = (f_b, e.n_apt, e.apt_comp)
+        f_b = over_door(s, e, sizes["doorbell_leads"][0] / 2)
+        out["doorbell"] = (f_b, e.n_apt, e.apt_comp)
         return out
 
     # ---------- лоток
@@ -274,13 +281,11 @@ class Ss:
                 continue
             k += 1
             tree_name = f"tray:{nc.name}"
-            tree = s.tree(rg, [nc.cabinet_node], {self.apt[a].n_mop for a in apts}, s.mop_only())
-            gt = geo.GridTree(nc.cabinet_node)
+            gt = self._grow(nc.cabinet_node, {self.apt[a].n_mop for a in apts})
             root = geo.node_xy(rg, nc.cabinet_node)
-            for a in sorted(apts, key=lambda q: (tree[self.apt[q].n_mop], q)):
+            for a in apts:
                 ss = self.apt[a]
-                path = node_path(tree, ss.n_mop)
-                if not path or not gt.add(path):
+                if not gt.path_to(ss.n_mop):
                     res.issue(
                         "ss_tray_unreached",
                         f"{ss.num}: лоток СС — нет пути от шкафа по МОП",
@@ -333,6 +338,53 @@ class Ss:
             res.polys.extend(polys)
             res.carriers.append(Carrier(SYS_TRAY, item, None, length))
             res.trees[tree_name] = ("E-SS-TRAY", root, [self.apt[a].outer for a in apts])
+
+    def _grow(self, root: int, goals: Collection[int]) -> geo.GridTree:
+        """Дерево лотка от шкафа: ближние вводы — первыми, следующая ветвь отходит от уже
+        проложенного лотка, если путь кабеля от этого не слишком длиннее. Перед щитами лоток не
+        идёт: там опускаются питающие линии; другого пути нет — идёт."""
+        s, rg = self.s, self.s.rg_ss
+        reuse = s.p.num("ss_tray_reuse")
+        first = s.tree(rg, [root], set(goals), s.mop_only())
+        closed = s.mop_only() | dict.fromkeys(self._panel_fronts() - {root, *goals}, math.inf)
+        gt = geo.GridTree(root)
+        cost = {root: 0.0}  # цена пути по лотку от шкафа
+        for goal in sorted(goals, key=lambda n: (first[n], n)):
+            if goal in cost:
+                continue
+            init = {n: reuse * c for n, c in cost.items()}
+            for extra in (closed, s.mop_only()):
+                tree = spt(rg, list(cost), {goal}, init=init, extra=extra)
+                path = node_path(tree, goal)
+                if path:
+                    break
+            # ветвь начинается у последнего узла пути, который уже в дереве: так её кладёт gt.add
+            fork = max((i for i, n in enumerate(path) if n in cost), default=0)
+            if not path or not gt.add(path):
+                continue
+            base = cost[path[fork]] - tree[path[fork]]
+            for n in path[fork + 1 :]:
+                cost[n] = tree[n] + base
+        return gt
+
+    def _panel_fronts(self) -> set[int]:
+        """Узлы перед этажными щитами: на глубину опуска питающих линий и половины лотка."""
+        s, p = self.s, self.s.p
+        deep = p.num("ss_tray_panel_clear_mm")
+        out: set[int] = set()
+        for nc in self.niches:
+            t = geo.perp(nc.normal)
+            for fp in nc.panels:
+                half = drawn_width(p, fp.width_mm) / 2
+                a, b = geo.add(fp.face, t, -half), geo.add(fp.face, t, half)
+                zone = Polygon([a, b, geo.add(b, nc.normal, deep), geo.add(a, nc.normal, deep)])
+                x0, y0, x1, y1 = zone.bounds
+                xy = s.rg_ss.xy
+                near = np.nonzero(
+                    (xy[:, 0] >= x0) & (xy[:, 0] <= x1) & (xy[:, 1] >= y0) & (xy[:, 1] <= y1)
+                )[0]
+                out.update(int(n) for n in near if zone.covers(Point(*xy[n])))
+        return out
 
     # ---------- громкоговоритель ГО и ЧС
     def _speaker(self) -> None:

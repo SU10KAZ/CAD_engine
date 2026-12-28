@@ -139,6 +139,8 @@ class Site:
         # стояки без шахты, у стены помещения МОП (riser_room): id -> (грань напротив подписи,
         # нормаль в помещение, помещение)
         self.riser_rooms: dict[str, tuple[Pt, Pt, int]] = {}
+        # помещения МОП с этажными щитами, куда не выходят квартиры: технические при любом названии
+        self.panel_rooms: set[int] = set()
         self.rg_eo = dataclasses.replace(rg, weight=self._lane(node_d, p.num("eo_lane_mm")))
         self.rg_em = dataclasses.replace(rg, weight=self._lane(node_d, p.num("em_lane_mm")))
         self.rg_ss = dataclasses.replace(rg, weight=self._lane(node_d, p.num("ss_lane_mm")))
@@ -208,8 +210,27 @@ class Site:
         for kind in ("corridor", "hall", "stair", "airlock", "tech"):
             words = p.texts(f"mop_{kind}_words")
             if any(self.is_stair(n) if kind == "stair" else has_word(n, words) for n in lit):
-                return kind
+                return "tech" if kind == "corridor" and comp in self.panel_rooms else kind
         return "other" if lit else "unlit"
+
+    def find_panel_rooms(self, comps: Iterable[int]) -> list[str]:
+        """Из помещений comps, где стоят этажные щиты, запоминает те, куда не выходят квартиры и
+        через которые не проходят: дверь в другие помещения МОП там одна или ни одной. Возвращает
+        названия тех, что на листе названы коридором."""
+        m = self.m
+        out: list[str] = []
+        for comp in sorted(set(comps)):
+            ends = {q for lk in m.door_links if comp in (lk.a, lk.b) for q in (lk.a, lk.b)}
+            if any(q in self.apt_of_comp for q in ends if q is not None):
+                continue
+            around = {q for q in ends if q is not None and q != comp}
+            if sum(self.mop_kind(q) not in (None, "unlit") for q in around) > 1:
+                continue
+            named = self.mop_kind(comp) == "corridor"
+            self.panel_rooms.add(comp)
+            if named:
+                out += [f"{r.name} {r.room_id}" for r in self.rooms_of(comp)]
+        return out
 
     def is_stair(self, name: str) -> bool:
         """Лестничная клетка: шифр «ЛК-4.1» или слово «лестн» раньше прочих — «Лестнично-лифтовой

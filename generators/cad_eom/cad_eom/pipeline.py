@@ -13,8 +13,11 @@ from pathlib import Path
 
 from cad_eom import checks, output, takeoff
 from cad_eom.eo import Eo
+from cad_eom.given import isolate_terraces, local, read_given, with_given
+from cad_eom.lift_shafts import mark_lifts, with_lifts
 from cad_eom.model import FloorPanel, Niche, Pt, Result
 from cad_eom.mop import Mop
+from cad_eom.openings import without_signs
 from cad_eom.panels import entries, floor_panels, place_cabinets
 from cad_eom.params import EomParams, load_params
 from cad_eom.site import Site
@@ -59,6 +62,8 @@ class Args:
     floor_panel_width_mm: int | None = None
     # квартир на каждом щите по нагрузке стояков схемы ВРУ; None — поровну
     floor_panel_apts: tuple[int, ...] | None = None
+    # готовые данные этажа: реестр стояков, пожарные шкафы, указатели направления (given.py)
+    given: Path | None = None
 
 
 def sha256_file(path: Path) -> str:
@@ -132,8 +137,14 @@ def _read_mep(path: Path) -> object:
 def generate(args: Args) -> JsonObj:
     _validate(args)
     p = load_params(args.params)
+    given = read_given(args.given)
     mep_raw = _read_mep(args.mep_routes3d) if args.mep_routes3d is not None else None
     plan = open_plan(args.pdf, args.page_index, args.view_dxf, args.scale, args.preview, None)
+    plan = without_signs(plan, args.pdf, args.page_index)
+    plan = with_given(plan, given, p.text_map("riser_label_aliases"))
+    plan, lifts = with_lifts(
+        plan, p.text("lift_label_regex"), p.num("lift_door_max_mm"), local(plan, given.lifts)
+    )
     mp = plan.params
     px0, py0, px1, py1 = plan.zone
     resolved = elevations.resolve(
@@ -145,6 +156,8 @@ def generate(args: Args) -> JsonObj:
         args.floor_height_mm,
     )
     pm = build_plan_model(plan)
+    mark_lifts(pm.model, lifts)
+    isolated = isolate_terraces(pm, given, plan)
     rooms.classify_shafts(pm.model, mp)
     rg = route.build_grid(pm.model, pm.doors, mp)
     lv = levels.compute(
@@ -154,19 +167,39 @@ def generate(args: Args) -> JsonObj:
         float(args.slab_thickness_mm) if args.slab_thickness_mm is not None else None,
         float(args.clear_height_mm) if args.clear_height_mm is not None else None,
     )
-    s = Site(pm.model, pm.lab, pm.doors, rg, p, mp, lv, _riser_labels(plan, p))
+    doors = [*pm.doors, *lifts.fronts]  # после сетки трасс: трассы в шахты лифтов не идут
+    s = Site(pm.model, pm.lab, doors, rg, p, mp, lv, _riser_labels(plan, p))
     res = Result()
+    if lifts.misses:
+        res.issue(
+            "lift_shaft_not_separated",
+            f"шахта лифта слита с помещением: {'; '.join(lifts.misses)} — свет и трассы рядом "
+            "проверить",
+        )
+    if isolated.lost:
+        res.issue(
+            "rooms_lost",
+            f"марки комнат есть на плане, а в своей квартире комнаты не построены: "
+            f"{', '.join(isolated.lost)} — границы и стены рядом проверить",
+        )
     shift: Pt = (plan.fx0, plan.fy0)
     ents = entries(s, res)
     niches = floor_panels(
         s, ents, res, args.floor_panels, args.floor_panel_width_mm, args.floor_panel_apts
     )
+    if named := s.find_panel_rooms(int(s.node_comp[nc.node]) for nc in niches):
+        res.issue(
+            "panel_room_named_corridor",
+            f"«{', '.join(named)}»: здесь этажные щиты и нет входов в квартиры — освещение как в "
+            "помещении ревизии (выключатели, а не датчики); название уточнить у АР",
+        )
     place_cabinets(s, niches, res)
     eo = Eo(s, ents, niches, res)
     eo.floor_panel_devices()
     eo.apartments()
     ss_risers = Ss(s, ents, niches, eo.shmk, res).run()
-    mop_rooms = Mop(s, niches, res).run()  # после лотков СС: светильники — в стороне от них
+    mop = Mop(s, niches, res, local(plan, given.hydrants), given.direction_signs)
+    mop_rooms = mop.run()  # после лотков СС: светильники — в стороне от них
     eo.risers(ss_risers)
     n_feed = sum(1 for q in res.polys if q.layer == "E-EO-FEED")
     if not n_feed:
@@ -244,6 +277,9 @@ def generate(args: Args) -> JsonObj:
         "floor_panel_apts": (
             list(args.floor_panel_apts) if args.floor_panel_apts is not None else None
         ),
+        "given": given.json() if args.given else None,
+        "given_sha256": sha256_file(args.given) if args.given else None,
+        "isolated": {"door_links": isolated.links, "outdoor_rooms": isolated.outdoor},
         "mep_routes3d_sha256": sha256_file(args.mep_routes3d) if args.mep_routes3d else None,
         "eom_routes_dxf_sha256": dxf_sha,
         "params": p.dump(),

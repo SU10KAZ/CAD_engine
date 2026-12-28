@@ -786,6 +786,12 @@ def entry_wall_point(s: Site, e: Entry, along: float, half_w: float) -> Pt | Non
     return face
 
 
+def over_door(s: Site, e: Entry, half_w: float) -> Pt:
+    """Место над входной дверью со стороны квартиры: над дверью стена есть всегда, даже если рядом
+    она неровная (откос, шкаф, скос на чертеже)."""
+    return entry_wall_point(s, e, 0.0, half_w) or _entry_wall(s, e, 0.0) or e.mid
+
+
 def shell_panel(s: Site, e: Entry, res: Result) -> ShellPanel | None:
     p, rg, m = s.p, s.rg, s.m
     w = p.size("panel_shell_size_mm")[0]

@@ -480,7 +480,7 @@ def scenes(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Built]:
         folder.mkdir()
         return _build(folder, _write(folder, **kw), *extra)
 
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(2) as pool:
         return dict(zip(SCENES, pool.map(go, SCENES), strict=True))
 
 
@@ -861,11 +861,20 @@ def test_second_panel_adds_no_low_voltage_cabinet_tray_or_lighting(built: dict[s
     assert len(two.elements("ss_floor_cabinet")) == len(one.elements("ss_floor_cabinet")) == 1
     assert len(two.lines("E-SS-RISER")) == len(one.lines("E-SS-RISER")) == 1
     assert len(two.elements("sleeve_50")) == len(one.elements("sleeve_50"))
-    # сеть освещения МОП одна и от того же стояка; светильники сдвигает от лотка СС на клетку-две
-    starts = [{tuple(q["pts"][0]) for q in b.lines("E-EO-MOP")[:1]} for b in (one, two)]
-    assert starts[0] == starts[1]
+    # сеть освещения МОП одна и начинается у щитов (v0.6), а не посередине ниши, где шкаф СС и лоток
+    for b in (one, two):
+        xs = [p["pos_dxf_mm"][0] for p in b.panels]
+        low = load_params(DEFAULT_PARAMS_PATH).num("mop_box_z_mm")
+        (x,) = {q["pts"][0][0] for q in b.lines("E-EO-MOP") if q["pts"][0][2] == low}
+        assert min(xs) - 600.0 <= x <= max(xs) + 600.0
+        assert abs(x - b.elements("ss_floor_cabinet")[0]["pos"][0]) >= 300.0
     few, more = (b.qty("ЭОМ: освещение МОП") for b in (one, two))
-    assert few == pytest.approx(more, abs=0.5)
+    metres = {k for k in few if k.startswith(("ППГ", "Труба"))}
+    assert {k: v for k, v in few.items() if k not in metres} == {
+        k: v for k, v in more.items() if k not in metres
+    }
+    # ряд щитов другой — начало сети сдвигается вместе с ним: длина отличается на полряда
+    assert all(few[k] == pytest.approx(more[k], abs=2.0) for k in metres)
     # стояков ЭО столько же, сколько щитов
     assert (len(one.lines("E-EO-RISER")), len(two.lines("E-EO-RISER"))) == (1, 2)
     assert (

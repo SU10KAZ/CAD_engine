@@ -30,8 +30,12 @@ def served(s: Site, res: Result, n_feed: int) -> JsonObj:
     unserved = sorted(
         a.number for a in apts.values() if a.number not in with_feed or a.number not in with_ss
     )
+    built = {(a.section, a.k) for a in apts.values()}
+    named = {(r.section, r.apt_index) for r in s.lab.rooms if r.apt_index is not None and r.section}
+    lost = sorted(f"{q[0]}-{q[1]}" for q in named - built)  # марки на плане есть, квартиры нет
     return {
-        "passed": shmk == len(apts) and not unserved and n_feed == len(apts),
+        "passed": shmk == len(apts) and not unserved and n_feed == len(apts) and not lost,
+        "lost": lost,
         "apartments": len(apts),
         "panels_shell": shmk,
         "feeders": n_feed,

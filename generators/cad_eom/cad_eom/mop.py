@@ -30,7 +30,7 @@ from cad_eom.model import Carrier, Count, Line, Niche, Poly, Pt, Pt3, Result
 from cad_eom.riser_room import near_groups
 from cad_eom.site import Site
 from cad_mep.dxfin import Door
-from cad_mep.raster import dist_to_background
+from cad_mep.raster import dist_to_background, label
 from cad_mep.rooms import Model
 from cad_mep.route import RouteGrid, node_path
 
@@ -44,6 +44,7 @@ NAME_LAMP_EM = "Светильник МОП светодиодный, авари
 NAME_JBOX_EM = "Коробка распаечная огнестойкая"
 NAME_EXIT = "Указатель «Выход» с автономным питанием"
 NAME_ZONE = "Указатель «Зона безопасности МГН»"
+NAME_ARROW = "Указатель направления эвакуации со стрелкой, с автономным питанием"
 NAME_HYDRANT = "Указатель «Пожарный кран»"
 NAME_SENSOR = "Датчик движения и присутствия"
 NAME_SWITCH = "Выключатель освещения технического помещения"
@@ -51,8 +52,12 @@ NAME_STAIR = "Стояк освещения лестничной клетки (�
 
 STEP_FACTOR = 0.9  # шаг светильников уменьшается, пока не наберётся расчётное число
 STEP_MIN_MM = 900.0
+FREE_STANDING_MM = 300.0  # предмет внутри клетки не толще этого — ограждение, стойка, а не стена
 FLIGHT_SHARE = 0.85  # полоса маршей: ряды клеток не короче этой доли самого длинного
 OFF_TRAY_MM = 500.0
+ROOT_EDGE_MM = 100.0  # начало рабочей сети у края ряда щитов
+ROOT_NEAR_MM = 2000.0  # шкаф и стояк дальше этого от ряда щитов началу сети не мешают
+ROOT_CLEAR_MM = 300.0  # от него вдоль стены до шкафа СС и до стояка аварийной сети
 AXIS_PULL = 4.0  # ось идёт посередине: клетка у стены дороже клетки вдали от стен на столько
 TURN_ARM_MM = 1000.0  # направление оси — по отрезку не короче этого
 BRANCH_SLACK_MM = 500.0  # ветвь, не вышедшая дальше угла помещения, — не ответвление
@@ -155,8 +160,17 @@ def _way(leaves: Sequence[Door]) -> Way:
 
 
 class Mop:
-    def __init__(self, s: Site, niches: list[Niche], res: Result) -> None:
+    def __init__(
+        self,
+        s: Site,
+        niches: list[Niche],
+        res: Result,
+        hydrants: Sequence[Pt] = (),
+        direction_signs: bool = False,
+    ) -> None:
         self.s, self.niches, self.res = s, niches, res
+        self.hydrants = self._by_room(hydrants)  # места пожарных шкафов (given.py)
+        self.direction_signs = direction_signs
         p = s.p
         self.tol = p.num("chain_simplify_mm")
         self.od = round(p.num("conduit_p16_od_mm"))
@@ -181,7 +195,7 @@ class Mop:
         }
         self.through = {o for c in self.kinds for _w, o in self._exit_doors(c)}  # на пути к выходу
         self.rooms = self._rooms()
-        roots = {nc.node: nc.name for nc in niches}
+        roots = {self._work_root(nc): nc.name for nc in niches}
         self.work = Net(
             SYS_MOP, LAYER_MOP, p.text("lt_cable"), NAME_JBOX, s.rg_eo, s.z.z_eo, roots, False
         )
@@ -195,6 +209,25 @@ class Mop:
             self._em_roots(),
             True,
         )
+
+    def _by_room(self, hydrants: Sequence[Pt]) -> dict[int, list[Pt]]:
+        """Пожарные шкафы по помещениям МОП, откуда к ним подходят; далеко от МОП — замечание."""
+        s = self.s
+        out: dict[int, list[Pt]] = {}
+        far = 0
+        for q in hydrants:
+            n = s.rg.node(*q, r_mm=s.p.num("hydrant_reach_mm"), only_mop=True)
+            if n is None:
+                far += 1
+            else:
+                out.setdefault(int(s.node_comp[n]), []).append(q)
+        if far:
+            self.res.issue(
+                "mop_hydrant_far",
+                f"пожарных шкафов дальше {s.p.num('hydrant_reach_mm') / 1000:g} м от МОП: {far} — "
+                "место проверить",
+            )
+        return out
 
     def run(self) -> list[dict[str, object]]:
         """Строит обе сети; возвращает помещения МОП с числом светильников для проверок."""
@@ -305,6 +338,26 @@ class Mop:
             if any(far.get(o, {}).get(e) == k - 1 for e, k in goals.items())
         ]
 
+    def _work_root(self, nc: Niche) -> int:
+        """Начало рабочей сети — у щитов ниши: посередине ряда, а если там шкаф СС или стояк
+        аварийной сети — у края ряда. Середина длинной ниши не годится: опуск проходит сквозь
+        лоток шкафа СС."""
+        s = self.s
+        t = geo.perp(nc.normal)
+        comp = int(s.node_comp[nc.node])
+        busy = [*s.em_labels, *([nc.cabinet_face] if nc.cabinet_face is not None else [])]
+        edge = nc.row_half_mm + ROOT_EDGE_MM
+        busy = [q for q in busy if geo.dist(q, nc.row_center) <= edge + ROOT_NEAR_MM]
+        places: list[tuple[bool, int, int]] = []
+        for k, off in enumerate((0.0, edge, -edge)):
+            at = geo.add(nc.row_center, t, off)
+            node = s.rg.node(*geo.add(at, nc.normal, 100.0), r_mm=300.0, comp=comp)
+            if node is None:
+                continue
+            along = [abs(geo.dot(geo.sub(q, at), t)) for q in busy]
+            places.append((min(along, default=math.inf) < ROOT_CLEAR_MM, k, node))
+        return self._spot(min(places)[2] if places else nc.node, comp)
+
     def _em_roots(self) -> dict[int, str]:
         """Аварийная сеть — от подписанных стояков СПЗ: у каждой ниши от ближнего к ней, а если у
         ниш подписей нет — от любого на листе. Ниша, куда от них нет пути по МОП, — сама себе
@@ -380,7 +433,14 @@ class Mop:
         while True:  # у каждого выхода — аварийный, и хотя бы один остаётся рабочим
             nodes = self._places(axis, need)
             xy = [geo.node_xy(s.rg, n) for n in nodes]
-            em = emergency(xy, doors, axis.turns, s.p.num("mop_em_share"))
+            em = emergency(
+                xy,
+                doors,
+                axis.turns,
+                s.p.num("mop_em_share"),
+                self.hydrants.get(room.comp, ()),
+                s.p.num("mop_em_reach_mm"),
+            )
             if len(em) < len(nodes) or len(nodes) < need:
                 break
             need = len(nodes) + 1
@@ -393,8 +453,9 @@ class Mop:
                 f"«{room.name}»: по освещённости светильников {least}, места хватило на "
                 f"{len(nodes)}",
             )
-        if len(em) == len(nodes):
-            em.remove(max(em))
+        if len(em) == len(nodes):  # рабочий нужен и у шкафов: снимается тот, без кого они освещены
+            em.remove(_spare(xy, em, self.hydrants.get(room.comp, ()), s.p.num("mop_em_reach_mm")))
+        self._dark_hydrants(room, [xy[i] for i in em])
         size = s.p.size("mop_light_size_mm")
         z = s.z.slab_bottom if room.kind == "tech" else s.z.ceiling
         for i, (n, q) in enumerate(zip(nodes, xy, strict=True)):
@@ -415,6 +476,18 @@ class Mop:
             self._sensor(room, min(xy, key=lambda q: geo.dist(q, _middle(xy))), size[0])
         elif room.kind == "tech":
             self._tech_switches(room, stops)
+
+    def _dark_hydrants(self, room: Room, em: Sequence[Pt]) -> None:
+        reach = self.s.p.num("mop_em_reach_mm")
+        far = [
+            q for q in self.hydrants.get(room.comp, ()) if all(geo.dist(q, e) > reach for e in em)
+        ]
+        if far:
+            self.res.issue(
+                "mop_hydrant_dark",
+                f"«{room.name}»: у {len(far)} пожарных шкафов аварийный светильник дальше 2 м — "
+                "места ближе нет",
+            )
 
     def _sensor(self, room: Room, lamp: Pt, off: float) -> None:
         """Датчик — рядом со средним светильником, внутри помещения."""
@@ -704,6 +777,8 @@ class Mop:
             for door, other in self._exit_doors(room.comp):
                 to = f"«Выход» к «{s.comp_name(other) or 'помещению без названия'}»"
                 out += self._sign(door, room.comp, NAME_EXIT, to)
+        if self.direction_signs:
+            out += self._direction(out)
         self._exit_remarks()
         out += self._zones()
         far = 0
@@ -711,7 +786,13 @@ class Mop:
             got = self._hydrant(w.c)
             out += got
             far += not got
-        if not s.lab.pk:
+        if not s.lab.pk and self.hydrants:
+            res.issue(
+                "mop_hydrant_signs_apart",
+                "пожарные шкафы даны реестром: аварийный свет у них есть, указатели «ПК» не "
+                "поставлены — у них своя линия, она считается отдельно",
+            )
+        elif not s.lab.pk:
             res.issue(
                 "mop_hydrants_not_shown",
                 "пожарные краны на листе не подписаны: указатели «ПК» не поставлены, число — по "
@@ -781,10 +862,39 @@ class Mop:
                     f"зона безопасности МГН {why}, указатель не поставлен: «{room.name}»",
                 )
                 continue
-            # вход — со стороны самого дальнего от лестницы помещения
-            door, outside = max(into, key=lambda q: (self._way_out(q[1]), -q[1]))
-            out += self._sign(door, outside, NAME_ZONE, NAME_ZONE, 1.0)
+            # над каждым входом, начиная с самого дальнего от лестницы (v0.6; раньше — над одним)
+            for door, outside in sorted(into, key=lambda q: (-self._way_out(q[1]), q[1])):
+                out += self._sign(door, outside, NAME_ZONE, NAME_ZONE, 1.0)
         return out
+
+    def _direction(self, have: Sequence[Stop]) -> list[Stop]:
+        """Указатель направления эвакуации — один на этаж, у поворота коридора, самого далёкого от
+        остальных указателей; поворотов нет — в самой далёкой от них точке коридора."""
+        s, p, res = self.s, self.s.p, self.res
+        halls = [r for r in self.rooms.values() if r.kind == "corridor"]
+
+        def away(q: Pt) -> float:
+            return min((geo.dist(q, h.xy) for h in have), default=0.0)
+
+        places = [q for r in halls for q in self._axis(r.comp).turns]
+        if not places and halls:
+            comps = {r.comp for r in halls}
+            nodes = [n for n in range(len(s.node_comp)) if int(s.node_comp[n]) in comps]
+            places = [max((geo.node_xy(s.rg, n) for n in nodes), key=lambda q: (away(q), q))]
+        node = None
+        if places:
+            at = max(places, key=lambda q: (away(q), q))
+            node = s.rg_em.node(*at, r_mm=600.0, only_mop=True)
+        if node is None:
+            res.issue(
+                "mop_no_direction_sign", "указатель направления эвакуации: места в коридоре нет"
+            )
+            return []
+        q = geo.node_xy(s.rg_em, node)
+        size, z = p.size("exit_sign_size_mm"), p.num("exit_sign_z_mm")
+        res.elems.append(ceil_dev("exit_sign", LAYER_EM, q, z, size, NAME_ARROW, None))
+        res.counts.append(Count(SYS_EM, NAME_ARROW, None))
+        return [Stop(node, q, z, SIGNS)]
 
     def _sign(self, d: Way, comp: int, item: str, name: str, side: float = 0.0) -> list[Stop]:
         """Указатель над дверью внутри помещения comp; side — сдвиг вдоль стены в ширинах знака."""
@@ -911,7 +1021,10 @@ def flights(m: Model, comp: int) -> tuple[float, float, float, float] | None:
     if len(ys) == 0:
         return None
     y0, x0 = int(ys.min()), int(xs.min())
-    mask = m.lab[y0 : int(ys.max()) + 1, x0 : int(xs.max()) + 1] == comp
+    mask = _without_railing(
+        m.lab[y0 : int(ys.max()) + 1, x0 : int(xs.max()) + 1] == comp,
+        round(FREE_STANDING_MM / m.gr.step),
+    )
     best: tuple[int, bool, list[tuple[int, int]]] | None = None
     for turned, rows in ((False, mask), (True, mask.T)):
         runs = [_longest_run(r) for r in rows.tolist()]
@@ -933,6 +1046,19 @@ def flights(m: Model, comp: int) -> tuple[float, float, float, float] | None:
     return (x0 + u0) * k, (y0 + v0) * k, (x0 + u1) * k, (y0 + v1) * k
 
 
+def _without_railing(mask: np.ndarray, thick: int) -> np.ndarray:
+    """Помещение вместе с тонкими предметами, которые стоят внутри него и стен не касаются:
+    ограждение и стойки маршей на плане похожи на стены. Пилястра касается стены и остаётся."""
+    out = np.pad(mask, 1)
+    lab, n = label(~out)
+    outside = int(lab[0, 0])
+    for i in range(1, n + 1):
+        ys, xs = np.nonzero(lab == i)
+        if i != outside and min(int(np.ptp(ys)), int(np.ptp(xs))) < thick:
+            out[ys, xs] = True
+    return out[1:-1, 1:-1]
+
+
 def _longest_run(row: Sequence[bool]) -> tuple[int, int]:
     """Самый длинный сплошной отрезок: длина и начало."""
     best, start = (0, 0), 0
@@ -950,10 +1076,16 @@ def layer_of(em: bool) -> str:
 
 
 def emergency(
-    lamps: Sequence[Pt], exits: Sequence[Pt], turns: Sequence[Pt], share: float
+    lamps: Sequence[Pt],
+    exits: Sequence[Pt],
+    turns: Sequence[Pt],
+    share: float,
+    hydrants: Sequence[Pt] = (),
+    reach: float = 0.0,
 ) -> set[int]:
     """Какие светильники помещения аварийные: ближний к каждому выходу; у поворотов — пока
-    аварийных не больше половины; затем самые далёкие от выбранных, пока не наберётся доля share."""
+    аварийных не больше половины; затем самые далёкие от выбранных, пока не наберётся доля share;
+    в конце — ближний к пожарному шкафу и к повороту, если аварийного в пределах reach у них нет."""
     n = len(lamps)
     out: list[int] = []
 
@@ -973,7 +1105,24 @@ def emergency(
             out.append(left[len(left) // 2])
             continue
         out.append(max(left, key=lambda i: (min(geo.dist(lamps[i], lamps[j]) for j in out), -i)))
+    for q in hydrants:
+        if all(geo.dist(lamps[i], q) > reach for i in out):
+            out.append(nearest(q))
+    for q in turns if reach else ():
+        k = nearest(q)
+        if all(geo.dist(lamps[i], q) > reach for i in out) and geo.dist(lamps[k], q) <= reach:
+            out.append(k)
     return set(out)
+
+
+def _spare(lamps: Sequence[Pt], em: set[int], hydrants: Sequence[Pt], reach: float) -> int:
+    """Аварийный, без которого пожарные шкафы остаются освещены; такого нет — последний."""
+    free = [
+        i
+        for i in em
+        if all(any(geo.dist(lamps[j], q) <= reach for j in em - {i}) for q in hydrants)
+    ]
+    return max(free or em)
 
 
 def _middle(pts: Sequence[Pt]) -> Pt:

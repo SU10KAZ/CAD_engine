@@ -166,7 +166,7 @@ def scenes(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Built]:
         extra = ("--floor-panels", "2", "--floor-panel-width-mm", "800")
         return _build(folder, _write(folder, **SCENES[name]), *extra)
 
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(2) as pool:
         return dict(zip(SCENES, pool.map(go, SCENES), strict=True))
 
 
@@ -179,7 +179,7 @@ def exits(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Built]:
         folder.mkdir()
         return _build(folder, _write(folder, **EXITS[name]))
 
-    with ThreadPoolExecutor(5) as pool:
+    with ThreadPoolExecutor(2) as pool:
         return dict(zip(EXITS, pool.map(go, EXITS), strict=True))
 
 
@@ -542,7 +542,9 @@ def test_a_stair_riser_has_a_box_at_each_tap(scenes: dict[str, Built]) -> None:
     ],
 )
 def test_what_a_room_is_by_its_name(name: str, kind: str, stair: bool) -> None:
-    site: Any = SimpleNamespace(p=load_params(), rooms_of=lambda _c: [SimpleNamespace(name=name)])
+    site: Any = SimpleNamespace(
+        p=load_params(), rooms_of=lambda _c: [SimpleNamespace(name=name)], panel_rooms=set()
+    )
     site.is_stair = lambda n: Site.is_stair(site, n)
     assert (Site.mop_kind(site, 1), Site.is_stair(site, name)) == (kind, stair)
 

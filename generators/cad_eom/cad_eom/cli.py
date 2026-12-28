@@ -59,6 +59,12 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="квартир на каждом щите через запятую (5,3), по нагрузке стояков схемы ВРУ",
     )
+    p.add_argument(
+        "--given",
+        type=Path,
+        default=None,
+        help="готовые данные этажа: реестр стояков, пожарные шкафы, указатели (cad_eom/given.py)",
+    )
     p.add_argument("--approval-id", default=None)
     p.add_argument(
         "--mep-routes3d",
@@ -89,6 +95,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         floor_panels=ns.floor_panels,
         floor_panel_width_mm=ns.floor_panel_width_mm,
         floor_panel_apts=ns.floor_panel_apts,
+        given=ns.given,
     )
     started = time.monotonic()
     try:
