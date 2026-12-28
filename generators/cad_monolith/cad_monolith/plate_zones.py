@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from shapely import STRtree, buffer, union_all
@@ -93,6 +93,19 @@ class Plate:
     labelled: tuple[Zone, ...] = ()
     # Плиты вида, у которых своя толщина или отметка не та, что у основной площади вида.
     others: tuple[Part, ...] = ()
+    # Заливки листа: подпись на них называет толщину залитого места, а не плиты вокруг.
+    fills: BaseGeometry = field(default_factory=Polygon)
+    # Вертикали: заливки под ними не видно.
+    walls: BaseGeometry = field(default_factory=Polygon)
+
+    def bare(self, shape: BaseGeometry, known: Sequence[Zone] = ()) -> bool:
+        """Осталась незалитая часть без своей области: подпись на заливке не про неё.
+
+        Белая клетка среди стен — тоже: шахта это или плита, без знака проёма не видно.
+        """
+        taken = [self.fills, self.walls.buffer(0.5), *(z.shape for z in known)]
+        rest = shape.difference(union_all(taken))
+        return bool(rest.area >= _LABELLED_SHARE * shape.area)
 
     def plates(self) -> list[Part]:
         """Площадь вида по плитам: основная толщина и плиты со своей."""
@@ -364,6 +377,9 @@ def find(
     gray = tones(layered, cover)
     fills, ground = _fills(gray, solid, small), union_all(list(gray.values()))
     painted = [g for _, g in fills]
+    filled = union_all(painted)
+    on_fill = {i for p, i in spots if filled.contains(p)}
+    read = Plate(plate, fills=filled, walls=walls)
     faces = closed_by(net)
     accepted: list[Zone] = []
     open_: list[Zone] = []
@@ -381,6 +397,9 @@ def find(
                 for p, i in spots
                 if i not in aside and shape.contains(p) and not taken.contains(p)
             }
+            if inside and inside <= on_fill and read.bare(shape):
+                # Область шире заливки: подпись на заливке говорит о залитом месте, а не о ней.
+                continue
             values = {(notes[i].mm, notes[i].top) for i in inside}
             if any_top and len({mm for mm, _ in values}) == 1:
                 values = {(mm, None) for mm, _ in values}
@@ -429,7 +448,9 @@ def find(
     aside.update(i for i in everything if notes[i].by_leader)
     accept(faces)
     lost = [notes[i] for i in sorted({i for _, i in spots} - used)]
-    read = Plate(plate, notes=tuple(notes[i] for i in sorted(everything)), labelled=tuple(accepted))
+    read = replace(
+        read, notes=tuple(notes[i] for i in sorted(everything)), labelled=tuple(accepted)
+    )
     found = _split(read, slabs or polygons_of(plate), open_, lost, _MIN_PIECE_MM2 / unit)
     return replace(
         found,
@@ -437,13 +458,19 @@ def find(
     )
 
 
-def _main(accepted: Sequence[Zone], area: float) -> tuple[int | None, float | None]:
+def _main(
+    accepted: Sequence[Zone], shape: BaseGeometry, read: Plate
+) -> tuple[int | None, float | None]:
     """Основная толщина и отметка — у большей части подписанной площади.
 
-    Участки другой толщины CAD заливает серым, поэтому незалитое важнее залитого.
+    Участки другой толщины CAD заливает серым, поэтому незалитое важнее залитого. Подпись участка
+    становится основной, только если залита сама плита.
     """
+    area = shape.area
     plain = [z for z in accepted if not z.painted]
     if sum(z.shape.area for z in plain) < _LABELLED_SHARE * area:
+        if read.bare(shape, accepted):
+            return None, None
         plain = list(accepted)
     by_mm: dict[int | None, float] = defaultdict(float)
     by_top: dict[tuple[int | None, float | None], float] = defaultdict(float)
@@ -458,6 +485,43 @@ def _main(accepted: Sequence[Zone], area: float) -> tuple[int | None, float | No
     return main, max(tops, key=lambda top: tops[top])
 
 
+def _over_seam(
+    zone: Zone,
+    slabs: Sequence[tuple[BaseGeometry, float | None]],
+    notes: Sequence[ThicknessNote],
+    small: float,
+) -> list[Zone]:
+    """Участок через шов плит — по куску на плиту, у каждой своя поправка; прочие не меняются.
+
+    slabs — плиты вида с подписанной отметкой верха. Край, заливка и толщина у кусков общие, а
+    отметка стоит у подписи. Кусок без подписи берёт её, если верх его плиты подписан и вровень с
+    участком или с плитой под подписью; иначе ровный участок или идёт по плите, не видно.
+    """
+    over = [
+        (level, pieces)
+        for slab, level in slabs
+        if (pieces := [g for g in polygons_of(zone.shape.intersection(slab)) if g.area > small])
+    ]
+    if len(over) < 2:
+        return [zone]
+    own = [n for n in notes if (n.mm, n.top) == (zone.mm, zone.top)]
+    parts = [
+        (g, level, next((n.box for n in own if any(g.contains(Point(at)) for at in n.at)), None))
+        for level, pieces in over
+        for g in pieces
+    ]
+    flush = {zone.top, *(level for _, level, label in parts if label)} - {None}
+    return [
+        replace(
+            zone,
+            shape=g,
+            top=zone.top if label or level in flush else None,
+            note=label or zone.note,
+        )
+        for g, level, label in parts
+    ]
+
+
 def _split(
     read: Plate,
     slabs: Sequence[BaseGeometry],
@@ -467,23 +531,34 @@ def _split(
 ) -> Plate:
     """Участки — то, что отличается толщиной или отметкой от своей плиты, а не от всего вида."""
     accepted = read.labelled
-    main = _main(accepted, read.shape.area)
+    main = _main(accepted, read.shape, read)
     others: list[Part] = []
+    levels: list[tuple[BaseGeometry, float | None]] = []
     for slab in slabs if len(slabs) > 1 else ():
         own = _own(slab, read)
+        levels.append((slab, own.top))
         # Плита без своей толщины участков не проверяет: остаётся толщина вида.
         if own.mm is not None and (own.mm, own.top) != main:
             others.append(Part(slab, own.mm, own.top))
     found = replace(read, mm=main[0], top=main[1], others=tuple(others))
     taken = union_all([z.shape for z in accepted])
-    zones = tuple(
-        Zone(g, z.mm, z.top, z.note, z.closed)
-        for z in accepted
-        for own in found.plates()
-        if (z.mm, z.top) != (own.mm, own.top)
-        for g in polygons_of(z.shape.intersection(own.shape))
-        if g.area > small
-    )
+    zones: list[Zone] = []
+    beyond: list[Zone] = []
+    for z in accepted:
+        parts = _over_seam(z, levels, read.notes, small)
+        # С плитой сравнивается сама область: её кусок без отметки участком от этого не станет.
+        different = [
+            Zone(g, part.mm, part.top, part.note, part.closed)
+            for part in parts
+            for own in found.plates()
+            if (z.mm, z.top) != (own.mm, own.top)
+            for g in polygons_of(part.shape.intersection(own.shape))
+            if g.area > small
+        ]
+        # Куски за швом — в конце: номера остальных участков не сдвигаются.
+        head = 1 if len(parts) > 1 else len(different)
+        zones += different[:head]
+        beyond += different[head:]
     # Незамкнутый участок с той же толщиной и отметкой, что у плиты, количества не меняет.
     doubts = [
         z
@@ -505,7 +580,7 @@ def _split(
         if (n.mm, n.top) != found.host(Point(n.at[0]))
         and not any(known.contains(Point(at)) for at in n.at)
     ]
-    return replace(found, zones=zones, unresolved=tuple(doubts))
+    return replace(found, zones=(*zones, *beyond), unresolved=tuple(doubts))
 
 
 def record(zone: Zone, plate: Plate, k: float) -> dict[str, Any]:
@@ -558,16 +633,21 @@ def _own(shape: BaseGeometry, plate: Plate) -> _Basis:
         for z in plate.labelled
         for g in polygons_of(z.shape.intersection(shape))
     ]
-    mm, top = _main(own, shape.area)
+    mm, top = _main(own, shape, plate)
     if mm is not None:
         proof = [n for n in notes if n.mm == mm and n.top == top] or [
             n for n in notes if n.mm == mm
         ]
         return _Basis(mm, top, "region", proof, notes)
     known = union_all([z.shape for z in own])
-    proof = [n for n in notes if not all(known.contains(Point(at)) for at in n.at)] or notes
-    if len({n.mm for n in proof}) != 1:
-        return _Basis(None, None, "label", (), notes)
+    free = [n for n in notes if not all(known.contains(Point(at)) for at in n.at)] or notes
+    proof = free
+    if plate.bare(shape, own):
+        # Незалитую часть называет только подпись на ней самой.
+        beside = [n for n in notes if not all(plate.fills.contains(Point(at)) for at in n.at)]
+        proof = [n for n in free if n in beside] or beside
+    if not proof or len({n.mm for n in (*free, *proof)}) != 1:
+        return _Basis(None, None, "label", proof, notes)
     tops = {n.top for n in proof}
     return _Basis(proof[0].mm, tops.pop() if len(tops) == 1 else None, "label", proof, notes)
 
@@ -577,6 +657,7 @@ def origin(shape: BaseGeometry, plate: Plate) -> dict[str, Any]:
 
     region — подписанная замкнутая область занимает большую часть подписанной площади плиты;
     label — на плите вне таких областей стоят подписи только одной толщины.
+    zone_labels — подписаны только залитые участки, о самой плите лист не говорит.
     """
     own = _own(shape, plate)
     result: dict[str, Any] = {
@@ -585,8 +666,15 @@ def origin(shape: BaseGeometry, plate: Plate) -> dict[str, Any]:
         "unresolved": [i for i, z in enumerate(plate.unresolved, 1) if _inside(z, shape)],
     }
     if own.mm is None:
-        reason = "labels_conflict" if own.notes else "no_label"
-        return {"mm": None, "top_mm": None, "reason": reason, **result}
+        reason = "no_label"
+        if own.notes:
+            reason = "labels_conflict" if own.proof else "zone_labels"
+        # Справка: толщина незалитой части, с которой спорит подпись заливки без начерченного края,
+        # а если залита большая часть плиты — толщина залитого.
+        painted = plate.fills.intersection(shape).area > _MAIN_SHARE * shape.area
+        beside = {n.mm for n in own.proof or (own.notes if painted else ())}
+        hint = {"candidate_mm": beside.pop()} if len(beside) == 1 else {}
+        return {"mm": None, "top_mm": None, "reason": reason, **result, **hint}
     label = [round(v, 1) for v in own.proof[0].box.bounds] if own.proof else None
     return {
         "mm": own.mm,

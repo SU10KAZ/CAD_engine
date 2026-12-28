@@ -139,6 +139,92 @@ def test_painted_zones_do_not_become_the_main_thickness() -> None:
     assert _found(_segs(ring), notes).mm == 450
 
 
+def test_label_on_a_fill_never_names_the_plate_around_it() -> None:
+    # Подписан только залитый участок: о плите лист молчит, участок остаётся своим.
+    ring, fill = _ring(20, 20, 250, 380), [_fill(1, 0.75, _ring(20, 20, 250, 380))]
+    alone = _found(_segs(ring), [_note(500, 130, 200)], fill)
+    row = origin(PLATE, alone)
+    assert (alone.mm, row["mm"], row["reason"]) == (None, None, "zone_labels")
+    assert (row["labels_mm"], row["zones"], [z.mm for z in alone.zones]) == ([500], [1], [500])
+    # Залита меньшая часть: её толщина о плите не говорит и справочно.
+    assert "candidate_mm" not in row
+    # Край участка не замкнут: подпись всё равно стоит на заливке.
+    opened = _found([], [_note(500, 130, 200)], fill)
+    assert (opened.zones, origin(PLATE, opened)["reason"]) == ((), "zone_labels")
+    # Подписи самой плиты спорят между собой: подпись участка их не заменяет.
+    notes = [_note(500, 130, 200), _note(200, 400, 100), _note(300, 400, 300)]
+    row = origin(PLATE, _found(_segs(ring), notes, fill))
+    assert (row["mm"], row["reason"], row["zones"]) == (None, "labels_conflict", [1])
+
+
+def test_fill_without_a_drawn_edge_leaves_the_plate_unproven() -> None:
+    # Заливка 500 без начерченного края: место другой толщины есть, а границы нет.
+    fill = [_fill(1, 0.75, _ring(20, 20, 250, 380))]
+    row = origin(PLATE, _found([], [_note(500, 130, 200), _note(200, 400, 200)], fill))
+    assert (row["mm"], row["reason"], row["candidate_mm"]) == (None, "labels_conflict", 200)
+
+
+def test_label_beside_a_fill_names_the_plate() -> None:
+    ring, fill = _ring(20, 20, 250, 380), [_fill(1, 0.75, _ring(20, 20, 250, 380))]
+    # Подпись только у плиты: заливка без подписи толщины не меняет.
+    assert origin(PLATE, _found(_segs(ring), [_note(200, 400, 200)], fill))["mm"] == 200
+    # Обе: у каждой своё место, даже если край вокруг подписи плиты не прочитан.
+    notes = [_note(500, 130, 200), _note(200, 400, 200)]
+    found = _found(_segs(ring), notes, fill)
+    assert (found.mm, [z.mm for z in found.zones]) == (200, [500])
+    region = found.labelled[:1]
+    assert region[0].mm == 500
+    alone = Plate(PLATE, notes=tuple(notes), labelled=region, fills=found.fills, walls=found.walls)
+    row = origin(PLATE, alone)
+    assert (row["mm"], row["source"]) == (200, "label")
+
+
+def test_wholly_painted_plate_keeps_the_label_on_its_fill() -> None:
+    ring = _ring(0, 0, 600, 400)
+    found = _found(_segs(ring), [_note(1200, 300, 200)], [_fill(1, 0.75, ring)])
+    row = origin(PLATE, found)
+    assert (found.mm, row["mm"], row["source"], found.zones) == (1200, 1200, "region", ())
+    # Под стенами вдоль края заливки не видно: плита от этого незалитой не становится.
+    inner, wall = _ring(0, 0, 600, 340), box(0, 340, 600, 400)
+    note = [_note(1200, 300, 200)]
+    found = _found(_segs(ring), note, [_fill(1, 0.75, inner)], walls=wall)
+    assert origin(PLATE, found)["mm"] == 1200
+
+
+def _shell(x: float, y: float, u: float, v: float) -> Polygon:
+    """Стены по краю прямоугольника, наружу."""
+    return Polygon(_ring(x - 10, y - 10, u + 10, v + 10), [_ring(x, y, u, v)])
+
+
+@pytest.mark.parametrize("wide", [70, 240])
+@pytest.mark.parametrize("closed", [True, False])
+def test_unlabelled_cell_between_walls_disputes_a_painted_plate(wide: int, closed: bool) -> None:
+    # Залито больше половины и подписано 500, белая клетка — 12 % или 40 % плиты — без подписи.
+    # Стены вокруг клетки не говорят, есть ли в ней плита и какой она толщины.
+    cell = _ring(600 - wide, 0, 600, 400)
+    walls = _shell(600 - wide, 0, 600, 400) if closed else None
+    fill = [_fill(1, 0.75, _ring(0, 0, 600 - wide, 400))]
+    segs = _segs(_ring(0, 0, 600 - wide, 400))
+    found = _found(segs, [_note(500, 60, 60)], fill, walls=walls)
+    row = origin(PLATE, found)
+    assert (found.mm, row["mm"], row["reason"], row["zones"]) == (None, None, "zone_labels", [1])
+    # Залита большая часть плиты: её подпись — справка, но не толщина всей плиты.
+    assert row["candidate_mm"] == 500
+    # Подпись в самой клетке делает участком её: основная толщина — у незалитого.
+    notes = [_note(500, 60, 60), _note(200, 600 - wide / 2, 200)]
+    found = _found([*segs, *_segs(cell)], notes, fill, walls=walls)
+    assert (origin(PLATE, found)["mm"], [z.mm for z in found.zones]) == (200, [500])
+
+
+def test_walls_around_the_whole_plate_do_not_hide_its_bare_part() -> None:
+    # Подвал: плита целиком в наружных стенах, 500 подписано на заливке в ядре.
+    core = _ring(200, 100, 400, 300)
+    walls = _shell(200, 100, 400, 300).union(_shell(10, 10, 590, 390))
+    found = _found(_segs(core), [_note(500, 300, 200)], [_fill(1, 0.75, core)], walls=walls)
+    row = origin(PLATE, found)
+    assert (row["mm"], row["reason"]) == (None, "zone_labels")
+
+
 def test_same_thickness_at_two_levels_keeps_the_thickness() -> None:
     found = _found([], [_note(250, 100, 100, 97.4), _note(250, 400, 100, 97.5)])
     assert (found.mm, found.top, found.zones) == (250, None, ())
@@ -239,8 +325,15 @@ def test_tone_of_another_plate_without_a_label_stays_doubtful() -> None:
     same, alien = _ring(360, 280, 460, 380), _ring(100, 200, 200, 300)
     slab = _ring(340, 0, 600, 260)
     segs = [*_segs(_ring(0, 0, 320, 400)), *_segs(slab)]
-    fills = [_fill(0, 0.7, slab, same, alien)]
     notes = [_note(600, 60, 60), _note(400, 560, 130)]
+    fills = [_fill(0, 0.7, slab, same, alien)]
+    found = _found(segs, notes, fills, plate=left.union(right))
+    # Четверть правой плиты не залита и не подписана: 400 — толщина залитого, а не всей плиты.
+    rows = [origin(g, found) for g in (left, right)]
+    assert [(r["mm"], r.get("reason")) for r in rows] == [(600, None), (None, "zone_labels")]
+    assert [(z.reason, z.hint_mm) for z in found.unresolved] == [("no_label", 400)] * 2
+    # Правая плита залита вся.
+    fills = [_fill(0, 0.7, slab, _ring(340, 260, 600, 400), alien)]
     found = _found(segs, notes, fills, plate=left.union(right))
     assert [origin(g, found)["mm"] for g in (left, right)] == [600, 400]
     (doubt,) = found.unresolved
@@ -281,3 +374,98 @@ def test_zone_belongs_only_to_the_plate_it_lies_in() -> None:
     zone = Zone(island, 200, 2.0, None, 1.0)
     found = Plate(around.union(island), 250, 3.0, (zone,), labelled=(zone,))
     assert (origin(around, found)["zones"], origin(island, found)["zones"]) == ([], [1])
+
+
+# Две плиты без зазора: шов на x = 300.
+LEFT, RIGHT = box(0, 0, 300, 400), box(300, 0, 900, 400)
+
+
+def _seam(
+    zones: list[Ring], notes: list[ThicknessNote]
+) -> tuple[Plate, dict[str, Any], dict[str, Any]]:
+    segs = [s for ring in zones for s in _segs(ring)]
+    fills = [_fill(1, 0.9, ring) for ring in zones]
+    found = find(LEFT.union(RIGHT), Polygon(), segs, fills, notes, K, slabs=[LEFT, RIGHT])
+    return found, origin(LEFT, found), origin(RIGHT, found)
+
+
+def test_zone_over_the_seam_belongs_to_each_plate_by_its_own_part() -> None:
+    # Участок 500 подписан на левой плите, сама она не подписана; правая — 200.
+    notes = [_note(500, 200, 200), _note(200, 700, 200)]
+    found, left, right = _seam([_ring(120, 0, 420, 400)], notes)
+    assert (left["mm"], left["reason"], left["zones"]) == (None, "zone_labels", [1])
+    assert (right["mm"], right["zones"]) == (200, [2])
+    assert [z.shape.area for z in found.zones] == pytest.approx([180 * 400, 120 * 400], rel=0.01)
+    assert all(z.mm == 500 and z.top == 3.0 for z in found.zones)
+    assert found.zones[0].shape.intersection(RIGHT).area == pytest.approx(0)
+
+
+def test_parts_over_the_seam_do_not_renumber_the_other_zones() -> None:
+    notes = [_note(500, 260, 75), _note(200, 850, 200), _note(700, 700, 200)]
+    whole = _ring(600, 100, 800, 300)
+    alone = _seam([whole], [notes[1], notes[2]])[0].zones
+    found, left, right = _seam([_ring(220, 0, 420, 150), whole], notes)
+    assert [z.mm for z in found.zones] == [500, 700, 500]
+    assert (left["zones"], right["zones"]) == ([1], [2, 3])
+    assert found.zones[1] == alone[0] and found.zones[1].shape.wkb == alone[0].shape.wkb
+
+
+def test_shard_behind_the_seam_does_not_cut_the_zone() -> None:
+    # За швом 0,1 пункта — меньше наименьшего куска участка: контур остаётся как начерчен.
+    zone = _ring(120, 100, 300.1, 300)
+    found, _, right = _seam([zone], [_note(500, 200, 200), _note(200, 700, 200)])
+    (own,) = found.zones
+    assert own.shape.bounds == pytest.approx((120, 100, 300.1, 300), abs=0.05)
+    assert right["zones"] == []
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "label", "tops"),
+    [
+        # Верх плит подписан одинаково: уступ участка общий.
+        (3.0, 3.0, 3.3, (3.3, 3.3)),
+        # Участок вровень с правой плитой, ровный он или идёт по плите.
+        (2.7, 3.0, 3.0, (3.0, 3.0)),
+        # Ровный участок или идёт по плите — на листе не названо.
+        (3.0, 2.7, 3.0, (3.0, None)),
+        (3.0, 2.7, 3.3, (3.3, None)),
+    ],
+)
+def test_level_of_a_part_without_the_label_is_taken_only_when_proved(
+    left: float, right: float, label: float, tops: tuple[float | None, ...]
+) -> None:
+    notes = [_note(200, 50, 200, left), _note(300, 700, 200, right), _note(500, 200, 200, label)]
+    found, one, two = _seam([_ring(120, 0, 420, 400)], notes)
+    assert (one["mm"], one["zones"], two["mm"], two["zones"]) == (200, [1], 300, [2])
+    assert [(z.mm, z.top) for z in found.zones] == [(500, top) for top in tops]
+
+
+def test_part_on_an_unnamed_plate_without_the_label_has_no_level() -> None:
+    # Подпись участка стоит на правой плите; о левой лист не говорит ничего.
+    found, left, right = _seam(
+        [_ring(120, 0, 420, 400)], [_note(500, 360, 200), _note(200, 700, 200)]
+    )
+    assert (left["mm"], left["zones"], right["zones"]) == (None, [1], [2])
+    assert [(z.mm, z.top) for z in found.zones] == [(500, None), (500, 3.0)]
+
+
+def test_region_of_the_plate_itself_behind_the_seam_is_not_a_new_zone() -> None:
+    # Область с толщиной и отметкой левой плиты заходит на правую, о которой лист молчит.
+    segs = _segs(_ring(120, 0, 340, 400))
+    found = find(
+        LEFT.union(RIGHT), Polygon(), segs, [], [_note(200, 200, 200)], K, slabs=[LEFT, RIGHT]
+    )
+    assert (found.mm, found.zones) == (200, ())
+    assert origin(RIGHT, found)["reason"] == "no_label"
+
+
+def test_region_of_one_plate_on_the_other_keeps_its_number() -> None:
+    # Область левой плиты (200) заходит на правую (300): участок — только этот её кусок.
+    notes = [_note(200, 200, 75), _note(300, 870, 350), _note(700, 700, 200)]
+    segs = _segs(_ring(120, 0, 420, 150)) + _segs(_ring(600, 50, 850, 300))
+    segs += _segs([(300, 150), (300, 400)])
+    found = find(LEFT.union(RIGHT), Polygon(), segs, [], notes, K, slabs=[LEFT, RIGHT])
+    left, right = origin(LEFT, found), origin(RIGHT, found)
+    assert (left["mm"], right["mm"]) == (200, 300)
+    assert [z.mm for z in found.zones] == [200, 700]
+    assert (left["zones"], right["zones"]) == ([], [1, 2])
