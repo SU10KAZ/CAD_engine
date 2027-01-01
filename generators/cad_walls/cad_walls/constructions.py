@@ -614,6 +614,10 @@ def build_constructions(
                         )
                     continue
             for piece in pieces:
+                # После триангуляции может остаться вырожденный треугольник.
+                # У него нет площади, а после очистки нет и рамки для измерения.
+                if piece.polygon.area <= 0:
+                    continue
                 raw = _outline(piece, p)
                 t = _measure(raw, p)
                 if t <= 0 or raw.polygon.area < min_area:
